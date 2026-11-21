@@ -13,6 +13,8 @@ import (
 
 var (
 	gdi          = syscall.NewLazyDLL("gdi32.dll")
+	displayDC    = gdi.NewProc("CreateDCW")
+	deviceCaps   = gdi.NewProc("GetDeviceCaps")
 	compatibleDC = gdi.NewProc("CreateCompatibleDC")
 	createDIB    = gdi.NewProc("CreateDIBSection")
 	selectObject = gdi.NewProc("SelectObject")
@@ -43,11 +45,21 @@ func Screenshot(monitor Monitor, output string) error {
 	if width < 1 || height < 1 || int64(width)*int64(height) > 3840*2160 {
 		return fmt.Errorf("use a virtual display with at most 8.3 million pixels")
 	}
-	dc, _, err := getDC.Call(0)
-	if dc == 0 {
-		return fmt.Errorf("open the desktop pixel source: %w", err)
+	device, err := syscall.UTF16PtrFromString(monitor.Device)
+	if err != nil {
+		return err
 	}
-	defer releaseDC.Call(0, dc)
+	dc, _, err := displayDC.Call(uintptr(unsafe.Pointer(device)), uintptr(unsafe.Pointer(device)), 0, 0)
+	if dc == 0 {
+		return fmt.Errorf("open the virtual display pixel source: %w", err)
+	}
+	defer deleteDC.Call(dc)
+	const horizontalPixels, verticalPixels = 8, 10
+	sourceWidth, _, _ := deviceCaps.Call(dc, horizontalPixels)
+	sourceHeight, _, _ := deviceCaps.Call(dc, verticalPixels)
+	if sourceWidth != uintptr(width) || sourceHeight != uintptr(height) {
+		return fmt.Errorf("the virtual display pixel source reported %dx%d; expected %dx%d", sourceWidth, sourceHeight, width, height)
+	}
 	buffer, _, err := compatibleDC.Call(dc)
 	if buffer == 0 {
 		return fmt.Errorf("allocate screenshot context: %w", err)
@@ -65,9 +77,8 @@ func Screenshot(monitor Monitor, output string) error {
 		return fmt.Errorf("select screenshot bitmap: %w", err)
 	}
 	defer selectObject.Call(buffer, original)
-	const sourceCopy = 0x00CC0020
-	ok, _, err := bitBlt.Call(buffer, 0, 0, uintptr(width), uintptr(height), dc,
-		uintptr(monitor.Bounds.Left), uintptr(monitor.Bounds.Top), sourceCopy)
+	const sourceCopy, captureLayered = 0x00CC0020, 0x40000000
+	ok, _, err := bitBlt.Call(buffer, 0, 0, uintptr(width), uintptr(height), dc, 0, 0, sourceCopy|captureLayered)
 	if ok == 0 {
 		return fmt.Errorf("capture the virtual display: %w", err)
 	}

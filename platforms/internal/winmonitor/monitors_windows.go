@@ -35,8 +35,6 @@ var (
 	isIconic        = user32.NewProc("IsIconic")
 	getWindowRect   = user32.NewProc("GetWindowRect")
 	setWindowPos    = user32.NewProc("SetWindowPos")
-	getDC           = user32.NewProc("GetDC")
-	releaseDC       = user32.NewProc("ReleaseDC")
 )
 
 func EnableDesktopPixels() {
