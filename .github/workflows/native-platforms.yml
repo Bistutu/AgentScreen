@@ -1,0 +1,157 @@
+name: Native Linux and Windows tests
+
+on:
+  push:
+    paths:
+      - platforms/**
+      - scripts/verify-linux.sh
+      - scripts/verify-windows.ps1
+      - Tests/fixtures/windows-display.ps1
+      - .github/workflows/native-platforms.yml
+  pull_request:
+    paths:
+      - platforms/**
+      - scripts/verify-linux.sh
+      - scripts/verify-windows.ps1
+      - Tests/fixtures/windows-display.ps1
+      - .github/workflows/native-platforms.yml
+  workflow_dispatch:
+    inputs:
+      verify_driver:
+        description: Also test on the dedicated Windows runner with a virtual display
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+
+jobs:
+  linux:
+    name: Linux Xvfb (${{ matrix.arch }})
+    defaults:
+      run:
+        shell: bash
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: platforms/go.mod
+          cache: false
+      - name: Install Xvfb and X11 test utilities
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends xvfb x11-utils x11-xserver-utils imagemagick
+      - name: Test and build for the running architecture
+        working-directory: platforms
+        env:
+          SIDEFRAME_EXPECTED_GOARCH: ${{ matrix.arch }}
+        run: |
+          test "$(go env GOOS)/$(go env GOARCH)" = "linux/$SIDEFRAME_EXPECTED_GOARCH"
+          mkdir -p ../qa
+          go test -coverprofile=../qa/go-coverage.out ./... 2>&1 | tee ../qa/go-test.log
+          go build -trimpath -o ../qa/sideframe-linux ./cmd/sideframe
+      - name: Verify real headless X11 sessions
+        run: sh scripts/verify-linux.sh "$PWD/qa/sideframe-linux" "$PWD/qa/display.png" 2>&1 | tee qa/xvfb.log
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: linux-${{ matrix.arch }}-qa
+          path: |
+            qa/*.log
+            qa/*.out
+            qa/*.png
+
+  windows:
+    name: Windows CLI and ABI (${{ matrix.arch }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: windows-2025
+          - arch: arm64
+            runner: windows-11-arm
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: platforms/go.mod
+          cache: false
+      - name: Test and build on Windows
+        shell: pwsh
+        working-directory: platforms
+        env:
+          SIDEFRAME_EXPECTED_GOARCH: ${{ matrix.arch }}
+        run: |
+          if ((go env GOOS) -ne 'windows' -or (go env GOARCH) -ne $env:SIDEFRAME_EXPECTED_GOARCH) {
+            throw 'Go is targeting a different OS or architecture.'
+          }
+          $null = New-Item -ItemType Directory -Force ../qa
+          go test ./... 2>&1 | Tee-Object -FilePath ../qa/go-test.log
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          go build -trimpath -o ../qa/sideframe.exe ./cmd/sideframe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Verify the CLI and desktop inventory when available
+        shell: pwsh
+        run: |
+          & ./scripts/verify-windows.ps1 -Sideframe ./qa/sideframe.exe -AllowNoDesktop |
+            Tee-Object -FilePath qa/cli.json
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: windows-${{ matrix.arch }}-qa
+          path: |
+            qa/*.log
+            qa/*.json
+
+  windows-driver:
+    name: Windows interactive virtual display
+    if: github.event_name == 'workflow_dispatch' && inputs.verify_driver
+    runs-on: [self-hosted, Windows, sideframe-display]
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: platforms/go.mod
+          cache: false
+      - name: Build and test the preconfigured virtual output
+        shell: pwsh
+        run: |
+          $qa = Join-Path $env:RUNNER_TEMP ('sideframe-qa-' + $env:GITHUB_RUN_ID + '-' + $env:GITHUB_RUN_ATTEMPT)
+          $null = New-Item -ItemType Directory -Force $qa
+          "SIDEFRAME_QA_DIRECTORY=$qa" >> $env:GITHUB_ENV
+          Push-Location platforms
+          try {
+            go build -trimpath -o "$qa/sideframe.exe" ./cmd/sideframe
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          } finally {
+            Pop-Location
+          }
+          & ./scripts/verify-windows.ps1 -Sideframe "$qa/sideframe.exe" -UseSingleVirtualDisplay -Output "$qa/display.png" |
+            Tee-Object -FilePath "$qa/virtual-display.json"
+      - uses: actions/upload-artifact@v4
+        if: always() && env.SIDEFRAME_QA_DIRECTORY != ''
+        with:
+          name: windows-virtual-display-qa
+          path: |
+            ${{ env.SIDEFRAME_QA_DIRECTORY }}/*.json
+            ${{ env.SIDEFRAME_QA_DIRECTORY }}/*.png

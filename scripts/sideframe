@@ -1,0 +1,4 @@
+#!/bin/sh
+set -eu
+location=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+exec "$location/Sideframe.app/Contents/MacOS/sideframe" "$@"

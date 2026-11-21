@@ -1,0 +1,13 @@
+{
+  "name": "sideframe-tests",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test:macos": "node scripts/verify-macos.mjs",
+    "test:playwright": "node scripts/verify-playwright.mjs"
+  },
+  "devDependencies": {
+    "playwright": "1.65.1"
+  }
+}

@@ -1,0 +1,65 @@
+import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import { existsSync, readFileSync } from 'node:fs';
+import { basename, join, resolve } from 'node:path';
+import { binary, evidence, eventually, jsonFile, loadFocusHelper, requireSuccess, withService } from './qa-support.mjs';
+
+const directory = evidence();
+const app = resolve(process.argv[3]);
+const report = {ok: false};
+assert.equal(basename(app), 'Sideframe.app');
+assert.ok(existsSync(join(app, 'Contents', 'Info.plist')));
+assert.equal(binary, join(app, 'Contents', 'MacOS', 'sideframe'));
+
+function exactAppPIDs() {
+  return execFileSync('/bin/ps', ['-axww', '-o', 'pid=', '-o', 'command='], {encoding: 'utf8'})
+    .split('\n').map(line => /^\s*(\d+)\s+(.*)$/.exec(line))
+    .filter(match => match?.[2] === binary).map(match => Number(match[1]));
+}
+
+try {
+  assert.deepEqual(exactAppPIDs(), [], 'Use a fresh extracted app for this launch regression');
+  await withService(directory, async (call, {env}) => {
+    const display = requireSuccess(call('create', '--size', '1920x1080', '--name', 'Sideframe packaged launch', '--ttl', '90')).session;
+    const monitor = loadFocusHelper().startFocusEventMonitor();
+    let ownedPID;
+    try {
+      await monitor.ready;
+      execFileSync('/usr/bin/open', ['-g', '-n', '-a', app, '--env', `SIDEFRAME_RUNTIME_DIR=${env.SIDEFRAME_RUNTIME_DIR}`]);
+      await eventually(() => {
+        const pids = exactAppPIDs();
+        ownedPID = pids.length === 1 ? pids[0] : undefined;
+        return !!ownedPID;
+      }, 'packaged Sideframe UI process', 8000);
+      await eventually(() => {
+        const moved = call('move', display.id, '--pid', String(ownedPID), '--title', 'Sideframe');
+        return moved.ok;
+      }, 'visible Sideframe dashboard on the owned display', 10000);
+      const screenshot = join(directory, 'packaged-app-display.png');
+      requireSuccess(call('screenshot', display.id, '--output', screenshot));
+      assert.equal(readFileSync(screenshot).readUInt32BE(16), 1920);
+      report.screenshot = screenshot;
+      report.version = execFileSync(binary, ['--version'], {encoding: 'utf8'}).trim();
+    } finally {
+      if (ownedPID && exactAppPIDs().includes(ownedPID)) {
+        process.kill(ownedPID, 'SIGTERM');
+        await eventually(() => !exactAppPIDs().includes(ownedPID), 'exit packaged UI', 5000);
+      }
+      try {
+        await monitor.stop();
+        report.appActivationCount = monitor.events.filter(event => event.pid === ownedPID).length;
+        assert.equal(report.appActivationCount, 0);
+      } finally {
+        requireSuccess(call('close', display.id));
+      }
+    }
+  });
+  report.ok = true;
+  console.log('Packaged Sideframe.app launched through LaunchServices and remained in the background.');
+} catch (error) {
+  report.failure = error.stack;
+  console.error(error);
+  process.exitCode = 1;
+} finally {
+  jsonFile(join(directory, 'bundle.json'), report);
+}
