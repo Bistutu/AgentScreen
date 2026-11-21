@@ -39,7 +39,7 @@ Linux 版通过 Xvfb 启动独立 X11 桌面。进程退出或租约到期即释
 
 ## Windows 技术预览
 
-Windows 命令行可枚举当前桌面显示器。截图和窗口移动面向已由兼容驱动接入的非主扩展屏。使用单独的桌面区域可以隔离测试画面。Windows 包完成了交叉编译，实际驱动和桌面操作需要上机验证。 [Virtual Display Driver](https://github.com/VirtualDrivers/Virtual-Display-Driver)
+Windows 命令行可枚举当前桌面显示器。截图和窗口移动面向已由兼容驱动接入的非主扩展屏。x64 运行器已通过 4K 虚拟屏截图和窗口移动。ARM64 已通过独立屏接入和窗口移动，整屏截图仍有黑屏问题。 [Virtual Display Driver](https://github.com/VirtualDrivers/Virtual-Display-Driver)
 
 ```powershell
 .\sideframe.exe list --json
@@ -51,4 +51,4 @@ Windows 命令行可枚举当前桌面显示器。截图和窗口移动面向已
 
 使用远程系统运行验收。在 GitHub Actions 中运行 `Native Linux and Windows tests`。Linux 两种架构安装 Xvfb，实际验证 720p、4K、截图、并发会话和到期清理。Windows 两种架构运行 Go 单测、Win32 ABI 检查和 CLI。Windows 运行器有交互桌面时会额外枚举屏幕，并检查主屏拒绝截图。 [工作流](.github/workflows/native-platforms.yml) · [运行器规格](https://docs.github.com/en/actions/reference/runners/github-hosted-runners)
 
-Windows 虚拟输出验收使用有图形登录会话的专用远程 Windows 11 运行器，标签为 `sideframe-display`。预先配置一块由兼容驱动提供的非主扩展屏，在手动运行工作流时勾选 `verify_driver`。测试将独立的测试窗口移入该屏，核对前台窗口、截图尺寸和画面像素。结果由运行器保存在测试产物中。 [Windows 回归脚本](scripts/verify-windows.ps1)
+在临时 GitHub Windows 运行器上验收 4K 时，手动运行工作流并勾选 `verify_hosted_driver`。测试使用固定版本的签名驱动，结束后释放测试设备。使用预先配置扩展屏的专用远程 Windows 11 机器时，给运行器添加 `sideframe-display` 标签并勾选 `verify_driver`。两种方式都检查窗口位置、前台窗口、截图尺寸和画面像素。 [Windows 回归脚本](scripts/verify-windows.ps1)
