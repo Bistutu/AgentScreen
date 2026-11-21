@@ -4,6 +4,7 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+$PSNativeCommandUseErrorActionPreference = $false
 if ($env:GITHUB_ACTIONS -ne 'true' -or $env:RUNNER_ENVIRONMENT -ne 'github-hosted' -or
     $env:RUNNER_OS -ne 'Windows' -or $env:RUNNER_ARCH -ne 'X64') {
     throw 'Run this test in an ephemeral GitHub-hosted Windows x64 job.'
@@ -11,74 +12,64 @@ if ($env:GITHUB_ACTIONS -ne 'true' -or $env:RUNNER_ENVIRONMENT -ne 'github-hoste
 
 Add-Type -TypeDefinition @'
 using System;
+using System.ComponentModel;
 using System.Runtime.InteropServices;
-using System.Threading;
+using System.Text;
 
-public sealed class SideframeTestOutput : IDisposable {
-    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+public static class SideframeTestOutput {
+    [StructLayout(LayoutKind.Sequential)]
     private struct DeviceInfo {
         public uint Size;
-        public string InstanceId;
-        public IntPtr HardwareIds;
-        public IntPtr CompatibleIds;
-        public IntPtr ContainerId;
-        public uint Capabilities;
-        public string Description;
-        public string Location;
-        public string SecurityDescriptor;
+        public Guid ClassGuid;
+        public uint DeviceInstance;
+        public IntPtr Reserved;
     }
 
-    [UnmanagedFunctionPointer(CallingConvention.Winapi, CharSet = CharSet.Unicode)]
-    private delegate void Created(IntPtr device, int result, IntPtr context, string instanceId);
+    [DllImport("Setupapi.dll", SetLastError = true)]
+    private static extern IntPtr SetupDiCreateDeviceInfoList(ref Guid classGuid, IntPtr hwnd);
 
-    [DllImport("Cfgmgr32.dll", CharSet = CharSet.Unicode, ExactSpelling = true)]
-    private static extern int SwDeviceCreate(string enumerator, string parent, ref DeviceInfo info,
-        uint propertyCount, IntPtr properties, Created callback, IntPtr context, out IntPtr device);
+    [DllImport("Setupapi.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern bool SetupDiCreateDeviceInfo(IntPtr set, string name, ref Guid classGuid,
+        string description, IntPtr hwnd, uint flags, ref DeviceInfo info);
 
-    [DllImport("Cfgmgr32.dll", ExactSpelling = true)]
-    private static extern void SwDeviceClose(IntPtr device);
+    [DllImport("Setupapi.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern bool SetupDiSetDeviceRegistryProperty(IntPtr set, ref DeviceInfo info,
+        uint property, byte[] value, uint length);
 
-    private readonly ManualResetEventSlim ready = new ManualResetEventSlim();
-    private readonly Created callback;
-    private IntPtr device;
-    private int result;
-    public string InstanceId { get; private set; }
+    [DllImport("Setupapi.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern bool SetupDiGetDeviceInstanceId(IntPtr set, ref DeviceInfo info,
+        StringBuilder instanceId, uint size, IntPtr requiredSize);
 
-    public SideframeTestOutput() {
-        callback = (_, status, context, instanceId) => {
-            result = status;
-            InstanceId = instanceId;
-            ready.Set();
-        };
-        var info = new DeviceInfo {
-            Size = (uint)Marshal.SizeOf<DeviceInfo>(),
-            InstanceId = Guid.NewGuid().ToString("N"),
-            HardwareIds = Marshal.StringToHGlobalUni("MttVDD\0"),
-            // Removable, silent install and requires a matching driver package.
-            Capabilities = 0x1 | 0x2 | 0x8,
-            Description = "Sideframe QA display"
-        };
+    [DllImport("Setupapi.dll", SetLastError = true)]
+    private static extern bool SetupDiCallClassInstaller(uint request, IntPtr set, ref DeviceInfo info);
+
+    [DllImport("Setupapi.dll", SetLastError = true)]
+    private static extern bool SetupDiDestroyDeviceInfoList(IntPtr set);
+
+    private static void Check(bool ok, string operation) {
+        if (!ok) throw new Win32Exception(Marshal.GetLastWin32Error(), operation);
+    }
+
+    public static string Register() {
+        const uint GenerateID = 1, HardwareID = 1, RegisterDevice = 0x19;
+        var display = new Guid("4d36e968-e325-11ce-bfc1-08002be10318");
+        IntPtr set = SetupDiCreateDeviceInfoList(ref display, IntPtr.Zero);
+        Check(set != new IntPtr(-1), "Open device registration");
         try {
-            Marshal.ThrowExceptionForHR(SwDeviceCreate("SideframeQA", @"HTREE\ROOT\0", ref info,
-                0, IntPtr.Zero, callback, IntPtr.Zero, out device));
-            if (!ready.Wait(TimeSpan.FromSeconds(15)))
-                throw new TimeoutException("Windows did not enumerate the test display adapter.");
-            Marshal.ThrowExceptionForHR(result);
-        } catch {
-            Dispose();
-            throw;
+            var info = new DeviceInfo { Size = (uint)Marshal.SizeOf<DeviceInfo>() };
+            Check(SetupDiCreateDeviceInfo(set, "SideframeTestDisplay", ref display, "Sideframe QA display",
+                IntPtr.Zero, GenerateID, ref info), "Create root display device");
+            byte[] hardwareID = Encoding.Unicode.GetBytes(@"Root\MttVDD" + "\0\0");
+            Check(SetupDiSetDeviceRegistryProperty(set, ref info, HardwareID, hardwareID,
+                (uint)hardwareID.Length), "Set the signed driver's hardware ID");
+            var instance = new StringBuilder(256);
+            Check(SetupDiGetDeviceInstanceId(set, ref info, instance, (uint)instance.Capacity, IntPtr.Zero),
+                "Read the test device instance ID");
+            Check(SetupDiCallClassInstaller(RegisterDevice, set, ref info), "Register the test device");
+            return instance.ToString();
         } finally {
-            Marshal.FreeHGlobal(info.HardwareIds);
+            SetupDiDestroyDeviceInfoList(set);
         }
-    }
-
-    public void Dispose() {
-        if (device != IntPtr.Zero) {
-            SwDeviceClose(device);
-            device = IntPtr.Zero;
-        }
-        ready.Dispose();
-        GC.KeepAlive(callback);
     }
 }
 '@
@@ -87,7 +78,7 @@ $scratch = Join-Path $env:RUNNER_TEMP ("sideframe-driver-" + [Guid]::NewGuid().T
 $null = New-Item -ItemType Directory -Path $scratch
 $configuration = Join-Path $env:SystemDrive '\VirtualDisplayDriver'
 $ownsConfiguration = $false
-$display = $null
+$instance = $null
 $publisherStore = $null
 $addedPublisher = $false
 try {
@@ -116,7 +107,14 @@ try {
     }
     $inf = Join-Path $package 'MttVDD.inf'
     $pnputil = "$env:SystemRoot\System32\pnputil.exe"
-    $staging = Start-Process -FilePath $pnputil -ArgumentList @('/add-driver', ('"{0}"' -f $inf)) -NoNewWindow -PassThru
+    $null = New-Item -ItemType Directory -Path $configuration -ErrorAction Stop
+    $ownsConfiguration = $true
+    Copy-Item -LiteralPath (Join-Path $package 'vdd_settings.xml') -Destination $configuration
+    $before = (& $Sideframe list --json | ConvertFrom-Json).sessions
+    if ($LASTEXITCODE -ne 0) { throw 'Could not read the baseline display topology.' }
+    $instance = [SideframeTestOutput]::Register()
+    Write-Host "Created test device instance $instance"
+    $staging = Start-Process -FilePath $pnputil -ArgumentList @('/add-driver', ('"{0}"' -f $inf), '/install') -NoNewWindow -PassThru
     try {
         if (-not $staging.WaitForExit(45000)) {
             $staging.Kill($true)
@@ -130,12 +128,6 @@ try {
         $staging.Dispose()
     }
 
-    $null = New-Item -ItemType Directory -Path $configuration -ErrorAction Stop
-    $ownsConfiguration = $true
-    Copy-Item -LiteralPath (Join-Path $package 'vdd_settings.xml') -Destination $configuration
-    $before = (& $Sideframe list --json | ConvertFrom-Json).sessions
-    if ($LASTEXITCODE -ne 0) { throw 'Could not read the baseline display topology.' }
-    $display = [SideframeTestOutput]::new()
     $deadline = [DateTime]::UtcNow.AddSeconds(22)
     do {
         $inventory = & $Sideframe list --json | ConvertFrom-Json
@@ -146,13 +138,13 @@ try {
         Start-Sleep -Milliseconds 400
     } while ([DateTime]::UtcNow -lt $deadline)
     if ($attached.Count -ne 1) {
-        & "$env:SystemRoot\System32\pnputil.exe" /enum-devices /instanceid $display.InstanceId /drivers
+        & $pnputil /enum-devices /instanceid $instance /drivers | Out-Host
         throw 'The test driver did not add one extended virtual display.'
     }
     & "$PSScriptRoot\verify-windows.ps1" -Sideframe $Sideframe -Display $attached[0].device -Output $Output
     if ($LASTEXITCODE -ne 0) { throw 'The Windows virtual display test failed.' }
 } finally {
-    if ($display) { $display.Dispose() }
+    if ($instance) { & $pnputil /remove-device $instance | Out-Host }
     if ($publisherStore) {
         if ($addedPublisher) { $publisherStore.Remove($signature.SignerCertificate) }
         $publisherStore.Dispose()
