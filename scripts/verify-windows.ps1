@@ -18,7 +18,7 @@ if ($LASTEXITCODE -eq 0 -or $invalid.ok) { throw 'The CLI accepted an incomplete
 
 if (-not [Environment]::UserInteractive -and $AllowNoDesktop -and -not ($Display -or $UseSingleVirtualDisplay)) {
     [PSCustomObject]@{ cli = $true; desktopVerified = $false; reason = 'No interactive Windows desktop on this runner.' } | ConvertTo-Json
-    return
+    exit 0
 }
 
 $result = & $Sideframe list --json | ConvertFrom-Json
@@ -141,3 +141,6 @@ public static class SideframeDesktop {
     testedWindowMove = [bool]$Display
     foregroundUnchangedAtChecks = [bool]$Display
 } | ConvertTo-Json
+
+# The expected rejection leaves LASTEXITCODE nonzero on hosted PowerShell runners.
+exit 0
