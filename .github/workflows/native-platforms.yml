@@ -6,6 +6,7 @@ on:
       - platforms/**
       - scripts/verify-linux.sh
       - scripts/verify-windows.ps1
+      - scripts/verify-windows-hosted-driver.ps1
       - Tests/fixtures/windows-display.ps1
       - .github/workflows/native-platforms.yml
   pull_request:
@@ -13,12 +14,17 @@ on:
       - platforms/**
       - scripts/verify-linux.sh
       - scripts/verify-windows.ps1
+      - scripts/verify-windows-hosted-driver.ps1
       - Tests/fixtures/windows-display.ps1
       - .github/workflows/native-platforms.yml
   workflow_dispatch:
     inputs:
       verify_driver:
         description: Also test on the dedicated Windows runner with a virtual display
+        default: false
+        type: boolean
+      verify_hosted_driver:
+        description: Test a pinned signed display driver in a temporary Windows x64 runner
         default: false
         type: boolean
 
@@ -28,6 +34,7 @@ permissions:
 jobs:
   linux:
     name: Linux Xvfb (${{ matrix.arch }})
+    if: github.event_name != 'workflow_dispatch' || !inputs.verify_hosted_driver
     defaults:
       run:
         shell: bash
@@ -75,6 +82,7 @@ jobs:
 
   windows:
     name: Windows CLI and ABI (${{ matrix.arch }})
+    if: github.event_name != 'workflow_dispatch' || !inputs.verify_hosted_driver
     strategy:
       fail-fast: false
       matrix:
@@ -119,6 +127,39 @@ jobs:
           path: |
             qa/*.log
             qa/*.json
+
+  windows-hosted-driver:
+    name: Windows x64 signed virtual display
+    if: github.event_name == 'workflow_dispatch' && inputs.verify_hosted_driver
+    runs-on: windows-2025
+    timeout-minutes: 7
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: platforms/go.mod
+          cache: false
+      - name: Build Sideframe for the Windows desktop
+        shell: pwsh
+        working-directory: platforms
+        run: |
+          $null = New-Item -ItemType Directory -Force ../qa
+          go build -trimpath -o ../qa/sideframe.exe ./cmd/sideframe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Verify the isolated output and capture
+        shell: pwsh
+        run: |
+          & ./scripts/verify-windows-hosted-driver.ps1 -Sideframe ./qa/sideframe.exe -Output ./qa/driver.png |
+            Tee-Object -FilePath qa/driver.json
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: windows-hosted-driver-qa
+          path: |
+            qa/driver.json
+            qa/driver.png
 
   windows-driver:
     name: Windows interactive virtual display
