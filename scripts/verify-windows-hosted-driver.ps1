@@ -1,6 +1,7 @@
 param(
     [Parameter(Mandatory = $true)][string]$Sideframe,
-    [Parameter(Mandatory = $true)][string]$Output
+    [Parameter(Mandatory = $true)][string]$Output,
+    [ValidateSet('800x600', '1920x1080', '3840x2160')][string]$Size = '3840x2160'
 )
 
 $ErrorActionPreference = 'Stop'
@@ -109,7 +110,17 @@ try {
     $pnputil = "$env:SystemRoot\System32\pnputil.exe"
     $null = New-Item -ItemType Directory -Path $configuration -ErrorAction Stop
     $ownsConfiguration = $true
-    Copy-Item -LiteralPath (Join-Path $package 'vdd_settings.xml') -Destination $configuration
+    $width, $height = $Size -split 'x' | ForEach-Object { [int]$_ }
+    [xml]$settings = Get-Content -LiteralPath (Join-Path $package 'vdd_settings.xml') -Raw
+    $modes = $settings.vdd_settings.resolutions
+    $preferred = $modes.resolution | Where-Object {
+        [int]$_.width -eq $width -and [int]$_.height -eq $height
+    } | Select-Object -First 1
+    if (-not $preferred) { throw "The pinned driver configuration has no $Size mode." }
+    $mode = $preferred.CloneNode($true)
+    $modes.RemoveAll()
+    $null = $modes.AppendChild($mode)
+    $settings.Save((Join-Path $configuration 'vdd_settings.xml'))
     $before = (& $Sideframe list --json | ConvertFrom-Json).sessions
     if ($LASTEXITCODE -ne 0) { throw 'Could not read the baseline display topology.' }
     $instance = [SideframeTestOutput]::Register()
@@ -141,6 +152,10 @@ try {
         & $pnputil /enum-devices /instanceid $instance /drivers | Out-Host
         throw 'The test driver did not add one extended virtual display.'
     }
+    $bounds = $attached[0].bounds
+    $activeSize = "$($bounds.right - $bounds.left)x$($bounds.bottom - $bounds.top)"
+    if ($activeSize -ne $Size) { throw "Windows activated $activeSize for the requested $Size output." }
+    Write-Host "Test display active at $activeSize"
     & "$PSScriptRoot\verify-windows.ps1" -Sideframe $Sideframe -Display $attached[0].device -Output $Output
     if ($LASTEXITCODE -ne 0) { throw 'The Windows virtual display test failed.' }
 } finally {
