@@ -88,6 +88,8 @@ $null = New-Item -ItemType Directory -Path $scratch
 $configuration = Join-Path $env:SystemDrive '\VirtualDisplayDriver'
 $ownsConfiguration = $false
 $display = $null
+$publisherStore = $null
+$addedPublisher = $false
 try {
     $archive = Join-Path $scratch 'vdd.zip'
     $uri = 'https://github.com/VirtualDrivers/Virtual-Display-Driver/releases/download/25.7.23/VirtualDisplayDriver-x86.Driver.Only.zip'
@@ -103,8 +105,30 @@ try {
     if ($signature.Status -ne 'Valid' -or $signature.SignerCertificate.Subject -notmatch '(^|, )CN=SignPath Foundation(,|$)') {
         throw 'Windows did not verify the pinned driver catalog and its expected publisher.'
     }
-    & "$env:SystemRoot\System32\pnputil.exe" /add-driver (Join-Path $package 'MttVDD.inf')
-    if ($LASTEXITCODE -ne 0) { throw 'Windows rejected the driver package.' }
+    # PnP may request consent for an unfamiliar publisher, even with a valid catalog.
+    # This store belongs to the disposable runner and only the verified leaf is added.
+    $publisherStore = [System.Security.Cryptography.X509Certificates.X509Store]::new('TrustedPublisher', 'LocalMachine')
+    $publisherStore.Open('ReadWrite')
+    $known = $publisherStore.Certificates.Find('FindByThumbprint', $signature.SignerCertificate.Thumbprint, $false)
+    if ($known.Count -eq 0) {
+        $publisherStore.Add($signature.SignerCertificate)
+        $addedPublisher = $true
+    }
+    $inf = Join-Path $package 'MttVDD.inf'
+    $pnputil = "$env:SystemRoot\System32\pnputil.exe"
+    $staging = Start-Process -FilePath $pnputil -ArgumentList @('/add-driver', ('"{0}"' -f $inf)) -NoNewWindow -PassThru
+    try {
+        if (-not $staging.WaitForExit(45000)) {
+            $staging.Kill($true)
+            throw 'Windows Plug and Play did not finish staging the driver within 45 seconds.'
+        }
+        if ($staging.ExitCode -ne 0) { throw "Driver staging exited with code $($staging.ExitCode)." }
+    } catch {
+        Get-Content -LiteralPath "$env:SystemRoot\INF\setupapi.dev.log" -Tail 100 | Write-Host
+        throw
+    } finally {
+        $staging.Dispose()
+    }
 
     $null = New-Item -ItemType Directory -Path $configuration -ErrorAction Stop
     $ownsConfiguration = $true
@@ -129,6 +153,10 @@ try {
     if ($LASTEXITCODE -ne 0) { throw 'The Windows virtual display test failed.' }
 } finally {
     if ($display) { $display.Dispose() }
+    if ($publisherStore) {
+        if ($addedPublisher) { $publisherStore.Remove($signature.SignerCertificate) }
+        $publisherStore.Dispose()
+    }
     if ($ownsConfiguration) { Remove-Item -Recurse -Force -LiteralPath $configuration }
     Remove-Item -Recurse -Force -LiteralPath $scratch
 }
