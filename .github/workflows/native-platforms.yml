@@ -24,7 +24,7 @@ on:
         default: false
         type: boolean
       verify_hosted_driver:
-        description: Test a pinned signed display driver in a temporary Windows x64 runner
+        description: Test pinned signed display drivers on hosted Windows runners
         default: false
         type: boolean
 
@@ -129,9 +129,17 @@ jobs:
             qa/*.json
 
   windows-hosted-driver:
-    name: Windows x64 signed virtual display
+    name: Windows signed virtual display (${{ matrix.arch }})
     if: github.event_name == 'workflow_dispatch' && inputs.verify_hosted_driver
-    runs-on: windows-2025
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: windows-2025
+          - arch: arm64
+            runner: windows-11-arm
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 7
     steps:
       - uses: actions/checkout@v4
@@ -144,7 +152,12 @@ jobs:
       - name: Build Sideframe for the Windows desktop
         shell: pwsh
         working-directory: platforms
+        env:
+          SIDEFRAME_EXPECTED_GOARCH: ${{ matrix.arch }}
         run: |
+          if ((go env GOOS) -ne 'windows' -or (go env GOARCH) -ne $env:SIDEFRAME_EXPECTED_GOARCH) {
+            throw 'Go is targeting a different OS or architecture.'
+          }
           $null = New-Item -ItemType Directory -Force ../qa
           go build -trimpath -o ../qa/sideframe.exe ./cmd/sideframe
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
@@ -156,7 +169,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: windows-hosted-driver-qa
+          name: windows-hosted-driver-${{ matrix.arch }}-qa
           path: |
             qa/driver.json
             qa/driver.png

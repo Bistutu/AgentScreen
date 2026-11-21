@@ -6,10 +6,21 @@ param(
 
 $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $false
-if ($env:GITHUB_ACTIONS -ne 'true' -or $env:RUNNER_ENVIRONMENT -ne 'github-hosted' -or
-    $env:RUNNER_OS -ne 'Windows' -or $env:RUNNER_ARCH -ne 'X64') {
-    throw 'Run this test in an ephemeral GitHub-hosted Windows x64 job.'
+$packages = @{
+    X64 = @{
+        File = 'VirtualDisplayDriver-x86.Driver.Only.zip'
+        SHA256 = 'e24210692b442b39af763536330ce78b423f19342b7a7792c26de3944e418b3a'
+    }
+    ARM64 = @{
+        File = 'VirtualDisplayDriver-ARM64.Driver.Only.zip'
+        SHA256 = 'dcd487161469c726bab60f174a7e7f70ee02afd437cad0d5c0e6755953de5a25'
+    }
 }
+if ($env:GITHUB_ACTIONS -ne 'true' -or $env:RUNNER_ENVIRONMENT -ne 'github-hosted' -or
+    $env:RUNNER_OS -ne 'Windows' -or -not $env:RUNNER_ARCH -or -not $packages.ContainsKey($env:RUNNER_ARCH)) {
+    throw 'Run this test in an ephemeral GitHub-hosted Windows x64 or ARM64 job.'
+}
+$release = $packages[$env:RUNNER_ARCH]
 
 Add-Type -TypeDefinition @'
 using System;
@@ -84,10 +95,9 @@ $publisherStore = $null
 $addedPublisher = $false
 try {
     $archive = Join-Path $scratch 'vdd.zip'
-    $uri = 'https://github.com/VirtualDrivers/Virtual-Display-Driver/releases/download/25.7.23/VirtualDisplayDriver-x86.Driver.Only.zip'
-    $sha256 = 'e24210692b442b39af763536330ce78b423f19342b7a7792c26de3944e418b3a'
+    $uri = "https://github.com/VirtualDrivers/Virtual-Display-Driver/releases/download/25.7.23/$($release.File)"
     Invoke-WebRequest -Uri $uri -OutFile $archive -TimeoutSec 60
-    if ((Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash -ne $sha256) {
+    if ((Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash -ne $release.SHA256) {
         throw 'The driver archive differs from the pinned release.'
     }
     Expand-Archive -LiteralPath $archive -DestinationPath $scratch
