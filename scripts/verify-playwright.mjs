@@ -4,6 +4,7 @@ import { createServer } from 'node:http';
 import { once } from 'node:events';
 import { setTimeout as delay } from 'node:timers/promises';
 import { mkdtempSync, readFileSync, readdirSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { randomUUID } from 'node:crypto';
@@ -13,13 +14,13 @@ const directory = evidence();
 const report = { ok: false, cases: [], diagnostics: [] };
 const { chromium } = loadPlaywright();
 const helper = loadFocusHelper();
-const extensionPath = process.env.SIDEFRAME_EXTENSION_DIR;
-let translationURL = process.env.SIDEFRAME_TRANSLATION_URL;
+const extensionPath = process.env.AGENTSCREEN_EXTENSION_DIR;
+let translationURL = process.env.AGENTSCREEN_TRANSLATION_URL;
 const extensionDiagnostics = translationURL ? startExtensionDiagnostics() : null;
 let server;
 try {
   if (translationURL === 'fixture') {
-    const source = readFileSync(join(root, 'tests/fixtures/translation.html'));
+    const source = readFileSync(join(root, 'Tests/fixtures/translation.html'));
     server = createServer((request, response) => {
       if (request.url !== '/') { response.writeHead(204).end(); return; }
       response.writeHead(200, {'Content-Type': 'text/html; charset=utf-8', 'Content-Language': 'en'});
@@ -30,16 +31,16 @@ try {
     translationURL = `http://127.0.0.1:${server.address().port}/`;
   }
   await withService(directory, async (call, { controller, pid }) => {
-    if (translationURL && !extensionPath) throw new Error('Specify SIDEFRAME_EXTENSION_DIR for the translation test.');
-    const measure = process.env.SIDEFRAME_MEASURE_IDLE === '1';
+    if (translationURL && !extensionPath) throw new Error('Specify AGENTSCREEN_EXTENSION_DIR for the translation test.');
+    const measure = process.env.AGENTSCREEN_MEASURE_IDLE === '1';
     const measuredPIDs = measure ? {daemon: pid, windowServer: windowServerPID()} : {};
     if (measure) {
       report.noDisplaySample = await sampleDesktop(measuredPIDs, controller.signal);
     }
     const display = requireSuccess(call('create', '--size', '1920x1080', '--name',
-      `Sideframe browser ${randomUUID().slice(0, 8)}`, '--ttl', '180')).session;
+      `AgentScreen browser ${randomUUID().slice(0, 8)}`, '--ttl', '180')).session;
     report.display = display;
-    const profile = mkdtempSync('/tmp/sf-browser-');
+    const profile = mkdtempSync(join(tmpdir(), 'sf-browser-'));
     let browserClosed = false;
     let browser;
     const monitor = helper.startFocusEventMonitor();
@@ -64,9 +65,9 @@ try {
       page.on('console', message => {
         if (['error', 'warning'].includes(message.type())) report.diagnostics.push(message.text());
       });
-      const fixture = pathToFileURL(join(root, 'tests/fixtures/workspace.html'));
+      const fixture = pathToFileURL(join(root, 'Tests/fixtures/workspace.html'));
       await page.goto(fixture.href);
-      assert.equal(await page.title(), 'Sideframe browser regression');
+      assert.equal(await page.title(), 'AgentScreen browser regression');
       const task = page.getByRole('button', {name: 'Run task'});
       await task.click();
       const status = page.getByRole('status');
@@ -134,11 +135,11 @@ try {
         report.cases.push('unpacked MV3 extension loaded in its own profile');
         if (translationURL) {
           extensionDiagnostics.setExtensionId(report.extension.id);
-          await extensionDiagnostics.attachPage(page, 'sideframe-translation');
+          await extensionDiagnostics.attachPage(page, 'agentscreen-translation');
           extensionDiagnostics.setPhase('initialize-clean-profile');
           const popup = await helper.newPageWithoutForeground(browser.context);
           try {
-            await extensionDiagnostics.attachPage(popup, 'sideframe-fluentread-popup');
+            await extensionDiagnostics.attachPage(popup, 'agentscreen-fluentread-popup');
             await popup.goto(`chrome-extension://${report.extension.id}/popup.html`, {waitUntil: 'domcontentloaded'});
             await popup.locator('body').waitFor();
             await delay(400);

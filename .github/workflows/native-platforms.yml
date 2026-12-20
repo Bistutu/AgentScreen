@@ -1,24 +1,44 @@
-name: Native Linux and Windows tests
+name: Native Linux, macOS, and Windows tests
 
 on:
   push:
     paths:
       - platforms/**
+      - Sources/**
+      - Tests/**
+      - Package.swift
+      - brand/**
+      - scripts/package-macos.sh
       - scripts/verify-linux.sh
       - scripts/verify-windows.ps1
-      - Tests/fixtures/windows-display.ps1
+      - scripts/verify-windows-hosted-driver.ps1
+      - scripts/*.mjs
+      - package.json
+      - package-lock.json
       - .github/workflows/native-platforms.yml
   pull_request:
     paths:
       - platforms/**
+      - Sources/**
+      - Tests/**
+      - Package.swift
+      - brand/**
+      - scripts/package-macos.sh
       - scripts/verify-linux.sh
       - scripts/verify-windows.ps1
-      - Tests/fixtures/windows-display.ps1
+      - scripts/verify-windows-hosted-driver.ps1
+      - scripts/*.mjs
+      - package.json
+      - package-lock.json
       - .github/workflows/native-platforms.yml
   workflow_dispatch:
     inputs:
       verify_driver:
         description: Also test on the dedicated Windows runner with a virtual display
+        default: false
+        type: boolean
+      verify_hosted_driver:
+        description: Test pinned signed display drivers on hosted Windows runners
         default: false
         type: boolean
 
@@ -28,6 +48,7 @@ permissions:
 jobs:
   linux:
     name: Linux Xvfb (${{ matrix.arch }})
+    if: github.event_name != 'workflow_dispatch' || !inputs.verify_hosted_driver
     defaults:
       run:
         shell: bash
@@ -42,29 +63,35 @@ jobs:
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 12
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
-      - uses: actions/setup-go@v5
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
         with:
           go-version-file: platforms/go.mod
           cache: false
-      - name: Install Xvfb and X11 test utilities
+      - name: Install Xvfb and X11 test utilities (no ImageMagick required)
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends xvfb x11-utils x11-xserver-utils imagemagick
-      - name: Test and build for the running architecture
+          sudo apt-get install -y --no-install-recommends xvfb x11-utils x11-xserver-utils python3
+      - name: Vet, test with race detector, and build static binary
         working-directory: platforms
         env:
-          SIDEFRAME_EXPECTED_GOARCH: ${{ matrix.arch }}
+          AGENTSCREEN_EXPECTED_GOARCH: ${{ matrix.arch }}
         run: |
-          test "$(go env GOOS)/$(go env GOARCH)" = "linux/$SIDEFRAME_EXPECTED_GOARCH"
+          test "$(go env GOOS)/$(go env GOARCH)" = "linux/$AGENTSCREEN_EXPECTED_GOARCH"
           mkdir -p ../qa
-          go test -coverprofile=../qa/go-coverage.out ./... 2>&1 | tee ../qa/go-test.log
-          go build -trimpath -o ../qa/sideframe-linux ./cmd/sideframe
+          go vet ./... 2>&1 | tee ../qa/go-vet.log
+          go test -race -coverprofile=../qa/go-coverage.out ./... 2>&1 | tee ../qa/go-test.log
+          CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o ../qa/agentscreen-linux ./cmd/agentscreen
       - name: Verify real headless X11 sessions
-        run: sh scripts/verify-linux.sh "$PWD/qa/sideframe-linux" "$PWD/qa/display.png" 2>&1 | tee qa/xvfb.log
-      - uses: actions/upload-artifact@v4
+        run: sh scripts/verify-linux.sh "$PWD/qa/agentscreen-linux" "$PWD/qa/display.png" 2>&1 | tee qa/xvfb.log
+      - name: Verify skill sync and syntax-check JS scripts
+        run: |
+          cmp -s skills/agentscreen/SKILL.md platforms/internal/mcp/SKILL.md
+          node --check site/app.js
+          for script in scripts/*.mjs; do node --check "$script"; done
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: always()
         with:
           name: linux-${{ matrix.arch }}-qa
@@ -73,8 +100,31 @@ jobs:
             qa/*.out
             qa/*.png
 
+  macos:
+    name: macOS Swift build & unit tests
+    if: github.event_name != 'workflow_dispatch' || !inputs.verify_hosted_driver
+    runs-on: macos-15
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Run Swift unit tests and build CLI
+        run: |
+          mkdir -p qa
+          swift test --enable-code-coverage 2>&1 | tee qa/swift-test.log
+          swift build 2>&1 | tee qa/swift-build.log
+          .build/debug/agentscreen --help
+          .build/debug/agentscreen --version
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: always()
+        with:
+          name: macos-swift-qa
+          path: qa/*.log
+
   windows:
     name: Windows CLI and ABI (${{ matrix.arch }})
+    if: github.event_name != 'workflow_dispatch' || !inputs.verify_hosted_driver
     strategy:
       fail-fast: false
       matrix:
@@ -86,33 +136,35 @@ jobs:
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
-      - uses: actions/setup-go@v5
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
         with:
           go-version-file: platforms/go.mod
           cache: false
-      - name: Test and build on Windows
+      - name: Vet, test, and build on Windows
         shell: pwsh
         working-directory: platforms
         env:
-          SIDEFRAME_EXPECTED_GOARCH: ${{ matrix.arch }}
+          AGENTSCREEN_EXPECTED_GOARCH: ${{ matrix.arch }}
         run: |
-          if ((go env GOOS) -ne 'windows' -or (go env GOARCH) -ne $env:SIDEFRAME_EXPECTED_GOARCH) {
+          if ((go env GOOS) -ne 'windows' -or (go env GOARCH) -ne $env:AGENTSCREEN_EXPECTED_GOARCH) {
             throw 'Go is targeting a different OS or architecture.'
           }
           $null = New-Item -ItemType Directory -Force ../qa
+          go vet ./... 2>&1 | Tee-Object -FilePath ../qa/go-vet.log
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           go test ./... 2>&1 | Tee-Object -FilePath ../qa/go-test.log
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          go build -trimpath -o ../qa/sideframe.exe ./cmd/sideframe
+          go build -trimpath -o ../qa/agentscreen.exe ./cmd/agentscreen
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Verify the CLI and desktop inventory when available
         shell: pwsh
         run: |
-          & ./scripts/verify-windows.ps1 -Sideframe ./qa/sideframe.exe -AllowNoDesktop |
+          & ./scripts/verify-windows.ps1 -AgentScreen ./qa/agentscreen.exe -AllowNoDesktop |
             Tee-Object -FilePath qa/cli.json
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: always()
         with:
           name: windows-${{ matrix.arch }}-qa
@@ -120,38 +172,91 @@ jobs:
             qa/*.log
             qa/*.json
 
+  windows-hosted-driver:
+    name: Windows signed virtual display (${{ matrix.arch }})
+    if: github.event_name == 'workflow_dispatch' && inputs.verify_hosted_driver
+    continue-on-error: ${{ matrix.arch == 'arm64' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: windows-2025
+          - arch: arm64
+            runner: windows-11-arm
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 7
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+        with:
+          go-version-file: platforms/go.mod
+          cache: false
+      - name: Build AgentScreen for the Windows desktop
+        shell: pwsh
+        working-directory: platforms
+        env:
+          AGENTSCREEN_EXPECTED_GOARCH: ${{ matrix.arch }}
+        run: |
+          if ((go env GOOS) -ne 'windows' -or (go env GOARCH) -ne $env:AGENTSCREEN_EXPECTED_GOARCH) {
+            throw 'Go is targeting a different OS or architecture.'
+          }
+          $null = New-Item -ItemType Directory -Force ../qa
+          go build -trimpath -o ../qa/agentscreen.exe ./cmd/agentscreen
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Verify the isolated output and capture
+        shell: pwsh
+        run: |
+          & ./scripts/verify-windows-hosted-driver.ps1 -AgentScreen ./qa/agentscreen.exe -Output ./qa/driver.png |
+            Tee-Object -FilePath qa/driver.json
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: always()
+        with:
+          name: windows-hosted-driver-${{ matrix.arch }}-qa
+          path: |
+            qa/driver.json
+            qa/driver.png
+
   windows-driver:
     name: Windows interactive virtual display
     if: github.event_name == 'workflow_dispatch' && inputs.verify_driver
-    runs-on: [self-hosted, Windows, sideframe-display]
+    runs-on: [self-hosted, Windows, agentscreen-display]
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
-      - uses: actions/setup-go@v5
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
         with:
           go-version-file: platforms/go.mod
           cache: false
       - name: Build and test the preconfigured virtual output
         shell: pwsh
         run: |
-          $qa = Join-Path $env:RUNNER_TEMP ('sideframe-qa-' + $env:GITHUB_RUN_ID + '-' + $env:GITHUB_RUN_ATTEMPT)
+          $qa = Join-Path $env:RUNNER_TEMP ('agentscreen-qa-' + $env:GITHUB_RUN_ID + '-' + $env:GITHUB_RUN_ATTEMPT)
           $null = New-Item -ItemType Directory -Force $qa
-          "SIDEFRAME_QA_DIRECTORY=$qa" >> $env:GITHUB_ENV
-          Push-Location platforms
+          "AGENTSCREEN_QA_DIRECTORY=$qa" >> $env:GITHUB_ENV
           try {
-            go build -trimpath -o "$qa/sideframe.exe" ./cmd/sideframe
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            Push-Location platforms
+            try {
+              go build -trimpath -o "$qa/agentscreen.exe" ./cmd/agentscreen
+              if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            } finally {
+              Pop-Location
+            }
+            & ./scripts/verify-windows.ps1 -AgentScreen "$qa/agentscreen.exe" -UseSingleVirtualDisplay -Output "$qa/display.png" |
+              Tee-Object -FilePath "$qa/virtual-display.json"
           } finally {
-            Pop-Location
+            if ($env:AGENTSCREEN_QA_DIRECTORY -and (Test-Path -LiteralPath $env:AGENTSCREEN_QA_DIRECTORY)) {
+              Write-Host "QA artifacts staged in $env:AGENTSCREEN_QA_DIRECTORY"
+            }
           }
-          & ./scripts/verify-windows.ps1 -Sideframe "$qa/sideframe.exe" -UseSingleVirtualDisplay -Output "$qa/display.png" |
-            Tee-Object -FilePath "$qa/virtual-display.json"
-      - uses: actions/upload-artifact@v4
-        if: always() && env.SIDEFRAME_QA_DIRECTORY != ''
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: always() && env.AGENTSCREEN_QA_DIRECTORY != ''
         with:
           name: windows-virtual-display-qa
           path: |
-            ${{ env.SIDEFRAME_QA_DIRECTORY }}/*.json
-            ${{ env.SIDEFRAME_QA_DIRECTORY }}/*.png
+            ${{ env.AGENTSCREEN_QA_DIRECTORY }}/*.json
+            ${{ env.AGENTSCREEN_QA_DIRECTORY }}/*.png

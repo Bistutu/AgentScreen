@@ -67,7 +67,7 @@ try {
     await eventually(() => requireSuccess(call('list')).sessions.length === 0, 'time-limited lease to expire');
     report.cases.push('lease renewal and automatic expiry');
 
-    const debug = resolve(process.env.SIDEFRAME_DEBUG_BIN || join(root, '.build/debug/sideframe'));
+    const debug = resolve(process.env.AGENTSCREEN_DEBUG_BIN || join(root, '.build/debug/agentscreen'));
     if (existsSync(debug)) {
       const output = join(directory, 'ui');
       execFileSync(debug, ['__verify_ui', output], {env, timeout: 75000, stdio: 'inherit'});

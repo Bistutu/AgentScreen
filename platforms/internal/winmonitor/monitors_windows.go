@@ -2,6 +2,7 @@ package winmonitor
 
 import (
 	"fmt"
+	"sync"
 	"syscall"
 	"unsafe"
 )
@@ -37,6 +38,18 @@ var (
 	setWindowPos    = user32.NewProc("SetWindowPos")
 	getDC           = user32.NewProc("GetDC")
 	releaseDC       = user32.NewProc("ReleaseDC")
+
+	enumMonitorsMu       sync.Mutex
+	enumMonitorsOnce     sync.Once
+	enumMonitorsCallback uintptr
+	enumMonitorsAdapters map[string]displayDevice
+	enumMonitorsResult   []Monitor
+
+	enumWindowsMu       sync.Mutex
+	enumWindowsOnce     sync.Once
+	enumWindowsCallback uintptr
+	enumWindowsPID      uint32
+	enumWindowsResult   []uintptr
 )
 
 func EnableDesktopPixels() {
@@ -57,23 +70,33 @@ func List() ([]Monitor, error) {
 		adapters[syscall.UTF16ToString(device.Name[:])] = device
 	}
 
-	monitors := make([]Monitor, 0)
-	cb := syscall.NewCallback(func(handle, dc, bounds, data uintptr) uintptr {
-		info := monitorInfo{Size: uint32(unsafe.Sizeof(monitorInfo{}))}
-		ok, _, _ := getMonitorInfo.Call(handle, uintptr(unsafe.Pointer(&info)))
-		if ok != 0 {
-			name := syscall.UTF16ToString(info.Device[:])
-			adapter := adapters[name]
-			description := syscall.UTF16ToString(adapter.Description[:])
-			monitors = append(monitors, Monitor{
-				Device: name, Adapter: description, Bounds: info.Bounds, WorkArea: info.WorkArea,
-				Primary:           info.Flags&1 != 0,
-				RecognizedVirtual: recognizedAdapter(syscall.UTF16ToString(adapter.ID[:]), description),
-			})
-		}
-		return 1
+	enumMonitorsOnce.Do(func() {
+		enumMonitorsCallback = syscall.NewCallback(func(handle, dc, bounds, data uintptr) uintptr {
+			info := monitorInfo{Size: uint32(unsafe.Sizeof(monitorInfo{}))}
+			ok, _, _ := getMonitorInfo.Call(handle, uintptr(unsafe.Pointer(&info)))
+			if ok != 0 {
+				name := syscall.UTF16ToString(info.Device[:])
+				adapter := enumMonitorsAdapters[name]
+				description := syscall.UTF16ToString(adapter.Description[:])
+				enumMonitorsResult = append(enumMonitorsResult, Monitor{
+					Device: name, Adapter: description, Bounds: info.Bounds, WorkArea: info.WorkArea,
+					Primary:           info.Flags&1 != 0,
+					RecognizedVirtual: recognizedAdapter(syscall.UTF16ToString(adapter.ID[:]), description),
+				})
+			}
+			return 1
+		})
 	})
-	ok, _, err := enumMonitors.Call(0, 0, cb, 0)
+
+	enumMonitorsMu.Lock()
+	enumMonitorsAdapters = adapters
+	enumMonitorsResult = make([]Monitor, 0)
+	ok, _, err := enumMonitors.Call(0, 0, enumMonitorsCallback, 0)
+	monitors := enumMonitorsResult
+	enumMonitorsAdapters = nil
+	enumMonitorsResult = nil
+	enumMonitorsMu.Unlock()
+
 	if ok == 0 {
 		return nil, fmt.Errorf("enumerate active displays: %w", err)
 	}
@@ -89,21 +112,30 @@ func Virtual(device string) (Monitor, error) {
 }
 
 func Move(monitor Monitor, pid uint32, index int) error {
-	var windows []uintptr
-	cb := syscall.NewCallback(func(window, data uintptr) uintptr {
-		var owner uint32
-		getWindowPID.Call(window, uintptr(unsafe.Pointer(&owner)))
-		if owner != pid {
+	enumWindowsOnce.Do(func() {
+		enumWindowsCallback = syscall.NewCallback(func(window, data uintptr) uintptr {
+			var owner uint32
+			getWindowPID.Call(window, uintptr(unsafe.Pointer(&owner)))
+			if owner != enumWindowsPID {
+				return 1
+			}
+			visible, _, _ := isWindowVisible.Call(window)
+			minimized, _, _ := isIconic.Call(window)
+			if visible != 0 && minimized == 0 {
+				enumWindowsResult = append(enumWindowsResult, window)
+			}
 			return 1
-		}
-		visible, _, _ := isWindowVisible.Call(window)
-		minimized, _, _ := isIconic.Call(window)
-		if visible != 0 && minimized == 0 {
-			windows = append(windows, window)
-		}
-		return 1
+		})
 	})
-	enumWindows.Call(cb, 0)
+
+	enumWindowsMu.Lock()
+	enumWindowsPID = pid
+	enumWindowsResult = nil
+	enumWindows.Call(enumWindowsCallback, 0)
+	windows := enumWindowsResult
+	enumWindowsResult = nil
+	enumWindowsMu.Unlock()
+
 	if index == -1 && len(windows) == 1 {
 		index = 0
 	}

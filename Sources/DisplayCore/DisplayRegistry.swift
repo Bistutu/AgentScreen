@@ -62,7 +62,7 @@ public final class DisplayRegistry {
 
         let taken = Set(entries.map { $0.name.lowercased() }).union(pendingNames)
         let name = try input.map(Self.validatedName) ??
-            (1...Self.maximumDisplays).lazy.map { "Sideframe \($0)" }.first { !taken.contains($0.lowercased()) }!
+            (1...Self.maximumDisplays).lazy.map { "AgentScreen \($0)" }.first { !taken.contains($0.lowercased()) }!
         let key = name.lowercased()
         guard !taken.contains(key) else {
             throw DisplayFailure(.nameInUse, "A display named “\(name)” already exists.")

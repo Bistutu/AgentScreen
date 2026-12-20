@@ -1,0 +1,285 @@
+<!doctype html>
+<html lang="zh-Hans">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>AgentScreen — 面向 QA 与 AI Agent 的不抢焦点虚拟显示器与证据底座</title>
+  <meta name="description" content="开源虚拟显示器工具：面向 Playwright、浏览器扩展、原生桌面应用与 AI Agent。Linux 纯 Go MIT-SHM 抓帧（无需 ImageMagick），macOS CGVirtualDisplay，双协议 MCP，Apache-2.0。" />
+  <link rel="icon" href="../assets/mark.svg" type="image/svg+xml" />
+  <link rel="stylesheet" href="../styles.css" />
+</head>
+<body>
+  <header class="site-header">
+    <div class="wrap nav">
+      <a class="brand" href="./">
+        <img src="../assets/mark.svg" alt="" width="28" height="28" />
+        <span>AgentScreen</span>
+      </a>
+      <nav class="nav-links" aria-label="主导航">
+        <a href="#quickstart">快速开始</a>
+        <a href="#benchmarks">实测基准</a>
+        <a href="#platforms">平台矩阵</a>
+        <a href="./faq.html">问答 FAQ</a>
+      </nav>
+      <div class="nav-actions">
+        <a class="lang-switch" href="../">English</a>
+        <a class="btn btn-secondary" style="height:34px;padding:0 12px;font-size:13px;" href="https://github.com/Bistutu/AgentScreen">GitHub</a>
+      </div>
+    </div>
+  </header>
+
+  <main>
+    <section class="hero">
+      <div class="wrap hero-grid">
+        <div>
+          <h1>给自动化一块独立屏幕，别打扰你的主桌面。</h1>
+          <p class="lead">AgentScreen 为 Playwright、MV3 浏览器扩展、原生桌面应用和 AI 编程 Agent 提供瞬态、不抢焦点的虚拟显示器与可核验 SHA-256 证据清单——无需启动几个 GB 的虚拟机。</p>
+          <div class="hero-cta">
+            <a class="btn btn-primary" href="#quickstart">快速开始</a>
+            <a class="btn btn-secondary" href="./faq.html">查看问答 / FAQ</a>
+          </div>
+          <div class="hero-meta">
+            <span>Apache-2.0</span>
+            <span>Linux 静态二进制 ~3.4 MB</span>
+            <span>MCP 2026-07-28 + 兼容旧版</span>
+          </div>
+        </div>
+
+        <figure class="stage-card" aria-label="独立虚拟显示器拓扑示意图">
+          <div class="stage-header">
+            <span>显示拓扑</span>
+            <span style="color:#94f0c2;">主屏焦点不受影响</span>
+          </div>
+          <svg class="stage-svg" viewBox="0 0 460 270" role="img" aria-label="主屏幕保持正常编辑工作，AgentScreen 在独立虚拟屏幕运行有头浏览器或原生应用">
+            <rect x="14" y="22" width="206" height="148" rx="10" fill="#0d1419" stroke="#2c3e49" stroke-width="1.5"/>
+            <rect x="14" y="22" width="206" height="24" rx="10" fill="#17222b"/>
+            <rect x="14" y="36" width="206" height="10" fill="#17222b"/>
+            <circle cx="30" cy="34" r="3.5" fill="#3a4f5c"/>
+            <circle cx="42" cy="34" r="3.5" fill="#3a4f5c"/>
+            <circle cx="54" cy="34" r="3.5" fill="#3a4f5c"/>
+            <text x="117" y="38" fill="#98afb6" font-family="PingFang SC, sans-serif" font-size="10" text-anchor="middle">你的主屏幕</text>
+            <rect x="28" y="62" width="118" height="10" rx="3" fill="#22323d"/>
+            <rect x="28" y="80" width="160" height="8" rx="3" fill="#1a2730"/>
+            <rect x="28" y="96" width="142" height="8" rx="3" fill="#1a2730"/>
+            <rect x="28" y="122" width="90" height="26" rx="5" fill="#18242d" stroke="#2c3e49"/>
+            <text x="73" y="139" fill="#cbdbe0" font-family="PingFang SC, sans-serif" font-size="10" text-anchor="middle">编辑器 / 会议</text>
+
+            <path d="M228 96 L246 96" stroke="#324653" stroke-width="1.5" stroke-dasharray="3 3"/>
+
+            <rect x="252" y="54" width="194" height="148" rx="10" fill="#0d1715" stroke="#94f0c2" stroke-opacity="0.7" stroke-width="1.5"/>
+            <rect x="252" y="54" width="194" height="24" rx="10" fill="#132520"/>
+            <rect x="252" y="68" width="194" height="10" fill="#132520"/>
+            <circle cx="268" cy="66" r="3.5" fill="#94f0c2"/>
+            <text x="355" y="70" fill="#94f0c2" font-family="PingFang SC, sans-serif" font-size="10" text-anchor="middle">独立虚拟屏幕</text>
+            <rect x="266" y="92" width="166" height="62" rx="6" fill="#0b1116" stroke="#264037"/>
+            <text x="278" y="114" fill="#edf4f4" font-family="PingFang SC, sans-serif" font-size="10.5">有头 Chromium / 原生应用</text>
+            <text x="278" y="131" fill="#98afb6" font-family="JetBrains Mono, monospace" font-size="9.5">1920x1080 · TTL 900s</text>
+            <rect x="278" y="140" width="84" height="6" rx="3" fill="#94f0c2" fill-opacity="0.78"/>
+            <text x="349" y="182" fill="#98afb6" font-family="JetBrains Mono, monospace" font-size="9.5" text-anchor="middle">MIT-SHM 0600 · SCK</text>
+
+            <rect x="14" y="218" width="432" height="36" rx="8" fill="#10181f" stroke="#23323c"/>
+            <text x="28" y="240" fill="#98afb6" font-family="PingFang SC, sans-serif" font-size="10.5">证据清单：</text>
+            <text x="96" y="240" fill="#edf4f4" font-family="JetBrains Mono, monospace" font-size="10.5">frame.png  ·  sha256  ·  nonUniformPixels: true</text>
+          </svg>
+        </figure>
+      </div>
+    </section>
+
+    <section class="section" id="quickstart">
+      <div class="wrap">
+        <div class="section-head">
+          <h2>为脚本、CI 与 Coding Agent 而生</h2>
+          <p>组合 <code>playwright-cli</code>、CDP、<code>chrome-devtools-mcp</code>、<code>cua-driver</code> 或 <code>agent-desktop</code> 使用。支持方向键切换标签。</p>
+        </div>
+
+        <div class="console" data-tabs>
+          <div class="console-bar">
+            <div class="tablist" role="tablist" aria-label="AgentScreen 命令示例">
+              <button class="tab" role="tab" aria-selected="true" data-target="linux">Linux 运行</button>
+              <button class="tab" role="tab" aria-selected="false" data-target="macos">macOS 创建</button>
+              <button class="tab" role="tab" aria-selected="false" data-target="capture">截图 JSON</button>
+              <button class="tab" role="tab" aria-selected="false" data-target="mcp">MCP 安装</button>
+              <button class="tab" role="tab" aria-selected="false" data-target="doctor">环境探测</button>
+            </div>
+            <button class="copy-btn" type="button" data-copy data-copied-label="已复制">复制</button>
+          </div>
+          <pre class="console-body"><code data-command-output></code></pre>
+          <template data-panel="linux"># 无需 ImageMagick，仅需 Xvfb
+agentscreen run --size 1920x1080 --ttl 900 --lease-file ./lease.json -- \
+  chromium --ozone-platform=x11 --user-data-dir=/tmp/qa-profile</template>
+          <template data-panel="macos"># 原生 macOS CGVirtualDisplay + ScreenCaptureKit
+agentscreen create --name "Browser QA" --size 1920x1080 --ttl 900 --json
+agentscreen move &lt;session&gt; --pid &lt;pid&gt;
+agentscreen close &lt;session&gt;</template>
+          <template data-panel="capture"># 落盘优先截图元数据，自动探测纯黑/纯色帧
+agentscreen screenshot --output ./evidence/frame.png --json</template>
+          <template data-panel="mcp"># 一键原子写入 Claude Code、Codex、Cursor 与 Antigravity
+agentscreen mcp install --client claude-code,codex,cursor,antigravity --dry-run
+agentscreen mcp install --client claude-code,codex,cursor,antigravity</template>
+          <template data-panel="doctor"># 检查虚拟屏、纯 Go 截图后端与 Wayland 状态
+agentscreen doctor --json</template>
+        </div>
+      </div>
+    </section>
+
+    <section class="section" id="benchmarks">
+      <div class="wrap">
+        <div class="section-head">
+          <h2>Linux 抓帧实测基准</h2>
+          <p>用纯 Go <code>xgb</code> + <code>0600</code> SysV <code>MIT-SHM</code> 替换 ImageMagick <code>import</code>（Ubuntu 24.04 x86_64 5 次均值，3.4 MB 静态二进制，<code>SIGKILL</code> 后 0 个共享内存泄漏）。</p>
+        </div>
+
+        <div class="bench-grid">
+          <div class="bench-card">
+            <h3>1280 × 720 (HD)</h3>
+            <div class="bar-row">
+              <div class="bar-meta"><span>常驻 MIT-SHM + PNG</span><strong>17.2 ms</strong></div>
+              <div class="bar-track"><div class="bar-fill fast" style="width:11.6%;"></div></div>
+            </div>
+            <div class="bar-row">
+              <div class="bar-meta"><span>单次 CLI Go MIT-SHM</span><strong>49.5 ms</strong></div>
+              <div class="bar-track"><div class="bar-fill fast" style="width:33.4%;opacity:0.65;"></div></div>
+            </div>
+            <div class="bar-row">
+              <div class="bar-meta"><span>ImageMagick import</span><strong>148.0 ms</strong></div>
+              <div class="bar-track"><div class="bar-fill" style="width:100%;"></div></div>
+            </div>
+          </div>
+
+          <div class="bench-card">
+            <h3>1920 × 1080 (FHD)</h3>
+            <div class="bar-row">
+              <div class="bar-meta"><span>常驻 MIT-SHM + PNG</span><strong>36.7 ms</strong></div>
+              <div class="bar-track"><div class="bar-fill fast" style="width:11.4%;"></div></div>
+            </div>
+            <div class="bar-row">
+              <div class="bar-meta"><span>单次 CLI Go MIT-SHM</span><strong>91.2 ms</strong></div>
+              <div class="bar-track"><div class="bar-fill fast" style="width:28.2%;opacity:0.65;"></div></div>
+            </div>
+            <div class="bar-row">
+              <div class="bar-meta"><span>ImageMagick import</span><strong>323.2 ms</strong></div>
+              <div class="bar-track"><div class="bar-fill" style="width:100%;"></div></div>
+            </div>
+          </div>
+
+          <div class="bench-card">
+            <h3>3840 × 2160 (4K UHD)</h3>
+            <div class="bar-row">
+              <div class="bar-meta"><span>常驻 MIT-SHM + PNG</span><strong>143.0 ms</strong></div>
+              <div class="bar-track"><div class="bar-fill fast" style="width:11.5%;"></div></div>
+            </div>
+            <div class="bar-row">
+              <div class="bar-meta"><span>单次 CLI Go MIT-SHM</span><strong>357.6 ms</strong></div>
+              <div class="bar-track"><div class="bar-fill fast" style="width:28.9%;opacity:0.65;"></div></div>
+            </div>
+            <div class="bar-row">
+              <div class="bar-meta"><span>ImageMagick import</span><strong>1,239.2 ms</strong></div>
+              <div class="bar-track"><div class="bar-fill" style="width:100%;"></div></div>
+            </div>
+          </div>
+        </div>
+        <p class="bench-note">常驻原始像素抓取仅需 0.59 ms（720p）、1.39 ms（1080p）与 7.90 ms（4K），比 <code>xproto.GetImage</code> 快 11.6–29.3×，4K 峰值内存降低 42%（79.4 MB vs 135.8 MB）。</p>
+      </div>
+    </section>
+
+    <section class="section" id="platforms">
+      <div class="wrap">
+        <div class="section-head">
+          <h2>诚实的平台支持矩阵</h2>
+          <p>清晰标明已就绪能力与实验性边界，绝不夸大。</p>
+        </div>
+
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>平台</th>
+                <th>后端实现</th>
+                <th>截图采集</th>
+                <th>当前状态</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td><strong>macOS 14+</strong></td>
+                <td><code>CGVirtualDisplay</code> + 本地服务 + SwiftUI 预览</td>
+                <td><code>ScreenCaptureKit</code></td>
+                <td><span class="status-tier1">主力支持</span><br />本地默认临时签名；正式发布规划接入 Developer ID 公证。</td>
+              </tr>
+              <tr>
+                <td><strong>Linux (amd64 / arm64)</strong></td>
+                <td><code>Xvfb</code> + <code>PR_SET_CHILD_SUBREAPER</code> + <code>waitid</code></td>
+                <td>纯 Go <code>xgb</code> + <code>0600</code> <code>MIT-SHM</code></td>
+                <td><span class="status-tier1">主力支持</span><br />无需 ImageMagick，支持自动回退 <code>GetImage</code>。</td>
+              </tr>
+              <tr>
+                <td><strong>Windows x64</strong></td>
+                <td>用户自备 Virtual Display Driver（非主屏）</td>
+                <td>GDI <code>BitBlt</code>（规划 DXGI/WGC）</td>
+                <td><span class="status-exp">实验性</span><br />ARM64 受 WHQL 签名与 GDI 黑帧限制。</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <section class="section">
+      <div class="wrap three-col">
+        <div class="feature">
+          <h3>可核验的证据清单</h3>
+          <p>原子写入 <code>agentscreen-manifest.json</code>（<code>agentscreen.evidence/v1</code>），记录 SHA-256、防符号链接逃逸，并标记 <code>nonUniformPixels</code> 拦截空白截图。</p>
+        </div>
+        <div class="feature">
+          <h3>精简 MCP 与嵌入式技能</h3>
+          <p>仅 8 个扁平工具、双协议协商（<code>2026-07-28</code> + 兼容旧版）、落盘优先省 token、内嵌 <code>SKILL.md</code> 与 12 客户端 <code>mcp install</code>。</p>
+        </div>
+        <div class="feature">
+          <h3>透明的安全边界</h3>
+          <p>虚拟屏<strong>不是</strong>安全沙箱。坚持用户私有 <code>0700</code>/<code>0600</code> 目录、<code>0600</code> SHM 即刻 <code>IPC_RMID</code> 与显式 <code>input_lease</code> 授权。</p>
+        </div>
+      </div>
+    </section>
+
+    <section class="section" id="faq">
+      <div class="wrap">
+        <div class="section-head">
+          <h2>常见问题</h2>
+          <p>快速了解定位、安全、浏览器扩展与平台差异。</p>
+        </div>
+        <div class="faq-list">
+          <details class="faq-item">
+            <summary>什么时候需要 AgentScreen，而不是无头 Playwright？</summary>
+            <div class="faq-answer">测试 Chrome/MV3 扩展 UI（popup、sidePanel）、Electron/Tauri/原生桌面应用、真实宿主机 GPU/ColorSync/音频，或人机并行且不能抢焦点时。普通 DOM 测试继续用 <code>playwright-cli</code> 或 headless Chromium 即可。</div>
+          </details>
+          <details class="faq-item">
+            <summary>虚拟显示器是安全沙箱吗？</summary>
+            <div class="faq-answer">不是。进程仍以当前系统用户运行，共享文件系统、SSH 密钥、钥匙串与剪贴板。运行不可信代码请用 Docker 或虚拟机。</div>
+          </details>
+          <details class="faq-item">
+            <summary>Linux 上还需要安装 ImageMagick 吗？</summary>
+            <div class="faq-answer">不需要。抓帧已切换为纯 Go <code>jezek/xgb</code> + <code>gen2brain/shm</code>（<code>0600</code> 权限 + 即刻 <code>IPC_RMID</code>），仅需安装 <code>Xvfb</code>。</div>
+          </details>
+        </div>
+        <p style="margin-top:20px;">
+          <a class="btn btn-secondary" href="./faq.html">查看完整可搜索问答 / FAQ →</a>
+        </p>
+      </div>
+    </section>
+  </main>
+
+  <footer class="site-footer">
+    <div class="wrap footer-row">
+      <span>AgentScreen · Apache License 2.0 · 由 <a href="https://github.com/Bistutu" style="color:var(--text);">Bistutu</a> 开源维护</span>
+      <div class="footer-links">
+        <a href="./faq.html">问答 FAQ</a>
+        <a href="https://github.com/Bistutu/AgentScreen/blob/main/docs/zh-CN/architecture.md">架构契约</a>
+        <a href="https://github.com/Bistutu/AgentScreen/blob/main/SECURITY.md">安全说明</a>
+        <a href="https://github.com/Bistutu/AgentScreen">GitHub</a>
+        <a href="../">English</a>
+      </div>
+    </div>
+  </footer>
+  <script src="../app.js"></script>
+</body>
+</html>

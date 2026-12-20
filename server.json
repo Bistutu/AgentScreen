@@ -1,0 +1,21 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "io.github.bistutu/agentscreen",
+  "title": "AgentScreen",
+  "description": "Ephemeral, focus-safe virtual displays and verifiable QA evidence manifests for Playwright, browser extensions, and native desktop apps.",
+  "repository": {
+    "url": "https://github.com/Bistutu/AgentScreen",
+    "source": "github"
+  },
+  "version": "0.1.0-dev",
+  "websiteUrl": "https://bistutu.github.io/AgentScreen/",
+  "packages": [
+    {
+      "registryType": "oci",
+      "identifier": "ghcr.io/bistutu/agentscreen:latest",
+      "transport": {
+        "type": "stdio"
+      }
+    }
+  ]
+}

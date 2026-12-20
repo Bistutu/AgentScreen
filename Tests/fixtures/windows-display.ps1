@@ -6,7 +6,7 @@ Add-Type -AssemblyName System.Drawing
 Add-Type -ReferencedAssemblies 'System.Windows.Forms', 'System.Drawing' -TypeDefinition @'
 using System.Windows.Forms;
 
-public sealed class SideframeFixture : Form {
+public sealed class AgentScreenFixture : Form {
     protected override bool ShowWithoutActivation { get { return true; } }
     protected override CreateParams CreateParams {
         get {
@@ -18,8 +18,8 @@ public sealed class SideframeFixture : Form {
 }
 '@
 
-$window = New-Object SideframeFixture
-$window.Text = 'Sideframe display test'
+$window = New-Object AgentScreenFixture
+$window.Text = 'AgentScreen display test'
 $window.ClientSize = New-Object System.Drawing.Size 420, 240
 $window.BackColor = [System.Drawing.Color]::FromArgb(38, 142, 104)
 $window.StartPosition = 'Manual'

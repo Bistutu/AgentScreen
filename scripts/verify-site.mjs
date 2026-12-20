@@ -1,18 +1,25 @@
 import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
 import { once } from 'node:events';
-import { createReadStream, statSync } from 'node:fs';
+import { createReadStream, existsSync, realpathSync, statSync } from 'node:fs';
 import { extname, join, resolve, sep } from 'node:path';
-import { evidence, jsonFile, loadPlaywright } from './qa-support.mjs';
+import { evidence, jsonFile, loadPlaywright, root } from './qa-support.mjs';
 
 const screenshots = evidence();
-const dist = resolve(process.argv[3] || '../../../sites/sideframe/dist');
+const distInput = resolve(process.argv[3] || join(root, 'site'));
+if (!existsSync(distInput)) {
+  console.error(`Site dist directory not found: ${distInput}`);
+  process.exit(2);
+}
+const dist = realpathSync(distInput);
 const mime = {'.html': 'text/html; charset=utf-8', '.css': 'text/css', '.js': 'text/javascript',
   '.png': 'image/png', '.zip': 'application/zip', '.gz': 'application/gzip' };
 const server = createServer((request, response) => {
   try {
     const {pathname} = new URL(request.url, 'http://127.0.0.1');
-    const file = resolve(dist, '.' + (pathname === '/' ? '/index.html' : decodeURIComponent(pathname)));
+    const candidate = resolve(dist, '.' + (pathname === '/' ? '/index.html' : decodeURIComponent(pathname)));
+    if (!candidate.startsWith(dist + sep)) throw new Error('Path outside dist');
+    const file = realpathSync(candidate);
     if (!file.startsWith(dist + sep) || !statSync(file).isFile()) throw new Error('Missing asset');
     response.setHeader('Content-Type', mime[extname(file)] || 'application/octet-stream');
     response.setHeader('Content-Length', statSync(file).size);
@@ -38,7 +45,7 @@ try {
   page.on('pageerror', error => report.errors.push(error.message));
   page.on('response', res => { if (!res.ok()) report.errors.push(`${res.status()} ${res.url()}`); });
   await page.goto(url, {waitUntil: 'networkidle'});
-  assert.match(await page.title(), /Sideframe/);
+  assert.match(await page.title(), /AgentScreen/);
   assert.equal(await page.locator('.hero-visual img').evaluate(img => img.naturalWidth > 0), true);
   await page.screenshot({path: join(screenshots, 'site-desktop.png'), fullPage: true});
   await page.getByRole('tab', {name: '创建'}).focus();
@@ -46,7 +53,7 @@ try {
   const tab = page.getByRole('tab', {name: '截图'});
   assert.equal(await tab.getAttribute('aria-selected'), 'true');
   const command = await page.locator('#command').textContent();
-  assert.match(command, /sideframe screenshot <session>/);
+  assert.match(command, /agentscreen screenshot <session>/);
   await page.getByRole('button', {name: '复制'}).click();
   await page.getByRole('button', {name: '已复制'}).waitFor();
   assert.equal(await page.evaluate(() => navigator.clipboard.readText()), command);
@@ -55,7 +62,7 @@ try {
   const download = page.waitForEvent('download');
   await page.getByRole('link', {name: '下载 macOS 试用版'}).click();
   const file = await download;
-  assert.match(file.suggestedFilename(), /^Sideframe-0\.1\.0-macOS-universal\.zip$/);
+  assert.match(file.suggestedFilename(), /^AgentScreen-0\.1\.0-macOS-universal\.zip$/);
   assert.equal(await file.failure(), null);
   for (const link of await page.locator('a[download]').all()) {
     const response = await context.request.head(new URL(await link.getAttribute('href'), url).href);

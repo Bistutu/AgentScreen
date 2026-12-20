@@ -1,0 +1,40 @@
+name: Bug Report
+description: Report a bug in AgentScreen (macOS, Linux Xvfb, Windows experimental, MCP, or CLI).
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: dropdown
+    id: platform
+    attributes:
+      label: Platform
+      options:
+        - macOS (Apple Silicon)
+        - macOS (Intel)
+        - Linux (amd64 Xvfb)
+        - Linux (arm64 Xvfb)
+        - Windows x64 (Experimental BYO VDD)
+        - Windows ARM64
+        - MCP / CLI Contract
+    validations:
+      required: true
+  - type: textarea
+    id: summary
+    attributes:
+      label: What happened?
+      description: Clear description of the bug and expected behavior.
+    validations:
+      required: true
+  - type: textarea
+    id: doctor
+    attributes:
+      label: Output of `agentscreen doctor --json` and `agentscreen --version`
+      render: json
+  - type: textarea
+    id: repro
+    attributes:
+      label: Reproduction steps
+      placeholder: |
+        1. Run ...
+        2. Observe ...
+    validations:
+      required: true

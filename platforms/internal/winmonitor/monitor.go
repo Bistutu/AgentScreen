@@ -32,7 +32,9 @@ type Monitor struct {
 }
 
 func recognizedAdapter(id, description string) bool {
-	return strings.HasPrefix(strings.ToUpper(id), "ROOT\\MTTVDD\\") ||
+	upper := strings.ToUpper(id)
+	return upper == "ROOT\\MTTVDD" ||
+		strings.HasPrefix(upper, "ROOT\\MTTVDD\\") ||
 		strings.EqualFold(description, "Virtual Display Driver")
 }
 
@@ -49,5 +51,5 @@ func selectVirtual(displays []Monitor, device string) (Monitor, error) {
 		}
 		return target, nil
 	}
-	return Monitor{}, fmt.Errorf("select a connected, non-primary Virtual Display Driver output from sideframe list")
+	return Monitor{}, fmt.Errorf("select a connected, non-primary Virtual Display Driver output from agentscreen list")
 }
