@@ -1,18 +1,25 @@
 import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
 import { once } from 'node:events';
-import { createReadStream, statSync } from 'node:fs';
+import { createReadStream, existsSync, realpathSync, statSync } from 'node:fs';
 import { extname, join, resolve, sep } from 'node:path';
 import { evidence, jsonFile, loadPlaywright } from './qa-support.mjs';
 
 const screenshots = evidence();
-const dist = resolve(process.argv[3] || '../../../sites/sideframe/dist');
+const distInput = resolve(process.argv[3] || '../../../sites/sideframe/dist');
+if (!existsSync(distInput)) {
+  console.error(`Site dist directory not found: ${distInput}`);
+  process.exit(2);
+}
+const dist = realpathSync(distInput);
 const mime = {'.html': 'text/html; charset=utf-8', '.css': 'text/css', '.js': 'text/javascript',
   '.png': 'image/png', '.zip': 'application/zip', '.gz': 'application/gzip' };
 const server = createServer((request, response) => {
   try {
     const {pathname} = new URL(request.url, 'http://127.0.0.1');
-    const file = resolve(dist, '.' + (pathname === '/' ? '/index.html' : decodeURIComponent(pathname)));
+    const candidate = resolve(dist, '.' + (pathname === '/' ? '/index.html' : decodeURIComponent(pathname)));
+    if (!candidate.startsWith(dist + sep)) throw new Error('Path outside dist');
+    const file = realpathSync(candidate);
     if (!file.startsWith(dist + sep) || !statSync(file).isFile()) throw new Error('Missing asset');
     response.setHeader('Content-Type', mime[extname(file)] || 'application/octet-stream');
     response.setHeader('Content-Length', statSync(file).size);

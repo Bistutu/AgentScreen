@@ -1,7 +1,7 @@
 import { execFileSync, spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { existsSync, mkdirSync, mkdtempSync, openSync, closeSync, rmSync, writeFileSync } from 'node:fs';
-import { homedir } from 'node:os';
+import { homedir, tmpdir } from 'node:os';
 import { resolve, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createRequire } from 'node:module';
@@ -16,14 +16,23 @@ export function loadPlaywright() {
   return require(external ? join(external, 'playwright') : 'playwright');
 }
 
-const skillScripts = join(homedir(), '.codex/skills/fluentread-browser-translation-test/scripts');
+function resolveOptionalHelper(envName, fallbackRelative) {
+  const explicit = process.env[envName];
+  if (explicit) {
+    if (!existsSync(explicit)) throw new Error(`${envName} does not exist: ${explicit}`);
+    return explicit;
+  }
+  const legacy = join(homedir(), '.codex/skills/fluentread-browser-translation-test/scripts', fallbackRelative);
+  if (existsSync(legacy)) return legacy;
+  throw new Error(`Missing external helper. Set ${envName} to a compatible module (see README.md).`);
+}
 
 export function loadFocusHelper() {
-  return require(process.env.SIDEFRAME_FOCUS_SAFE_HELPER || join(skillScripts, 'focus-safe-browser.cjs'));
+  return require(resolveOptionalHelper('SIDEFRAME_FOCUS_SAFE_HELPER', 'focus-safe-browser.cjs'));
 }
 
 export function startExtensionDiagnostics() {
-  return require(join(skillScripts, 'runtime-diagnostics.cjs')).createRuntimeDiagnostics();
+  return require(resolveOptionalHelper('SIDEFRAME_EXTENSION_DIAGNOSTICS_HELPER', 'runtime-diagnostics.cjs')).createRuntimeDiagnostics();
 }
 
 export function evidence() {
@@ -64,7 +73,7 @@ export async function eventually(check, description, milliseconds = 5000) {
 export async function withService(directory, operation) {
   if (process.platform !== 'darwin') throw new Error('This regression needs a logged-in macOS session.');
   if (!existsSync(binary)) throw new Error(`Build Sideframe first or set SIDEFRAME_BIN: ${binary}`);
-  const runtime = mkdtempSync('/tmp/sf-qa-');
+  const runtime = mkdtempSync(join(tmpdir(), 'sf-qa-'));
   const env = { ...process.env, SIDEFRAME_RUNTIME_DIR: runtime };
   const log = openSync(join(directory, 'service.log'), 'a');
   const controller = new AbortController();

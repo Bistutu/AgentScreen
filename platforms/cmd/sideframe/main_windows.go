@@ -10,20 +10,27 @@ import (
 	"sideframe.dev/platforms/internal/winmonitor"
 )
 
+var version = "0.1.0-dev"
+
 func main() {
 	winmonitor.EnableDesktopPixels()
 	os.Exit(run(os.Args[1:]))
 }
 
 func run(args []string) int {
-	if len(args) == 0 || args[0] == "help" || args[0] == "--help" {
-		fmt.Println(`Sideframe for Windows (driver-dependent preview)
+	if len(args) == 0 || args[0] == "help" || args[0] == "--help" || args[0] == "-h" {
+		fmt.Println(`Sideframe for Windows (experimental x64 driver-dependent preview)
 
 sideframe list [--json]
 sideframe screenshot --display <device> --output <file.png>
 sideframe move --display <device> --pid <pid> [--window <index>]
+sideframe --version
 
 Connect a non-primary Virtual Display Driver output before capture or move.`)
+		return 0
+	}
+	if args[0] == "--version" || args[0] == "version" {
+		fmt.Printf("sideframe %s\n", version)
 		return 0
 	}
 	flags := flag.NewFlagSet(args[0], flag.ContinueOnError)

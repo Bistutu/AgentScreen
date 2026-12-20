@@ -1,20 +1,25 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync, readFileSync, realpathSync } from 'node:fs';
 import { basename, join, resolve } from 'node:path';
 import { binary, evidence, eventually, jsonFile, loadFocusHelper, requireSuccess, withService } from './qa-support.mjs';
 
 const directory = evidence();
+if (!process.argv[3]) {
+  console.error('Usage: node scripts/verify-bundle.mjs <evidence-dir> <path-to-Sideframe.app>');
+  process.exit(2);
+}
 const app = resolve(process.argv[3]);
 const report = {ok: false};
 assert.equal(basename(app), 'Sideframe.app');
 assert.ok(existsSync(join(app, 'Contents', 'Info.plist')));
-assert.equal(binary, join(app, 'Contents', 'MacOS', 'sideframe'));
+const expectedBinary = realpathSync(join(app, 'Contents', 'MacOS', 'sideframe'));
+assert.equal(realpathSync(binary), expectedBinary);
 
 function exactAppPIDs() {
   return execFileSync('/bin/ps', ['-axww', '-o', 'pid=', '-o', 'command='], {encoding: 'utf8'})
     .split('\n').map(line => /^\s*(\d+)\s+(.*)$/.exec(line))
-    .filter(match => match?.[2] === binary).map(match => Number(match[1]));
+    .filter(match => match?.[2] === binary || match?.[2] === expectedBinary).map(match => Number(match[1]));
 }
 
 try {

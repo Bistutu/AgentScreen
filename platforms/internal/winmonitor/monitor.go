@@ -32,7 +32,9 @@ type Monitor struct {
 }
 
 func recognizedAdapter(id, description string) bool {
-	return strings.HasPrefix(strings.ToUpper(id), "ROOT\\MTTVDD\\") ||
+	upper := strings.ToUpper(id)
+	return upper == "ROOT\\MTTVDD" ||
+		strings.HasPrefix(upper, "ROOT\\MTTVDD\\") ||
 		strings.EqualFold(description, "Virtual Display Driver")
 }
 

@@ -4,6 +4,7 @@ import { createServer } from 'node:http';
 import { once } from 'node:events';
 import { setTimeout as delay } from 'node:timers/promises';
 import { mkdtempSync, readFileSync, readdirSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { randomUUID } from 'node:crypto';
@@ -19,7 +20,7 @@ const extensionDiagnostics = translationURL ? startExtensionDiagnostics() : null
 let server;
 try {
   if (translationURL === 'fixture') {
-    const source = readFileSync(join(root, 'tests/fixtures/translation.html'));
+    const source = readFileSync(join(root, 'Tests/fixtures/translation.html'));
     server = createServer((request, response) => {
       if (request.url !== '/') { response.writeHead(204).end(); return; }
       response.writeHead(200, {'Content-Type': 'text/html; charset=utf-8', 'Content-Language': 'en'});
@@ -39,7 +40,7 @@ try {
     const display = requireSuccess(call('create', '--size', '1920x1080', '--name',
       `Sideframe browser ${randomUUID().slice(0, 8)}`, '--ttl', '180')).session;
     report.display = display;
-    const profile = mkdtempSync('/tmp/sf-browser-');
+    const profile = mkdtempSync(join(tmpdir(), 'sf-browser-'));
     let browserClosed = false;
     let browser;
     const monitor = helper.startFocusEventMonitor();
@@ -64,7 +65,7 @@ try {
       page.on('console', message => {
         if (['error', 'warning'].includes(message.type())) report.diagnostics.push(message.text());
       });
-      const fixture = pathToFileURL(join(root, 'tests/fixtures/workspace.html'));
+      const fixture = pathToFileURL(join(root, 'Tests/fixtures/workspace.html'));
       await page.goto(fixture.href);
       assert.equal(await page.title(), 'Sideframe browser regression');
       const task = page.getByRole('button', {name: 'Run task'});

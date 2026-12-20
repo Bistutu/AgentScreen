@@ -7,6 +7,7 @@ func TestRecognizedAdapter(t *testing.T) {
 		id, name string
 		want     bool
 	}{
+		{`Root\MttVDD`, "Indirect display adapter", true},
 		{`Root\MttVDD\0002`, "Indirect display adapter", true},
 		{"", "virtual display driver", true},
 		{`ROOT\MTTVDD_OTHER\0000`, "Unknown adapter", false},

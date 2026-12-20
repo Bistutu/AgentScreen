@@ -53,117 +53,128 @@ enum MacRegression {
         fputs("Native QA: creating test displays\n", stderr)
         let testSize = try PixelSize(parsing: ProcessInfo.processInfo.environment["SIDEFRAME_QA_PREVIEW_SIZE"] ?? "1920x1080")
         try await model.create(name: "Browser QA", size: testSize)
-        try await model.create(name: "Portrait", size: PixelSize(width: 1080, height: 1920))
-        try check(model.sessions?.count == 2, "Dashboard did not show both displays")
-        guard let session = model.sessions?.first else { throw failure("No display to preview") }
-        try await Task.sleep(for: .milliseconds(400))
-        fputs("Native QA: capturing populated dashboard\n", stderr)
-        try snapshot(window, at: output.appendingPathComponent("dashboard.png"))
-
-        let testScreen = try await screen(session.displayID)
-        let fixture = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 700, height: 340),
-                               styleMask: [.titled], backing: .buffered, defer: false)
-        fixture.title = "Sideframe preview fixture"
-        fixture.isReleasedWhenClosed = false
-        let animation = FixtureView(frame: .zero)
-        fixture.contentView = animation
-        position(fixture, on: testScreen)
-        fixture.orderFrontRegardless()
-        defer { fixture.close() }
+        var testError: Error?
         var testedMove = false
-        if let portrait = model.sessions?.last, let portraitBounds = portrait.bounds {
-            let status = try await Dashboard.call(DisplayRequest(.doctor)).doctor
-            if status?.accessibilityGranted == true {
-                var request = DisplayRequest(.move)
-                request.pid = getpid()
-                request.name = fixture.title
-                request.id = portrait.id
-                _ = try await Dashboard.call(request)
-                try await until("Window did not move to the portrait display") {
-                    fixture.frame.minX >= Double(portraitBounds.x)
-                        && fixture.frame.maxX <= Double(portraitBounds.x + portraitBounds.width)
-                }
-                request.id = session.id
-                _ = try await Dashboard.call(request)
-                testedMove = true
-            }
-        }
-        var progress = 0
-        let pulse = Timer.scheduledTimer(withTimeInterval: 1 / 60, repeats: true) { _ in
-            MainActor.assumeIsolated {
-                progress = (progress + 2) % 100
-                animation.progress = Double(progress) / 100
-                animation.needsDisplay = true
-            }
-        }
-        defer { pulse.invalidate() }
-
-        fputs("Native QA: starting preview\n", stderr)
-        let controller = PreviewController(session: session) { }
-        controller.fps = 15
-        controller.nativeSize = ProcessInfo.processInfo.environment["SIDEFRAME_QA_NATIVE_PREVIEW"] == "1"
-        controller.open(in: stageScreen, activate: false)
-        defer { controller.window?.close() }
-        var samples: [[String: Any]] = []
-        fputs("Native QA: measuring preview\n", stderr)
-        for rate in [15, 30, 60] {
-            let started = controller.hasStream
-            controller.fps = rate
-            if started {
-                try check(controller.presentedSize != nil, "Changing the preview frame rate cleared the last frame")
-            }
-            do {
-                try await until("Preview failed to produce frames at \(rate) FPS") {
-                    controller.hasStream && controller.appliedRate == rate && controller.presentedSize != nil
-                }
-            } catch {
-                throw failure("\(error.localizedDescription). \(controller.stateDescription)")
-            }
-            try check(controller.streamStarts == 1, "Changing the preview frame rate relaunched capture")
-            let coalescedBefore = controller.coalescedFrames
-            let cpuBefore = cpuUsage().seconds
-            let began = DispatchTime.now().uptimeNanoseconds
-            controller.beginCadenceSample()
-            try await Task.sleep(for: .seconds(3))
-            let times = controller.endCadenceSample()
-            let seconds = Double(DispatchTime.now().uptimeNanoseconds - began) / 1e9
-            let usage = cpuUsage()
-            try check(times.count >= 2 && Double(times.count) <= Double(rate) * seconds + 5,
-                      "Unexpected number of preview frames at \(rate) FPS: \(times.count)")
-            let gaps = zip(times, times.dropFirst()).map { first, second in Double(second - first) / 1e6 }.sorted()
-            samples.append([
-                "setFps": rate,
-                "seconds": seconds,
-                "layerUpdates": times.count,
-                "layerUpdatesPerSecond": Double(times.count) / seconds,
-                "p95GapMs": gaps[Int(Double(gaps.count - 1) * 0.95)],
-                "coalescedFrames": controller.coalescedFrames - coalescedBefore,
-                "previewProcessCPUPercentOfSingleCore": 100 * (usage.seconds - cpuBefore) / seconds,
-                "previewProcessLifetimePeakRSSBytes": usage.peakRSSBytes,
-            ])
-        }
-        let captureSize = controller.presentedSize
-        controller.nativeSize = true
-        try check(controller.presentedSize != nil, "Changing the preview resolution cleared the last frame")
-        try await until("Native-resolution preview did not produce a \(testSize.width)×\(testSize.height) frame") {
-            controller.presentedSize == testSize
-        }
-        try check(controller.streamStarts == 1, "Changing the preview resolution relaunched capture")
         var testedMinimize = false
-        if let preview = controller.window {
-            try snapshot(preview, at: output.appendingPathComponent("live-preview.png"))
-            preview.miniaturize(nil)
-            try await Task.sleep(for: .milliseconds(450))
-            testedMinimize = preview.isMiniaturized
-            if !testedMinimize { preview.orderOut(nil) }
-            try await until("Preview continued capturing after the window was hidden") { !controller.hasStream }
-            if testedMinimize { preview.deminiaturize(nil) } else { preview.orderFrontRegardless() }
-            try await until("Preview did not resume") { controller.hasStream && controller.presentedSize != nil }
-            try check(controller.streamStarts == 2, "Showing the preview again did not start a fresh capture stream")
-            preview.close()
-        } else { throw failure("No native preview window") }
-        try await until("Preview continued capturing after close") { !controller.hasStream }
-        for active in model.sessions ?? [] { try await model.close(active) }
+        var samples: [[String: Any]] = []
+        var captureSize: PixelSize?
+        var streamStarts = 0
+        do {
+            try await model.create(name: "Portrait", size: PixelSize(width: 1080, height: 1920))
+            try check(model.sessions?.count == 2, "Dashboard did not show both displays")
+            guard let session = model.sessions?.first else { throw failure("No display to preview") }
+            try await Task.sleep(for: .milliseconds(400))
+            fputs("Native QA: capturing populated dashboard\n", stderr)
+            try snapshot(window, at: output.appendingPathComponent("dashboard.png"))
+
+            let testScreen = try await screen(session.displayID)
+            let fixture = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 700, height: 340),
+                                   styleMask: [.titled], backing: .buffered, defer: false)
+            fixture.title = "Sideframe preview fixture"
+            fixture.isReleasedWhenClosed = false
+            let animation = FixtureView(frame: .zero)
+            fixture.contentView = animation
+            position(fixture, on: testScreen)
+            fixture.orderFrontRegardless()
+            defer { fixture.close() }
+            if let portrait = model.sessions?.last, let portraitBounds = portrait.bounds {
+                let status = try await Dashboard.call(DisplayRequest(.doctor)).doctor
+                if status?.accessibilityGranted == true {
+                    var request = DisplayRequest(.move)
+                    request.pid = getpid()
+                    request.name = fixture.title
+                    request.id = portrait.id
+                    _ = try await Dashboard.call(request)
+                    try await until("Window did not move to the portrait display") {
+                        fixture.frame.minX >= Double(portraitBounds.x)
+                            && fixture.frame.maxX <= Double(portraitBounds.x + portraitBounds.width)
+                    }
+                    request.id = session.id
+                    _ = try await Dashboard.call(request)
+                    testedMove = true
+                }
+            }
+            var progress = 0
+            let pulse = Timer.scheduledTimer(withTimeInterval: 1 / 60, repeats: true) { _ in
+                MainActor.assumeIsolated {
+                    progress = (progress + 2) % 100
+                    animation.progress = Double(progress) / 100
+                    animation.needsDisplay = true
+                }
+            }
+            defer { pulse.invalidate() }
+
+            fputs("Native QA: starting preview\n", stderr)
+            let controller = PreviewController(session: session) { }
+            controller.fps = 15
+            controller.nativeSize = ProcessInfo.processInfo.environment["SIDEFRAME_QA_NATIVE_PREVIEW"] == "1"
+            controller.open(in: stageScreen, activate: false)
+            defer { controller.window?.close() }
+            fputs("Native QA: measuring preview\n", stderr)
+            for rate in [15, 30, 60] {
+                let started = controller.hasStream
+                controller.fps = rate
+                if started {
+                    try check(controller.presentedSize != nil, "Changing the preview frame rate cleared the last frame")
+                }
+                do {
+                    try await until("Preview failed to produce frames at \(rate) FPS") {
+                        controller.hasStream && controller.appliedRate == rate && controller.presentedSize != nil
+                    }
+                } catch {
+                    throw failure("\(error.localizedDescription). \(controller.stateDescription)")
+                }
+                try check(controller.streamStarts == 1, "Changing the preview frame rate relaunched capture")
+                let coalescedBefore = controller.coalescedFrames
+                let cpuBefore = cpuUsage().seconds
+                let began = DispatchTime.now().uptimeNanoseconds
+                controller.beginCadenceSample()
+                try await Task.sleep(for: .seconds(3))
+                let times = controller.endCadenceSample()
+                let seconds = Double(DispatchTime.now().uptimeNanoseconds - began) / 1e9
+                let usage = cpuUsage()
+                try check(times.count >= 2 && Double(times.count) <= Double(rate) * seconds + 5,
+                          "Unexpected number of preview frames at \(rate) FPS: \(times.count)")
+                let gaps = zip(times, times.dropFirst()).map { first, second in Double(second - first) / 1e6 }.sorted()
+                samples.append([
+                    "setFps": rate,
+                    "seconds": seconds,
+                    "layerUpdates": times.count,
+                    "layerUpdatesPerSecond": Double(times.count) / seconds,
+                    "p95GapMs": gaps[Int(Double(gaps.count - 1) * 0.95)],
+                    "coalescedFrames": controller.coalescedFrames - coalescedBefore,
+                    "previewProcessCPUPercentOfSingleCore": 100 * (usage.seconds - cpuBefore) / seconds,
+                    "previewProcessLifetimePeakRSSBytes": usage.peakRSSBytes,
+                ])
+            }
+            captureSize = controller.presentedSize
+            controller.nativeSize = true
+            try check(controller.presentedSize != nil, "Changing the preview resolution cleared the last frame")
+            try await until("Native-resolution preview did not produce a \(testSize.width)×\(testSize.height) frame") {
+                controller.presentedSize == testSize
+            }
+            try check(controller.streamStarts == 1, "Changing the preview resolution relaunched capture")
+            if let preview = controller.window {
+                try snapshot(preview, at: output.appendingPathComponent("live-preview.png"))
+                preview.miniaturize(nil)
+                try await Task.sleep(for: .milliseconds(450))
+                testedMinimize = preview.isMiniaturized
+                if !testedMinimize { preview.orderOut(nil) }
+                try await until("Preview continued capturing after the window was hidden") { !controller.hasStream }
+                if testedMinimize { preview.deminiaturize(nil) } else { preview.orderFrontRegardless() }
+                try await until("Preview did not resume") { controller.hasStream && controller.presentedSize != nil }
+                try check(controller.streamStarts == 2, "Showing the preview again did not start a fresh capture stream")
+                preview.close()
+            } else { throw failure("No native preview window") }
+            try await until("Preview continued capturing after close") { !controller.hasStream }
+            streamStarts = controller.streamStarts
+        } catch {
+            testError = error
+        }
+        for active in model.sessions ?? [] {
+            try? await model.close(active)
+        }
+        if let testError { throw testError }
         try check(model.sessions?.isEmpty == true, "Dashboard still lists removed displays")
         try check(NSWorkspace.shared.frontmostApplication?.processIdentifier != getpid(), "Regression took focus")
         let report: [String: Any] = [
@@ -171,7 +182,7 @@ enum MacRegression {
             "nativeMinimizeExercised": testedMinimize, "windowMoveExercised": testedMove,
             "sourceWidth": testSize.width, "sourceHeight": testSize.height,
             "previewWidth": captureSize?.width ?? 0, "previewHeight": captureSize?.height ?? 0,
-            "liveConfigurationKeptStream": true, "streamStartsIncludingResume": controller.streamStarts,
+            "liveConfigurationKeptStream": true, "streamStartsIncludingResume": streamStarts,
             "frontmostBeforeWasTest": focusedBefore == getpid(), "frontmostAfterWasTest": false,
         ]
         try JSONSerialization.data(withJSONObject: report, options: [.prettyPrinted, .sortedKeys])

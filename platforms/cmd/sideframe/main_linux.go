@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"os/signal"
+	"path/filepath"
 	"syscall"
 	"time"
 
@@ -15,11 +16,21 @@ import (
 	"sideframe.dev/platforms/internal/x11"
 )
 
+var version = "0.1.0-dev"
+
 func main() { os.Exit(run(os.Args[1:])) }
 
 func run(args []string) int {
-	if len(args) == 0 || args[0] == "--help" || args[0] == "help" {
-		fmt.Println("Sideframe for Linux\n\nsideframe doctor\nsideframe run [--size 1920x1080] [--ttl 1800] [--json] -- <program> [args]\nsideframe screenshot --output <file.png>")
+	if len(args) == 0 || args[0] == "--help" || args[0] == "-h" || args[0] == "help" {
+		fmt.Println("Sideframe for Linux\n\n" +
+			"sideframe doctor [--json]\n" +
+			"sideframe run [--size 1920x1080] [--ttl 1800] [--lease-file <path> | --lease-fd <n> | --json] -- <program> [args]\n" +
+			"sideframe screenshot --output <file.png> [--json]\n" +
+			"sideframe --version")
+		return 0
+	}
+	if args[0] == "--version" || args[0] == "version" {
+		fmt.Printf("sideframe %s\n", version)
 		return 0
 	}
 	switch args[0] {
@@ -28,9 +39,19 @@ func run(args []string) int {
 			return fail(2, fmt.Errorf("usage: sideframe doctor [--json]"))
 		}
 		_, serverErr := exec.LookPath("Xvfb")
-		_, captureErr := exec.LookPath("import")
-		json.NewEncoder(os.Stdout).Encode(map[string]any{"ok": serverErr == nil, "backend": "xvfb",
-			"virtualDesktopAvailable": serverErr == nil, "screenshotAvailable": captureErr == nil})
+		wayland := os.Getenv("WAYLAND_DISPLAY") != ""
+		payload := map[string]any{
+			"ok":                      serverErr == nil,
+			"backend":                 "xvfb",
+			"virtualDesktopAvailable": serverErr == nil,
+			"screenshotAvailable":     true,
+			"screenshotBackend":       "pure-go-x11-mit-shm",
+			"waylandSessionDetected":  wayland,
+			"version":                 version,
+		}
+		if err := json.NewEncoder(os.Stdout).Encode(payload); err != nil {
+			return fail(1, err)
+		}
 		if serverErr != nil {
 			return 1
 		}
@@ -40,8 +61,16 @@ func run(args []string) int {
 		sizeArg := flags.String("size", "1920x1080", "X11 framebuffer resolution")
 		ttl := flags.Int("ttl", 1800, "Seconds before the workspace expires")
 		report := flags.Bool("json", false, "Write lease metadata on stderr")
+		leaseFile := flags.String("lease-file", "", "Write lease metadata JSON atomically to this file (0600)")
+		leaseFD := flags.Int("lease-fd", -1, "Write lease metadata JSON to this open file descriptor")
 		if err := flags.Parse(args[1:]); err != nil {
 			return 2
+		}
+		if *leaseFD >= 0 && *leaseFile != "" {
+			return fail(2, fmt.Errorf("specify at most one of --lease-file or --lease-fd"))
+		}
+		if *leaseFD == 0 || *leaseFD == 1 || *leaseFD == 2 {
+			return fail(2, fmt.Errorf("--lease-fd must be >= 3 to avoid corrupting stdin/stdout/stderr"))
 		}
 		size, err := geometry.Parse(*sizeArg)
 		if err != nil {
@@ -50,35 +79,123 @@ func run(args []string) int {
 		if *ttl < 1 || *ttl > 86400 || flags.NArg() == 0 {
 			return fail(2, fmt.Errorf("supply a program and a lease of 1–86400 seconds"))
 		}
-		ctx, cancelSignal := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-		defer cancelSignal()
+		ctx, cancelCause := context.WithCancelCause(context.Background())
+		defer cancelCause(nil)
+		sigCh := make(chan os.Signal, 2)
+		signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM)
+		defer signal.Stop(sigCh)
+		go func() {
+			select {
+			case sig := <-sigCh:
+				cancelCause(x11.WithSignalExitCode(ctx, sig))
+			case <-ctx.Done():
+			}
+		}()
 		ctx, cancelTTL := context.WithTimeout(ctx, time.Duration(*ttl)*time.Second)
 		defer cancelTTL()
+
 		code, err := x11.Run(ctx, size, flags.Args(), func(lease x11.Lease) {
+			if *leaseFile != "" {
+				if writeErr := writeLeaseFile(*leaseFile, lease); writeErr != nil {
+					fmt.Fprintf(os.Stderr, "sideframe: write lease file: %v\n", writeErr)
+				}
+			}
+			if *leaseFD >= 3 {
+				if writeErr := writeLeaseFD(*leaseFD, lease); writeErr != nil {
+					fmt.Fprintf(os.Stderr, "sideframe: write lease fd: %v\n", writeErr)
+				}
+			}
 			if *report {
-				json.NewEncoder(os.Stderr).Encode(lease)
+				_ = json.NewEncoder(os.Stderr).Encode(lease)
 			}
 		})
 		return fail(code, err)
 	case "screenshot":
 		flags := flag.NewFlagSet("screenshot", flag.ContinueOnError)
 		output := flags.String("output", "", "Screenshot PNG")
+		asJSON := flags.Bool("json", false, "Emit JSON metadata on stdout")
 		if err := flags.Parse(args[1:]); err != nil {
 			return 2
 		}
 		if *output == "" || flags.NArg() != 0 {
-			return fail(2, fmt.Errorf("usage: sideframe screenshot --output <file.png>"))
+			err := fmt.Errorf("usage: sideframe screenshot --output <file.png> [--json]")
+			if *asJSON {
+				_ = json.NewEncoder(os.Stdout).Encode(map[string]any{
+					"ok": false, "error": map[string]string{"code": "invalid_input", "message": err.Error()},
+				})
+				return 2
+			}
+			return fail(2, err)
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
 		defer cancel()
-		if err := x11.Screenshot(ctx, *output); err != nil {
+		result, err := x11.Capture(ctx, *output)
+		if err != nil {
+			if *asJSON {
+				_ = json.NewEncoder(os.Stdout).Encode(map[string]any{
+					"ok": false, "error": map[string]string{"code": "capture_failed", "message": err.Error()},
+				})
+				return 1
+			}
 			return fail(1, err)
 		}
-		fmt.Println(*output)
+		if *asJSON {
+			if encErr := json.NewEncoder(os.Stdout).Encode(map[string]any{
+				"ok":               true,
+				"path":             result.Path,
+				"width":            result.Width,
+				"height":           result.Height,
+				"backend":          result.Backend,
+				"nonUniformPixels": result.NonUniformPixels,
+			}); encErr != nil {
+				return fail(1, encErr)
+			}
+			return 0
+		}
+		fmt.Println(result.Path)
 		return 0
 	default:
 		return fail(2, fmt.Errorf("unknown command %q. See sideframe --help", args[0]))
 	}
+}
+
+func writeLeaseFile(path string, lease x11.Lease) error {
+	abs, err := filepath.Abs(path)
+	if err != nil {
+		return err
+	}
+	data, err := json.Marshal(lease)
+	if err != nil {
+		return err
+	}
+	data = append(data, '\n')
+	tmp, err := os.CreateTemp(filepath.Dir(abs), ".sideframe-lease-*")
+	if err != nil {
+		return err
+	}
+	tmpName := tmp.Name()
+	defer os.Remove(tmpName)
+	if err := tmp.Chmod(0o600); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	return os.Rename(tmpName, abs)
+}
+
+func writeLeaseFD(fd int, lease x11.Lease) error {
+	file := os.NewFile(uintptr(fd), "lease-fd")
+	if file == nil {
+		return fmt.Errorf("invalid file descriptor %d", fd)
+	}
+	defer file.Close()
+	return json.NewEncoder(file).Encode(lease)
 }
 
 func fail(code int, err error) int {

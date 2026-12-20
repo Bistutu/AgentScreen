@@ -16,6 +16,10 @@ export CLANG_MODULE_CACHE_PATH="$scratch/module-cache"
 flags=(--cache-path "$scratch/cache" --config-path "$scratch/config" --security-path "$scratch/security" --manifest-cache local)
 if [[ ${SIDEFRAME_SWIFTPM_IN_MANAGED_SHELL:-0} == 1 ]]; then flags+=(--disable-sandbox); fi
 
+if [[ ${SIDEFRAME_SKIP_TESTS:-0} != 1 ]]; then
+  swift test "${flags[@]}"
+fi
+
 arches=(arm64 x86_64)
 if [[ ${SIDEFRAME_NATIVE_ONLY:-0} == 1 ]]; then arches=("$(uname -m)"); fi
 
@@ -54,6 +58,7 @@ mkdir "$stage/Sideframe"
 mv "$app" "$stage/Sideframe/"
 cp scripts/sideframe "$stage/Sideframe/"
 cp README.md "$stage/Sideframe/"
+if [[ -f LICENSE ]]; then cp LICENSE "$stage/Sideframe/"; fi
 label=universal
 if [[ ${#arches[@]} == 1 ]]; then label=${arches[0]}; fi
 archive="Sideframe-$version-macOS-$label.zip"

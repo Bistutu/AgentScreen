@@ -2,6 +2,10 @@
   "name": "sideframe-tests",
   "version": "0.1.0",
   "private": true,
+  "license": "Apache-2.0",
+  "engines": {
+    "node": ">=22"
+  },
   "type": "module",
   "scripts": {
     "test:macos": "node scripts/verify-macos.mjs",
