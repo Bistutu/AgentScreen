@@ -1,0 +1,5 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128" role="img" aria-label="AgentScreen">
+  <rect x="8" y="8" width="112" height="112" rx="26" fill="#94f0c2"/>
+  <rect x="26" y="34" width="54" height="36" rx="8" fill="none" stroke="#0b1116" stroke-opacity="0.45" stroke-width="5"/>
+  <rect x="48" y="58" width="54" height="36" rx="8" fill="#0b1116"/>
+</svg>

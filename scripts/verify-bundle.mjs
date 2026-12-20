@@ -6,14 +6,14 @@ import { binary, evidence, eventually, jsonFile, loadFocusHelper, requireSuccess
 
 const directory = evidence();
 if (!process.argv[3]) {
-  console.error('Usage: node scripts/verify-bundle.mjs <evidence-dir> <path-to-Sideframe.app>');
+  console.error('Usage: node scripts/verify-bundle.mjs <evidence-dir> <path-to-AgentScreen.app>');
   process.exit(2);
 }
 const app = resolve(process.argv[3]);
 const report = {ok: false};
-assert.equal(basename(app), 'Sideframe.app');
+assert.equal(basename(app), 'AgentScreen.app');
 assert.ok(existsSync(join(app, 'Contents', 'Info.plist')));
-const expectedBinary = realpathSync(join(app, 'Contents', 'MacOS', 'sideframe'));
+const expectedBinary = realpathSync(join(app, 'Contents', 'MacOS', 'agentscreen'));
 assert.equal(realpathSync(binary), expectedBinary);
 
 function exactAppPIDs() {
@@ -25,21 +25,21 @@ function exactAppPIDs() {
 try {
   assert.deepEqual(exactAppPIDs(), [], 'Use a fresh extracted app for this launch regression');
   await withService(directory, async (call, {env}) => {
-    const display = requireSuccess(call('create', '--size', '1920x1080', '--name', 'Sideframe packaged launch', '--ttl', '90')).session;
+    const display = requireSuccess(call('create', '--size', '1920x1080', '--name', 'AgentScreen packaged launch', '--ttl', '90')).session;
     const monitor = loadFocusHelper().startFocusEventMonitor();
     let ownedPID;
     try {
       await monitor.ready;
-      execFileSync('/usr/bin/open', ['-g', '-n', '-a', app, '--env', `SIDEFRAME_RUNTIME_DIR=${env.SIDEFRAME_RUNTIME_DIR}`]);
+      execFileSync('/usr/bin/open', ['-g', '-n', '-a', app, '--env', `AGENTSCREEN_RUNTIME_DIR=${env.AGENTSCREEN_RUNTIME_DIR}`]);
       await eventually(() => {
         const pids = exactAppPIDs();
         ownedPID = pids.length === 1 ? pids[0] : undefined;
         return !!ownedPID;
-      }, 'packaged Sideframe UI process', 8000);
+      }, 'packaged AgentScreen UI process', 8000);
       await eventually(() => {
-        const moved = call('move', display.id, '--pid', String(ownedPID), '--title', 'Sideframe');
+        const moved = call('move', display.id, '--pid', String(ownedPID), '--title', 'AgentScreen');
         return moved.ok;
-      }, 'visible Sideframe dashboard on the owned display', 10000);
+      }, 'visible AgentScreen dashboard on the owned display', 10000);
       const screenshot = join(directory, 'packaged-app-display.png');
       requireSuccess(call('screenshot', display.id, '--output', screenshot));
       assert.equal(readFileSync(screenshot).readUInt32BE(16), 1920);
@@ -60,7 +60,7 @@ try {
     }
   });
   report.ok = true;
-  console.log('Packaged Sideframe.app launched through LaunchServices and remained in the background.');
+  console.log('Packaged AgentScreen.app launched through LaunchServices and remained in the background.');
 } catch (error) {
   report.failure = error.stack;
   console.error(error);

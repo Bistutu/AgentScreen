@@ -61,10 +61,10 @@ final class DisplayCoreTests: XCTestCase {
         }
         XCTAssertTrue(registry.isEmpty)
         let first = try await registry.create(name: nil, size: hd, ttl: nil)
-        await expect(.nameInUse) { _ = try await registry.create(name: "SIDEFRAME 1", size: hd, ttl: nil) }
+        await expect(.nameInUse) { _ = try await registry.create(name: "AGENTSCREEN 1", size: hd, ttl: nil) }
         for number in 2...DisplayRegistry.maximumDisplays {
             let session = try await registry.create(name: nil, size: hd, ttl: DisplayRegistry.maximumTTL)
-            XCTAssertEqual(session.name, "Sideframe \(number)")
+            XCTAssertEqual(session.name, "AgentScreen \(number)")
         }
         await expect(.capacity) { _ = try await registry.create(name: nil, size: hd, ttl: nil) }
         try registry.close(id: first.id)

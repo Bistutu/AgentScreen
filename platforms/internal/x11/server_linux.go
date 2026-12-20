@@ -17,7 +17,7 @@ import (
 	"time"
 	"unsafe"
 
-	"sideframe.dev/platforms/internal/geometry"
+	"github.com/Bistutu/AgentScreen/platforms/internal/geometry"
 )
 
 const (
@@ -152,14 +152,14 @@ func Run(ctx context.Context, size geometry.Size, args []string, onReady func(Le
 func createLeaseDir() (string, error) {
 	if runtimeDir := os.Getenv("XDG_RUNTIME_DIR"); runtimeDir != "" {
 		if info, err := os.Lstat(runtimeDir); err == nil && info.IsDir() && info.Mode()&os.ModeSymlink == 0 {
-			dir, err := os.MkdirTemp(runtimeDir, "sideframe-x11-")
+			dir, err := os.MkdirTemp(runtimeDir, "agentscreen-x11-")
 			if err == nil {
 				_ = os.Chmod(dir, 0o700)
 				return dir, nil
 			}
 		}
 	}
-	dir, err := os.MkdirTemp("", "sideframe-x11-")
+	dir, err := os.MkdirTemp("", "agentscreen-x11-")
 	if err != nil {
 		return "", err
 	}
@@ -221,8 +221,8 @@ func (lease Lease) environment() []string {
 	replace := map[string]string{
 		"DISPLAY":                 lease.Display,
 		"XAUTHORITY":              lease.authority,
-		"SIDEFRAME_X11_DISPLAY":   lease.Display,
-		"SIDEFRAME_X11_AUTHORITY": lease.authority,
+		"AGENTSCREEN_X11_DISPLAY":   lease.Display,
+		"AGENTSCREEN_X11_AUTHORITY": lease.authority,
 		"XDG_SESSION_TYPE":        "x11",
 	}
 	remove := map[string]struct{}{

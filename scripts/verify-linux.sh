@@ -1,8 +1,8 @@
 #!/bin/sh
 set -eu
 
-binary=${1:-sideframe}
-output=${2:-/tmp/sideframe-linux-verification.png}
+binary=${1:-agentscreen}
+output=${2:-/tmp/agentscreen-linux-verification.png}
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 export QA_BINARY="$binary" QA_OUTPUT="$output" QA_TEMP="$tmp"
@@ -145,7 +145,7 @@ set +e
 command_status=$?
 "$binary" run --size 1280x720 --ttl 1 -- sh -c 'sleep 30'
 expiry_status=$?
-"$binary" run --size 1280x720 -- /nonexistent/sideframe-binary
+"$binary" run --size 1280x720 -- /nonexistent/agentscreen-binary
 missing_status=$?
 set -e
 test "$command_status" -eq 23

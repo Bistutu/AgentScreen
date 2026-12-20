@@ -12,7 +12,7 @@ import (
 	"testing"
 	"time"
 
-	"sideframe.dev/platforms/internal/geometry"
+	"github.com/Bistutu/AgentScreen/platforms/internal/geometry"
 )
 
 func TestSwizzleAndProbeUniform(t *testing.T) {
@@ -95,7 +95,7 @@ func TestEnvironmentUnsetsWayland(t *testing.T) {
 }
 
 func TestRunFastFailsMissingProgramAndSIGTERMExitCode(t *testing.T) {
-	code, err := Run(context.Background(), geometry.Size{Width: 1280, Height: 720}, []string{"/nonexistent/sideframe-test-bin"}, nil)
+	code, err := Run(context.Background(), geometry.Size{Width: 1280, Height: 720}, []string{"/nonexistent/agentscreen-test-bin"}, nil)
 	if code == 0 || err == nil {
 		t.Fatalf("expected failure for missing binary, got code=%d err=%v", code, err)
 	}

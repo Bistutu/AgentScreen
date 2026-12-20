@@ -2,10 +2,10 @@
 import PackageDescription
 
 let package = Package(
-    name: "Sideframe",
+    name: "AgentScreen",
     defaultLocalization: "en",
     platforms: [.macOS(.v14)],
-    products: [.executable(name: "sideframe", targets: ["Sideframe"])],
+    products: [.executable(name: "agentscreen", targets: ["AgentScreen"])],
     targets: [
         .target(name: "DisplayCore"),
         .target(
@@ -14,7 +14,7 @@ let package = Package(
             linkerSettings: [.linkedFramework("CoreGraphics")]
         ),
         .executableTarget(
-            name: "Sideframe",
+            name: "AgentScreen",
             dependencies: ["DisplayCore", "VirtualDisplayBridge"],
             resources: [.process("Resources")]
         ),

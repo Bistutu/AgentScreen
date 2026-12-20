@@ -51,5 +51,5 @@ func selectVirtual(displays []Monitor, device string) (Monitor, error) {
 		}
 		return target, nil
 	}
-	return Monitor{}, fmt.Errorf("select a connected, non-primary Virtual Display Driver output from sideframe list")
+	return Monitor{}, fmt.Errorf("select a connected, non-primary Virtual Display Driver output from agentscreen list")
 }

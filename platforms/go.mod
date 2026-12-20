@@ -1,4 +1,4 @@
-module sideframe.dev/platforms
+module github.com/Bistutu/AgentScreen/platforms
 
 go 1.24
 

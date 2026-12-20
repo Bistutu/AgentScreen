@@ -1,68 +1,118 @@
-# Sideframe
+<div align="center">
 
-Sideframe 给自动化任务一块独立的屏幕。macOS 版创建真实系统显示器，可以在没有实时预览时继续使用。桌面 App 和 CLI 共用同一个本地服务。
+<img src="./site/assets/mark.svg" alt="AgentScreen" width="76" />
 
-> **许可证**：[Apache-2.0](LICENSE)。  
-> **安全边界说明**：虚拟显示器**不是**安全沙箱（同一 OS 用户仍共享文件系统、钥匙串与剪贴板），仅用于隔离窗口画面与自动化测试证据。
+# AgentScreen
 
-## 试用 macOS 版
+**Ephemeral, focus-safe virtual displays and verifiable evidence for automated QA and AI agents.**
 
-解压后双击 Sideframe.app。点击「新建显示器」并选分辨率。用「预览」打开画面，关闭预览可继续运行屏幕内的应用。显示器菜单可保存 PNG、复制会话 ID 或关闭显示器。
+<p>
+  <a href="https://bistutu.github.io/AgentScreen/"><img src="https://img.shields.io/badge/Website-Docs_%26_FAQ-1f4e5f?style=flat-square" alt="Website" /></a>
+  <a href="https://github.com/Bistutu/AgentScreen/actions"><img src="https://img.shields.io/badge/CI-macOS_%7C_Linux_%7C_Windows-245b4a?style=flat-square" alt="CI" /></a>
+  <a href="./LICENSE"><img src="https://img.shields.io/badge/License-Apache_2.0-495a63?style=flat-square" alt="Apache-2.0 License" /></a>
+  <a href="./docs/en/faq.md"><img src="https://img.shields.io/badge/FAQ-Read_Answers-31444f?style=flat-square" alt="FAQ" /></a>
+</p>
 
-屏幕预览和截图需要在系统设置中授权「屏幕与系统音频录制」。CLI 移动其他 App 的窗口需要「辅助功能」。Traces 和截图应放在本轮证据目录。
+[Website](https://bistutu.github.io/AgentScreen/) · [FAQ / Q&A](./docs/en/faq.md) · [Architecture](./docs/en/architecture.md) · [MCP & Skills](./skills/agentscreen/SKILL.md) · [Security](./SECURITY.md) · [简体中文](./README.zh-CN.md)
 
-> **已知限制（v0.1）**：
-> - 默认构建使用临时（ad-hoc）签名，每次重新编译会变化 CDHash 并导致 TCC 授权失效；公开发布前需接入 Developer ID 签名与公证。
-> - CLI 与 GUI 共享同一个 `sideframe serve` 守护进程；若由终端先启动守护进程，TCC 授权会归属终端而非 `Sideframe.app`（v2 规划将统一通过 LaunchServices 唤醒宿主 App）。
-> - 在 Dashboard 打开时执行 `sideframe stop` 可能会在 2 秒轮询时重新拉起本地服务。
+</div>
+
+---
+
+AgentScreen gives **Playwright, browser-extension QA, native desktop apps, and coding agents** their own isolated virtual display — without stealing your cursor, polluting your primary screen, or spinning up a multi-gigabyte VM.
+
+It is designed as a **display and evidence substrate**, not yet another mouse-and-keyboard desktop agent: pair AgentScreen with `playwright-cli`, CDP, `chrome-devtools-mcp`, `cua-driver`, or `agent-desktop` for DOM and UI control.
+
+## Why AgentScreen?
+
+- **Real headed displays, zero VM tax** — macOS creates real `CGVirtualDisplay` outputs with `ScreenCaptureKit` capture and optional live preview; Linux spawns isolated `Xvfb` workspaces captured via **pure-Go `0600` `MIT-SHM` (zero ImageMagick, ~3.4 MB static binary)**.
+- **8.6–8.8× faster Linux captures than ImageMagick `import`** — Measured on Ubuntu 24.04 x86_64: `17.2 ms` (720p), `36.7 ms` (1080p), and `143.0 ms` (4K) warm end-to-end PNG capture with **0 leaked SysV SHM segments** even under `SIGKILL`.
+- **Dual-protocol MCP + 12-client installer** — Ships a zero-dep Go stdio MCP server negotiating `2026-07-28` and legacy `2025-06-18` / `2025-03-26` / `2024-11-05`, **8 tight flat tools**, disk-first SHA-256 captures, embedded `skill://agentscreen/SKILL.md`, and `agentscreen mcp install`.
+- **Honest security & limits** — Virtual displays are **not** a security sandbox. Same OS users share filesystem, keychain, and clipboard. See [SECURITY.md](./SECURITY.md) and the [FAQ](./docs/en/faq.md).
+
+## Platform Status
+
+| Platform | Backend | Capture | Status |
+| :--- | :--- | :--- | :--- |
+| **macOS 14+** | `CGVirtualDisplay` + local daemon + SwiftUI preview | `ScreenCaptureKit` | **Active (Tier-1)** — source build uses ad-hoc signing until Developer ID notarization is configured |
+| **Linux (`amd64`/`arm64`)** | `Xvfb` ephemeral leases + `PR_SET_CHILD_SUBREAPER` + `waitid` cleanup | Pure-Go `xgb` + `0600` `MIT-SHM` (`GetImage` fallback) | **Active (Tier-1)** — requires `Xvfb` only, zero ImageMagick |
+| **Windows (`x64`)** | BYO non-primary [Virtual Display Driver](https://github.com/VirtualDrivers/Virtual-Display-Driver) | GDI `BitBlt` *(DXGI/WGC planned)* | **Experimental (Tier-2)** — ARM64 capture currently returns black frames under GDI + WHQL limits |
+
+## Quick Start
+
+### Linux (Xvfb + Pure-Go MIT-SHM)
+
+Install `Xvfb` (`sudo apt-get install xvfb`), build the static binary, and run an isolated workspace:
 
 ```bash
-./sideframe create --name "Browser QA" --size 1920x1080 --ttl 900 --json
-./sideframe list --json
-./sideframe screenshot <session> --output ./browser-qa.png
-./sideframe move <session> --pid <pid>
-./sideframe close <session>
-./sideframe stop
+cd platforms
+CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o agentscreen ./cmd/agentscreen
+
+./agentscreen doctor --json
+./agentscreen run --size 1920x1080 --ttl 900 --lease-file ./lease.json -- chromium --ozone-platform=x11
+./agentscreen run --size 1280x720 -- sh -c 'xsetroot -solid "#268e68"; ./agentscreen screenshot --output frame.png --json'
 ```
 
-使用 `./sideframe --help` 查看命令。CLI 会话默认 30 分钟，可用 `renew` 延期。桌面创建的显示器会保留到手动关闭或本地服务停止。App 关闭或预览隐藏时，持续捕获会停止。系统可能会重新排列虚拟显示器上的窗口。
+- Use `--lease-file <path>` or `--lease-fd <n>` to obtain clean JSON metadata without mixing with child/Xvfb `stderr`.
+- `WAYLAND_DISPLAY` and `WAYLAND_SOCKET` are automatically unset inside leased processes.
+- Exit codes: `0` ok · `1` error · `2` invalid input · `3` permission/lease denied · `4` conflict · `5` not found/unsupported · `124` TTL expired · `130` `SIGINT` · `143` `SIGTERM`.
 
-## 开发
+### macOS 14+
 
-需要 Xcode 及 macOS SDK、Swift 6、Go 1.24+ 和 Node.js 22+。用 `swift test --enable-code-coverage` 运行 Swift 单测。执行 `scripts/package-macos.sh <输出目录>` 构建通用安装包（默认先跑 `swift test`，可通过 `SIDEFRAME_SKIP_TESTS=1` 跳过）。
-
-Sideframe 的显示器封装参考了 [DeskPad](https://github.com/Stengo/DeskPad)、[VirtualDisplayKit](https://github.com/xocialize/VirtualDisplayKit) 和 [Chromium 的多显示器测试](https://chromium.googlesource.com/chromium/src/+/HEAD/ui/display/mac/test/virtual_display_util_mac.mm)。`CGVirtualDisplay` 是 macOS 私有 API。ScreenCaptureKit 用于一次性截图和按需预览。
-
-浏览器回归执行 `npm ci`、`npx playwright install chromium` 后运行 `npm run test:playwright -- <证据目录>`。原生回归使用 `npm run test:macos -- <证据目录>`。macOS 回归需要图形登录会话。聚焦安全 helper 可通过 `SIDEFRAME_FOCUS_SAFE_HELPER` 指定（扩展诊断 helper 通过 `SIDEFRAME_EXTENSION_DIAGNOSTICS_HELPER` 指定），参考 [Codex Skill](codex-skills/sideframe-playwright-test/SKILL.md)。
-
-## Linux X11（纯 Go 零 ImageMagick）
-
-Linux 版通过 `Xvfb` 启动独立 X11 桌面，进程退出、信号中断（`SIGINT` 返回 `130`，`SIGTERM` 返回 `143`）或租约到期（返回 `124`）即清理。仅需安装 `Xvfb`，截图已切换为纯 Go `xgb` + `0600` `MIT-SHM`（不可用时自动回退 `GetImage`），**无需安装 ImageMagick**。
+Requires Xcode / macOS SDK and Swift 6:
 
 ```bash
-./sideframe doctor --json
-./sideframe run --size 1920x1080 --ttl 900 --lease-file ./lease.json -- chromium --ozone-platform=x11
-./sideframe run --size 1280x720 -- sh -c 'xsetroot -solid "#268e68"; ./sideframe screenshot --output frame.png --json'
+swift test --enable-code-coverage
+./scripts/package-macos.sh ./dist
 ```
 
-推荐脚本调用时使用 `--lease-file <path>` 或 `--lease-fd <n>` 获取干净的租约 JSON（避免与子进程 stderr 混杂）。启动子进程时会自动移除 `WAYLAND_DISPLAY` / `WAYLAND_SOCKET`。
+```bash
+./agentscreen create --name "Browser QA" --size 1920x1080 --ttl 900 --json
+./agentscreen list --json
+./agentscreen screenshot <session> --output ./browser-qa.png
+./agentscreen move <session> --pid <pid>
+./agentscreen close <session>
+./agentscreen stop
+```
 
-## Windows 实验性预览（x64 BYO 显示器）
+> **Note:** Screen preview/capture requires **Screen & System Audio Recording**; moving windows of other apps requires **Accessibility**. Default local builds are ad-hoc signed, so rebuilding changes CDHash and resets TCC grants. Launch the GUI app before CLI commands during v0.1 so TCC attribution belongs consistently to `AgentScreen.app`.
 
-Windows 命令行目前为 **实验性 x64 技术预览**，用于枚举当前桌面显示器，并面向用户自备兼容驱动接入的非主扩展屏截图与移动窗口。 [Virtual Display Driver](https://github.com/VirtualDrivers/Virtual-Display-Driver)
-
-- **x64**：在托管 runner 上已完成 4K 虚拟屏探测验证。
-- **ARM64**：受 Windows 11 24H2/25H2 KMCI/WHQL 驱动签名政策限制，且当前 GDI `BitBlt` 抓取仍存在全黑帧问题，暂不宣称可用（规划在后续阶段切换为 DXGI Desktop Duplication + WGC 双路径）。
+### Windows (Experimental x64 BYO-Display)
 
 ```powershell
-.\sideframe.exe list --json
-.\sideframe.exe screenshot --display '\\.\DISPLAY2' --output browser-qa.png
-.\sideframe.exe move --display '\\.\DISPLAY2' --pid 1234
+.\agentscreen.exe list --json
+.\agentscreen.exe screenshot --display '\\.\DISPLAY2' --output browser-qa.png
+.\agentscreen.exe move --display '\\.\DISPLAY2' --pid 1234
 ```
 
-## CI 与验收
+## MCP Server & Agent Integration
 
-GitHub Actions 工作流 `Native Linux, macOS, and Windows tests` 覆盖：
-- **Linux (`amd64` / `arm64`)**：`go vet`、`go test -race`、零 CGO 静态编译，以及无 ImageMagick 的真实 `Xvfb` 720p/1080p/1440p/竖屏/4K 像素校验、私有 X11 认证、并发会话、TTL 与快速失败检查。
-- **macOS (`macos-15`)**：`swift test --enable-code-coverage`、`swift build` 及 CLI 冒烟。
-- **Windows (`amd64` / `arm64`)**：`go vet`、Go 单测、Win32 ABI 检查与 CLI 校验；手动触发 `verify_hosted_driver` 可运行临时签名驱动探测（ARM64 暂标 `continue-on-error`），专用 `sideframe-display` runner 可勾选 `verify_driver`。 [工作流](.github/workflows/native-platforms.yml) · [Windows 回归脚本](scripts/verify-windows.ps1)
+AgentScreen includes a zero-dependency Go MCP server (`stdio` NDJSON) with 8 flat, client-safe tools, disk-first SHA-256 captures, an embedded `SKILL.md` resource, and a one-command installer supporting 12 clients (`claude-code`, `codex`, `cursor`, `antigravity`, `gemini-cli`, `opencode`, `vscode`, `zed`, `cline`, `goose`, `kiro`, `lm-studio`):
+
+```bash
+./agentscreen mcp status
+./agentscreen mcp install --client claude-code,codex,cursor,antigravity --dry-run
+./agentscreen mcp install --client claude-code,codex,cursor,antigravity
+```
+
+Pair it with your preferred driver:
+
+- **Web & MV3 Extensions**: `playwright-cli` or `chrome-devtools-mcp` *(Note: branded Chrome 137+ removed `--load-extension`; use Chrome for Testing / Chromium or `--remote-debugging-pipe`.)*
+- **Native Desktop Controls**: `cua-driver` or `agent-desktop`
+
+## Naming Notice
+
+Other open-source projects also use the name `agent-screen` / `AgentScreen` (including `Fanzzzd/agent-screen` in Rust and `carleft/AgentScreen` in Swift). This repository is **`Bistutu/AgentScreen`** (Apache-2.0), focused on cross-OS QA displays, pure-Go Linux `MIT-SHM` capture, structured evidence manifests (`agentscreen.evidence/v1`), and unified MCP/CLI contracts.
+
+## Documentation & Community
+
+- [Official Website](https://bistutu.github.io/AgentScreen/)
+- [FAQ & Troubleshooting](./docs/en/faq.md) · [常见问题（中文）](./docs/zh-CN/faq.md)
+- [Architecture & Contracts](./docs/en/architecture.md) · [架构与契约（中文）](./docs/zh-CN/architecture.md)
+- [Security Policy](./SECURITY.md) · [Contributing](./CONTRIBUTING.md)
+
+## Credits & License
+
+The macOS virtual-display wrapper draws inspiration from [DeskPad](https://github.com/Stengo/DeskPad), [VirtualDisplayKit](https://github.com/xocialize/VirtualDisplayKit), and [Chromium's virtual display tests](https://chromium.googlesource.com/chromium/src/+/HEAD/ui/display/mac/test/virtual_display_util_mac.mm). Linux X11 capture builds on [jezek/xgb](https://github.com/jezek/xgb) and [gen2brain/shm](https://github.com/gen2brain/shm) (BSD-3-Clause).
+
+Licensed under the [Apache License 2.0](./LICENSE).

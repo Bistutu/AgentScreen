@@ -85,7 +85,7 @@ func Screenshot(monitor Monitor, output string) error {
 		copy.Pix[offset+2] = raw[offset]
 		copy.Pix[offset+3] = 255
 	}
-	temp, err := os.CreateTemp(filepath.Dir(output), ".sideframe-*.png")
+	temp, err := os.CreateTemp(filepath.Dir(output), ".agentscreen-*.png")
 	if err != nil {
 		return err
 	}

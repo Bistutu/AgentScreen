@@ -9,10 +9,10 @@ import { setTimeout as delay } from 'node:timers/promises';
 
 const require = createRequire(import.meta.url);
 export const root = fileURLToPath(new URL('..', import.meta.url));
-export const binary = resolve(process.env.SIDEFRAME_BIN || join(root, '.build/debug/sideframe'));
+export const binary = resolve(process.env.AGENTSCREEN_BIN || join(root, '.build/debug/agentscreen'));
 
 export function loadPlaywright() {
-  const external = process.env.SIDEFRAME_PLAYWRIGHT_ROOT;
+  const external = process.env.AGENTSCREEN_PLAYWRIGHT_ROOT;
   return require(external ? join(external, 'playwright') : 'playwright');
 }
 
@@ -28,11 +28,11 @@ function resolveOptionalHelper(envName, fallbackRelative) {
 }
 
 export function loadFocusHelper() {
-  return require(resolveOptionalHelper('SIDEFRAME_FOCUS_SAFE_HELPER', 'focus-safe-browser.cjs'));
+  return require(resolveOptionalHelper('AGENTSCREEN_FOCUS_SAFE_HELPER', 'focus-safe-browser.cjs'));
 }
 
 export function startExtensionDiagnostics() {
-  return require(resolveOptionalHelper('SIDEFRAME_EXTENSION_DIAGNOSTICS_HELPER', 'runtime-diagnostics.cjs')).createRuntimeDiagnostics();
+  return require(resolveOptionalHelper('AGENTSCREEN_EXTENSION_DIAGNOSTICS_HELPER', 'runtime-diagnostics.cjs')).createRuntimeDiagnostics();
 }
 
 export function evidence() {
@@ -72,9 +72,9 @@ export async function eventually(check, description, milliseconds = 5000) {
 
 export async function withService(directory, operation) {
   if (process.platform !== 'darwin') throw new Error('This regression needs a logged-in macOS session.');
-  if (!existsSync(binary)) throw new Error(`Build Sideframe first or set SIDEFRAME_BIN: ${binary}`);
+  if (!existsSync(binary)) throw new Error(`Build AgentScreen first or set AGENTSCREEN_BIN: ${binary}`);
   const runtime = mkdtempSync(join(tmpdir(), 'sf-qa-'));
-  const env = { ...process.env, SIDEFRAME_RUNTIME_DIR: runtime };
+  const env = { ...process.env, AGENTSCREEN_RUNTIME_DIR: runtime };
   const log = openSync(join(directory, 'service.log'), 'a');
   const controller = new AbortController();
   const daemon = spawn(binary, ['serve'], { env, stdio: ['ignore', log, log] });
@@ -86,7 +86,7 @@ export async function withService(directory, operation) {
   process.once('SIGTERM', interrupted);
   try {
     await eventually(() => existsSync(join(runtime, 'control.sock')) || daemon.exitCode !== null, 'start service');
-    if (daemon.exitCode !== null) throw new Error('Sideframe service exited. See service.log.');
+    if (daemon.exitCode !== null) throw new Error('AgentScreen service exited. See service.log.');
     const call = (...args) => command(env, ...args);
     return await operation(call, { env, controller, pid: daemon.pid });
   } finally {

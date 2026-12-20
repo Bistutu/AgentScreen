@@ -1,19 +1,19 @@
 param(
-    [Parameter(Mandatory = $true)][string]$Sideframe,
+    [Parameter(Mandatory = $true)][string]$AgentScreen,
     [string]$Display,
     [switch]$UseSingleVirtualDisplay,
     [switch]$AllowNoDesktop,
-    [string]$Output = "$env:TEMP\sideframe-windows-verification.png"
+    [string]$Output = "$env:TEMP\agentscreen-windows-verification.png"
 )
 
 $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $false
 
-$helpText = & $Sideframe --help | Out-String
-if ($LASTEXITCODE -ne 0 -or $helpText -notmatch 'Sideframe for Windows') {
+$helpText = & $AgentScreen --help | Out-String
+if ($LASTEXITCODE -ne 0 -or $helpText -notmatch 'AgentScreen for Windows') {
     throw 'The Windows executable did not start.'
 }
-$invalid = & $Sideframe screenshot --display 'missing' | ConvertFrom-Json
+$invalid = & $AgentScreen screenshot --display 'missing' | ConvertFrom-Json
 if ($LASTEXITCODE -eq 0 -or $invalid.ok) { throw 'The CLI accepted an incomplete capture request.' }
 
 if (-not [Environment]::UserInteractive -and $AllowNoDesktop -and -not ($Display -or $UseSingleVirtualDisplay)) {
@@ -21,13 +21,13 @@ if (-not [Environment]::UserInteractive -and $AllowNoDesktop -and -not ($Display
     exit 0
 }
 
-$result = & $Sideframe list --json | ConvertFrom-Json
+$result = & $AgentScreen list --json | ConvertFrom-Json
 if ($LASTEXITCODE -ne 0 -or -not $result.ok -or $result.sessions.Count -lt 1) {
-    throw 'Sideframe could not enumerate the Windows desktop.'
+    throw 'AgentScreen could not enumerate the Windows desktop.'
 }
 $primary = $result.sessions | Where-Object primary | Select-Object -First 1
 if (-not $primary) { throw 'The Windows interactive desktop has no reported primary monitor.' }
-$rejected = & $Sideframe screenshot --display $primary.device --output $Output | ConvertFrom-Json
+$rejected = & $AgentScreen screenshot --display $primary.device --output $Output | ConvertFrom-Json
 if ($LASTEXITCODE -eq 0 -or $rejected.ok) { throw 'The capture command accepted the primary physical desktop.' }
 
 if ($UseSingleVirtualDisplay -and -not $Display) {
@@ -45,7 +45,7 @@ if ($Display) {
 using System;
 using System.Runtime.InteropServices;
 
-public static class SideframeDesktop {
+public static class AgentScreenDesktop {
     [StructLayout(LayoutKind.Sequential)]
     public struct Rect { public int Left, Top, Right, Bottom; }
 
@@ -60,13 +60,13 @@ public static class SideframeDesktop {
 }
 '@
     Add-Type -AssemblyName System.Drawing
-    $scratch = Join-Path ([System.IO.Path]::GetTempPath()) ("sideframe-qa-" + [Guid]::NewGuid())
+    $scratch = Join-Path ([System.IO.Path]::GetTempPath()) ("agentscreen-qa-" + [Guid]::NewGuid())
     $null = New-Item -ItemType Directory -Path $scratch
     $fixture = $null
     try {
         $ready = Join-Path $scratch 'ready.json'
         $script = Join-Path $PSScriptRoot '..\Tests\fixtures\windows-display.ps1'
-        $focused = [SideframeDesktop]::GetForegroundWindow()
+        $focused = [AgentScreenDesktop]::GetForegroundWindow()
         $launch = @{
             FilePath = "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe"
             ArgumentList = @('-NoProfile', '-STA', '-File', ('"{0}"' -f $script), '-ReadyFile', ('"{0}"' -f $ready))
@@ -83,28 +83,28 @@ public static class SideframeDesktop {
         if ($window.pid -ne $fixture.Id -or -not $window.handle) { throw 'Invalid test window identity.' }
         $handle = [IntPtr]::new([long]$window.handle)
 
-        $move = & $Sideframe move --display $Display --pid $fixture.Id --window 0 | ConvertFrom-Json
+        $move = & $AgentScreen move --display $Display --pid $fixture.Id --window 0 | ConvertFrom-Json
         if ($LASTEXITCODE -ne 0 -or -not $move.ok) { throw "Virtual screen window movement failed. $($move.error)" }
-        $previousDPI = [SideframeDesktop]::SetThreadDpiAwarenessContext([IntPtr]::new(-4))
+        $previousDPI = [AgentScreenDesktop]::SetThreadDpiAwarenessContext([IntPtr]::new(-4))
         try {
-            $bounds = New-Object 'SideframeDesktop+Rect'
-            if (-not [SideframeDesktop]::GetWindowRect($handle, [ref]$bounds)) {
+            $bounds = New-Object 'AgentScreenDesktop+Rect'
+            if (-not [AgentScreenDesktop]::GetWindowRect($handle, [ref]$bounds)) {
                 throw 'Could not read the moved test window bounds.'
             }
         } finally {
             if ($previousDPI -ne [IntPtr]::Zero) {
-                $null = [SideframeDesktop]::SetThreadDpiAwarenessContext($previousDPI)
+                $null = [AgentScreenDesktop]::SetThreadDpiAwarenessContext($previousDPI)
             }
         }
         if ($bounds.Left -lt $target.bounds.left -or $bounds.Right -gt $target.bounds.right -or
             $bounds.Top -lt $target.bounds.top -or $bounds.Bottom -gt $target.bounds.bottom) {
             throw 'The test window was outside the selected virtual display.'
         }
-        if ([SideframeDesktop]::GetForegroundWindow() -ne $focused -or $focused -eq $handle) {
+        if ([AgentScreenDesktop]::GetForegroundWindow() -ne $focused -or $focused -eq $handle) {
             throw 'The foreground window changed during the test window movement.'
         }
         Start-Sleep -Milliseconds 400
-        $capture = & $Sideframe screenshot --display $Display --output $Output | ConvertFrom-Json
+        $capture = & $AgentScreen screenshot --display $Display --output $Output | ConvertFrom-Json
         if ($LASTEXITCODE -ne 0 -or -not $capture.ok) { throw "Virtual screen capture failed. $($capture.error)" }
         $image = New-Object System.Drawing.Bitmap $Output
         try {
@@ -121,7 +121,7 @@ public static class SideframeDesktop {
         } finally {
             $image.Dispose()
         }
-        if ([SideframeDesktop]::GetForegroundWindow() -ne $focused) {
+        if ([AgentScreenDesktop]::GetForegroundWindow() -ne $focused) {
             throw 'The foreground window changed during capture.'
         }
     } finally {

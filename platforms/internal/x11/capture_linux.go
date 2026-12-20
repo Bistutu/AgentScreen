@@ -37,9 +37,9 @@ func Screenshot(ctx context.Context, path string) error {
 
 // Capture captures the leased X11 root window to path and returns metadata including non-uniformity check.
 func Capture(ctx context.Context, path string) (CaptureResult, error) {
-	display, authority := os.Getenv("SIDEFRAME_X11_DISPLAY"), os.Getenv("SIDEFRAME_X11_AUTHORITY")
+	display, authority := os.Getenv("AGENTSCREEN_X11_DISPLAY"), os.Getenv("AGENTSCREEN_X11_AUTHORITY")
 	if display == "" || authority == "" || display != os.Getenv("DISPLAY") || authority != os.Getenv("XAUTHORITY") {
-		return CaptureResult{}, fmt.Errorf("run screenshot inside a Sideframe X11 lease")
+		return CaptureResult{}, fmt.Errorf("run screenshot inside an AgentScreen X11 lease")
 	}
 	return captureDisplay(ctx, display, path)
 }
@@ -268,7 +268,7 @@ func verifyPNGHeader(data []byte, wantW, wantH int) error {
 }
 
 func atomicWriteFile(absPath string, data []byte) error {
-	temp, err := os.CreateTemp(filepath.Dir(absPath), ".sideframe-png-*")
+	temp, err := os.CreateTemp(filepath.Dir(absPath), ".agentscreen-png-*")
 	if err != nil {
 		return err
 	}

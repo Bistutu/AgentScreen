@@ -1,0 +1,24 @@
+name: Feature Request
+description: Suggest an improvement, integration, or documentation update for AgentScreen.
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem / Use Case
+      description: What QA, extension, or agent workflow are you trying to solve?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed Solution
+      description: Describe the CLI flag, MCP tool, backend behavior, or docs change you'd like.
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives considered
+      description: Have you tried Playwright headless, playwright-cli, cua-driver, or another tool?

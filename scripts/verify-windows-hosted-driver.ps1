@@ -1,5 +1,5 @@
 param(
-    [Parameter(Mandatory = $true)][string]$Sideframe,
+    [Parameter(Mandatory = $true)][string]$AgentScreen,
     [Parameter(Mandatory = $true)][string]$Output,
     [ValidateSet('800x600', '1920x1080', '3840x2160')][string]$Size = '3840x2160'
 )
@@ -28,7 +28,7 @@ using System.ComponentModel;
 using System.Runtime.InteropServices;
 using System.Text;
 
-public static class SideframeTestOutput {
+public static class AgentScreenTestOutput {
     [StructLayout(LayoutKind.Sequential)]
     private struct DeviceInfo {
         public uint Size;
@@ -69,7 +69,7 @@ public static class SideframeTestOutput {
         Check(set != new IntPtr(-1), "Open device registration");
         try {
             var info = new DeviceInfo { Size = (uint)Marshal.SizeOf<DeviceInfo>() };
-            Check(SetupDiCreateDeviceInfo(set, "SideframeTestDisplay", ref display, "Sideframe QA display",
+            Check(SetupDiCreateDeviceInfo(set, "AgentScreenTestDisplay", ref display, "AgentScreen QA display",
                 IntPtr.Zero, GenerateID, ref info), "Create root display device");
             byte[] hardwareID = Encoding.Unicode.GetBytes(@"Root\MttVDD" + "\0\0");
             Check(SetupDiSetDeviceRegistryProperty(set, ref info, HardwareID, hardwareID,
@@ -86,7 +86,7 @@ public static class SideframeTestOutput {
 }
 '@
 
-$scratch = Join-Path $env:RUNNER_TEMP ("sideframe-driver-" + [Guid]::NewGuid().ToString('N'))
+$scratch = Join-Path $env:RUNNER_TEMP ("agentscreen-driver-" + [Guid]::NewGuid().ToString('N'))
 $null = New-Item -ItemType Directory -Path $scratch
 $configuration = Join-Path $env:SystemDrive '\VirtualDisplayDriver'
 $ownsConfiguration = $false
@@ -131,9 +131,9 @@ try {
     $modes.RemoveAll()
     $null = $modes.AppendChild($mode)
     $settings.Save((Join-Path $configuration 'vdd_settings.xml'))
-    $before = (& $Sideframe list --json | ConvertFrom-Json).sessions
+    $before = (& $AgentScreen list --json | ConvertFrom-Json).sessions
     if ($LASTEXITCODE -ne 0) { throw 'Could not read the baseline display topology.' }
-    $instance = [SideframeTestOutput]::Register()
+    $instance = [AgentScreenTestOutput]::Register()
     Write-Host "Created test device instance $instance"
     $staging = Start-Process -FilePath $pnputil -ArgumentList @('/add-driver', ('"{0}"' -f $inf), '/install') -NoNewWindow -PassThru
     try {
@@ -151,7 +151,7 @@ try {
 
     $deadline = [DateTime]::UtcNow.AddSeconds(22)
     do {
-        $inventory = & $Sideframe list --json | ConvertFrom-Json
+        $inventory = & $AgentScreen list --json | ConvertFrom-Json
         $attached = @($inventory.sessions | Where-Object {
             $_.recognizedVirtual -and -not $_.primary -and $_.device -notin $before.device
         })
@@ -166,7 +166,7 @@ try {
     $activeSize = "$($bounds.right - $bounds.left)x$($bounds.bottom - $bounds.top)"
     if ($activeSize -ne $Size) { throw "Windows activated $activeSize for the requested $Size output." }
     Write-Host "Test display active at $activeSize"
-    & "$PSScriptRoot\verify-windows.ps1" -Sideframe $Sideframe -Display $attached[0].device -Output $Output
+    & "$PSScriptRoot\verify-windows.ps1" -AgentScreen $AgentScreen -Display $attached[0].device -Output $Output
     if ($LASTEXITCODE -ne 0) { throw 'The Windows virtual display test failed.' }
 } finally {
     if ($instance) { & $pnputil /remove-device $instance | Out-Host }
@@ -181,7 +181,7 @@ try {
 if ($attached.Count -eq 1) {
     $deadline = [DateTime]::UtcNow.AddSeconds(8)
     do {
-        $inventory = & $Sideframe list --json | ConvertFrom-Json
+        $inventory = & $AgentScreen list --json | ConvertFrom-Json
         if ($LASTEXITCODE -eq 0 -and $attached[0].device -notin $inventory.sessions.device) { exit 0 }
         Start-Sleep -Milliseconds 200
     } while ([DateTime]::UtcNow -lt $deadline)
