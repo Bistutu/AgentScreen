@@ -15,7 +15,7 @@ public protocol DisplayBackend {
 
 @MainActor
 public final class DisplayRegistry {
-    public static let maximumDisplays = 6
+    public nonisolated static let maximumDisplays = 6
     public nonisolated static let maximumTTL = 86400
 
     private struct Entry {

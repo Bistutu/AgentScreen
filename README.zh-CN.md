@@ -27,7 +27,7 @@ AgentScreen 为自动化任务提供一块**独立的虚拟屏幕**——不抢�
 
 - **真实独立屏幕，零虚拟机开销**：macOS 通过 `CGVirtualDisplay` 创建系统显示器并配合 `ScreenCaptureKit` 截图/预览；Linux 启动隔离 `Xvfb` 会话，使用**纯 Go `0600` `MIT-SHM` 抓帧（无需 ImageMagick，静态二进制仅 ~3.4 MB）**。
 - **Linux 抓帧比 ImageMagick `import` 快 8.6–8.8×**：Ubuntu 24.04 x86_64 实测常驻端到端 PNG 抓取为 `17.2 ms`（720p）、`36.7 ms`（1080p）、`143.0 ms`（4K），即使遭遇 `SIGKILL` 也保证 **0 个 SysV 共享内存残留**。
-- **双协议 MCP + 12 客户端一键安装**：内置零第三方依赖的 Go stdio MCP 服务（协商 `2026-07-28` 及 `2025-06-18` / `2025-03-26` / `2024-11-05`），提供 **8 个精简扁平工具**、落盘优先 SHA-256 截图、嵌入式 `skill://agentscreen/SKILL.md` 及 `agentscreen mcp install`。
+- **双协议 MCP + 12 客户端一键安装**：内置零第三方依赖的 Go stdio MCP 服务（协商 `2026-07-28` 及 `2025-06-18` / `2025-03-26` / `2024-11-05`），提供 **10 个精简扁平工具**（含 `agentscreen_run_and_capture` 与 `agentscreen_assert_visual_change` 宏工具）、落盘优先 SHA-256 截图、嵌入式 `skill://agentscreen/SKILL.md` 及 `agentscreen mcp install`。
 - **诚实的安全边界**：虚拟显示器**不是**安全沙箱，同一操作系统用户仍共享文件系统、钥匙串与剪贴板。详情见 [SECURITY.md](./SECURITY.md) 与 [FAQ](./docs/zh-CN/faq.md)。
 
 ## 平台支持矩阵

@@ -137,6 +137,65 @@ final class DisplayCoreTests: XCTestCase {
         XCTAssertFalse(rejection.ok)
         XCTAssertEqual(rejection.error?.errorDescription, "User permission")
         XCTAssertThrowsError(try DisplayJSON.decode(DisplayResponse.self, from: Data(#"{"ok":false}"#.utf8)))
+
+        var shotRequest = DisplayRequest(.screenshot)
+        shotRequest.id = session.id
+        shotRequest.outputPath = "/tmp/frame.png"
+        let decodedShot = try DisplayJSON.decode(DisplayRequest.self, from: DisplayJSON.encode(shotRequest))
+        XCTAssertEqual(decodedShot.outputPath, "/tmp/frame.png")
+
+        let shotReply = DisplayResponse(
+            session: session, path: "/tmp/frame.png",
+            sha256: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+            width: 1920, height: 1080
+        )
+        let decodedReply = try DisplayJSON.decode(DisplayResponse.self, from: DisplayJSON.encode(shotReply))
+        XCTAssertEqual(decodedReply.path, "/tmp/frame.png")
+        XCTAssertEqual(decodedReply.sha256, shotReply.sha256)
+        XCTAssertEqual(decodedReply.width, 1920)
+        XCTAssertEqual(decodedReply.height, 1080)
+
+        let legacyRequest = try DisplayJSON.decode(DisplayRequest.self, from: Data(#"{"operation":"list","version":1}"#.utf8))
+        XCTAssertNil(legacyRequest.outputPath)
+        let legacyReply = try DisplayJSON.decode(DisplayResponse.self, from: Data(#"{"ok":true}"#.utf8))
+        XCTAssertNil(legacyReply.sha256)
+        XCTAssertNil(legacyReply.width)
+        XCTAssertNil(legacyReply.height)
+    }
+
+    func testSerialPoolLIFOExhaustionAndIdempotentRelease() {
+        var pool = SerialPool(capacity: 3)
+        XCTAssertEqual(pool.availableCount, 3)
+        XCTAssertEqual(pool.inUseCount, 0)
+
+        let s1 = pool.acquire()
+        let s2 = pool.acquire()
+        let s3 = pool.acquire()
+        XCTAssertEqual(s1, 1)
+        XCTAssertEqual(s2, 2)
+        XCTAssertEqual(s3, 3)
+        XCTAssertNil(pool.acquire())
+        XCTAssertEqual(pool.availableCount, 0)
+        XCTAssertEqual(pool.inUseCount, 3)
+
+        // LIFO reuse: most-recently-released serial is handed back first.
+        pool.release(2)
+        pool.release(1)
+        XCTAssertEqual(pool.availableCount, 2)
+        XCTAssertEqual(pool.inUseCount, 1)
+        XCTAssertEqual(pool.acquire(), 1)
+        XCTAssertEqual(pool.acquire(), 2)
+        XCTAssertNil(pool.acquire())
+
+        // Duplicate and unknown releases are safe no-ops.
+        pool.release(3)
+        pool.release(3)
+        pool.release(99)
+        pool.release(0)
+        XCTAssertEqual(pool.availableCount, 1)
+        XCTAssertEqual(pool.inUseCount, 2)
+        XCTAssertEqual(pool.acquire(), 3)
+        XCTAssertNil(pool.acquire())
     }
 
     private func expect(_ code: DisplayFailure.Code, _ block: () async throws -> Void) async {

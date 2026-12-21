@@ -17,7 +17,10 @@ struct AgentScreenCommand {
             return 0
         }
         do {
-            let command = try parse(arguments)
+            var command = try parse(arguments)
+            if let path = command.output {
+                command.request.outputPath = URL(fileURLWithPath: path).standardizedFileURL.path
+            }
             var reply = try LocalClient.call(command.request, startIfNeeded: command.request.operation != .stop)
             if let error = reply.error { throw error }
             if let path = command.output, let png = reply.png {

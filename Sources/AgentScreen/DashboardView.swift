@@ -44,7 +44,7 @@ struct DashboardView: View {
             await model.refresh()
             while !Task.isCancelled {
                 do { try await Task.sleep(for: .seconds(2)) } catch { break }
-                if NSApp.isActive { await model.refresh() }
+                if NSApp.isActive { await model.refresh(startIfNeeded: false) }
             }
         }
         .sheet(isPresented: $model.newDisplay) { CreateDisplaySheet(model: model) }

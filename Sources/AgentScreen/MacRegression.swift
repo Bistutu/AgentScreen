@@ -24,7 +24,7 @@ enum MacRegression {
         try FileManager.default.createDirectory(at: output, withIntermediateDirectories: true)
         fputs("Native QA: starting the UI stage\n", stderr)
         let focusedBefore = NSWorkspace.shared.frontmostApplication?.processIdentifier
-        let stage = try await MacDisplayBackend().connect(name: "AgentScreen UI stage", size: PixelSize(width: 1440, height: 900))
+        let stage = try await MacDisplayBackend(serialOffset: 100).connect(name: "AgentScreen UI stage", size: PixelSize(width: 1440, height: 900))
         defer { stage.disconnect() }
         fputs("Native QA: stage display connected\n", stderr)
         let stageScreen = try await screen(stage.displayID)

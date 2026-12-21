@@ -6,6 +6,12 @@ import VirtualDisplayBridge
 @MainActor
 final class MacDisplayBackend: DisplayBackend {
     private var attaching = false
+    private let serialOffset: UInt32
+    private var serialPool = SerialPool(capacity: DisplayRegistry.maximumDisplays)
+
+    init(serialOffset: UInt32 = 0) {
+        self.serialOffset = serialOffset
+    }
 
     func connect(name: String, size: PixelSize) async throws -> any DisplayConnection {
         // WindowServer handles one topology change at a time.
@@ -13,17 +19,32 @@ final class MacDisplayBackend: DisplayBackend {
         attaching = true
         defer { attaching = false }
 
+        guard let pooledSerial = serialPool.acquire() else {
+            throw DisplayFailure(.capacity, "Close a display before creating another (limit: \(DisplayRegistry.maximumDisplays)).")
+        }
+        var handedOff = false
+        defer {
+            if !handedOff { serialPool.release(pooledSerial) }
+        }
+
         let previous = try activeDisplayBounds()
         let display: SFVirtualDisplay
         do {
             display = try SFVirtualDisplay.connect(
                 name: name, width: UInt32(size.width), height: UInt32(size.height),
-                serial: UInt32.random(in: 1...UInt32(Int32.max))
+                serial: serialOffset + pooledSerial, hiDPI: false
             )
         } catch {
             throw DisplayFailure(.unavailable, error.localizedDescription)
         }
         let id = display.displayID
+        var ready = false
+        defer {
+            if !ready {
+                ScreenCapture.invalidateDisplay(id)
+                display.disconnect()
+            }
+        }
         for _ in 0..<75 {
             if matchesMode(id, size: size) { break }
             try await Task.sleep(for: .milliseconds(60))
@@ -38,7 +59,11 @@ final class MacDisplayBackend: DisplayBackend {
         if let rightmost = previous.max(by: { $0.maxX < $1.maxX }) {
             try place(display.displayID, beside: rightmost)
         }
-        return MacDisplayConnection(display)
+        ready = true
+        handedOff = true
+        return MacDisplayConnection(display) { [weak self] in
+            self?.serialPool.release(pooledSerial)
+        }
     }
 
     private func matchesMode(_ id: CGDirectDisplayID, size: PixelSize) -> Bool {
@@ -74,11 +99,14 @@ final class MacDisplayBackend: DisplayBackend {
 @MainActor
 private final class MacDisplayConnection: DisplayConnection {
     private var display: SFVirtualDisplay?
+    private let onDisconnect: @MainActor () -> Void
+    private var disconnected = false
     let displayID: CGDirectDisplayID
 
-    init(_ display: SFVirtualDisplay) {
+    init(_ display: SFVirtualDisplay, onDisconnect: @escaping @MainActor () -> Void) {
         self.display = display
         self.displayID = display.displayID
+        self.onDisconnect = onDisconnect
     }
 
     var bounds: DisplayRect? {
@@ -101,8 +129,12 @@ private final class MacDisplayConnection: DisplayConnection {
     }
 
     func disconnect() {
+        guard !disconnected else { return }
+        disconnected = true
+        ScreenCapture.invalidateDisplay(displayID)
         display?.disconnect()
         display = nil
+        onDisconnect()
     }
 }
 

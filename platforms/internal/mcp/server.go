@@ -2,6 +2,7 @@ package mcp
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -10,8 +11,17 @@ import (
 	"io"
 	"os"
 	"strings"
+	"sync"
+	"time"
 
 	"github.com/Bistutu/AgentScreen/platforms/internal/protocol"
+)
+
+const (
+	// maxLineBytes enforces a 4 MiB NDJSON frame limit without closing the stdio transport.
+	maxLineBytes = 4 * 1024 * 1024
+	// workerPoolSize bounds concurrent tools/call execution while control-plane RPCs bypass it.
+	workerPoolSize = 8
 )
 
 // SupportedProtocolVersions lists MCP revisions negotiated from newest to oldest.
@@ -22,17 +32,42 @@ var SupportedProtocolVersions = []string{
 	"2024-11-05",
 }
 
+// RunAndCaptureArgs configures the single-turn agentscreen_run_and_capture macro tool.
+type RunAndCaptureArgs struct {
+	Name        string
+	Width       int
+	Height      int
+	TTLSec      int
+	Command     []string
+	Output      string
+	EvidenceDir string
+	SettleMs    int
+}
+
+// AssertChangeArgs configures the agentscreen_assert_visual_change macro tool.
+type AssertChangeArgs struct {
+	Before            string
+	After             string
+	SessionID         string
+	Output            string
+	MinChangedPercent float64
+	TimeoutMs         int
+	PollMs            int
+}
+
 // Handler executes real platform operations behind the MCP tool surface.
 type Handler struct {
-	Version  string
-	Doctor   func(ctx context.Context) (any, error)
-	List     func(ctx context.Context) (any, error)
-	Capture  func(ctx context.Context, sessionID, output string) (any, error)
-	Create   func(ctx context.Context, name string, width, height, ttlSec int) (any, error)
-	Renew    func(ctx context.Context, sessionID string, ttlSec int) (any, error)
-	Move     func(ctx context.Context, sessionID string, pid int, title string) (any, error)
-	Close    func(ctx context.Context, sessionID string, force bool) (any, error)
-	InputReq func(ctx context.Context, seconds int, reason string) (any, error)
+	Version       string
+	Doctor        func(ctx context.Context) (any, error)
+	List          func(ctx context.Context) (any, error)
+	Capture       func(ctx context.Context, sessionID, output string) (any, error)
+	Create        func(ctx context.Context, name string, width, height, ttlSec int) (any, error)
+	Renew         func(ctx context.Context, sessionID string, ttlSec int) (any, error)
+	Move          func(ctx context.Context, sessionID string, pid int, title string) (any, error)
+	Close         func(ctx context.Context, sessionID string, force bool) (any, error)
+	InputReq      func(ctx context.Context, seconds int, reason string) (any, error)
+	RunAndCapture func(ctx context.Context, args RunAndCaptureArgs) (any, error)
+	AssertChange  func(ctx context.Context, args AssertChangeArgs) (any, error)
 }
 
 type rpcRequest struct {
@@ -54,44 +89,221 @@ type rpcError struct {
 	Message string `json:"message"`
 }
 
+type server struct {
+	handler   Handler
+	outMu     sync.Mutex
+	enc       *json.Encoder
+	sem       chan struct{}
+	sessMu    sync.Map // sessionID -> *sync.Mutex
+	inflightM sync.Mutex
+	inflight  map[string]context.CancelFunc
+	wg        sync.WaitGroup
+}
+
+func (s *server) write(resp rpcResponse) error {
+	s.outMu.Lock()
+	defer s.outMu.Unlock()
+	return s.enc.Encode(resp)
+}
+
+func (s *server) track(idKey string, cancel context.CancelFunc) {
+	if idKey == "" {
+		return
+	}
+	s.inflightM.Lock()
+	s.inflight[idKey] = cancel
+	s.inflightM.Unlock()
+}
+
+func (s *server) untrack(idKey string) {
+	if idKey == "" {
+		return
+	}
+	s.inflightM.Lock()
+	delete(s.inflight, idKey)
+	s.inflightM.Unlock()
+}
+
+func (s *server) cancelRequest(idKey string) {
+	s.inflightM.Lock()
+	cancel, ok := s.inflight[idKey]
+	s.inflightM.Unlock()
+	if ok {
+		cancel()
+	}
+}
+
+func (s *server) sessionLock(sessionID string) *sync.Mutex {
+	l, _ := s.sessMu.LoadOrStore(sessionID, &sync.Mutex{})
+	return l.(*sync.Mutex)
+}
+
+func normalizeID(raw json.RawMessage) string {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return ""
+	}
+	return string(trimmed)
+}
+
+func isControlMethod(method string) bool {
+	switch method {
+	case "ping", "server/discover", "initialize", "tools/list",
+		"resources/list", "skills/list", "skills/get", "prompts/list", "prompts/get":
+		return true
+	default:
+		return false
+	}
+}
+
 // Serve runs a stdio NDJSON MCP server strictly writing protocol messages to out.
+// Control-plane methods bypass the bounded 8-worker tools/call pool to prevent head-of-line blocking,
+// and notifications/cancelled aborts matching in-flight tool contexts immediately.
 func Serve(ctx context.Context, in io.Reader, out io.Writer, h Handler) error {
 	if h.Version == "" {
 		h.Version = "0.1.0-dev"
 	}
-	scanner := bufio.NewScanner(in)
-	scanner.Buffer(make([]byte, 64*1024), 4*1024*1024)
-	enc := json.NewEncoder(out)
+	s := &server{
+		handler:  h,
+		enc:      json.NewEncoder(out),
+		sem:      make(chan struct{}, workerPoolSize),
+		inflight: make(map[string]context.CancelFunc),
+	}
+	rd := bufio.NewReaderSize(in, 64*1024)
+	var scratch []byte
 
-	for scanner.Scan() {
+	for {
 		select {
 		case <-ctx.Done():
+			s.wg.Wait()
 			return nil
 		default:
 		}
-		line := strings.TrimSpace(scanner.Text())
-		if line == "" {
-			continue
-		}
-		var req rpcRequest
-		if err := json.Unmarshal([]byte(line), &req); err != nil {
-			_ = enc.Encode(rpcResponse{
+
+		line, tooLarge, readErr := readBoundedLine(rd, &scratch, maxLineBytes)
+		if tooLarge {
+			_ = s.write(rpcResponse{
 				JSONRPC: "2.0",
 				ID:      json.RawMessage("null"),
-				Error:   &rpcError{Code: -32700, Message: "invalid JSON"},
+				Error:   &rpcError{Code: -32600, Message: "invalid request: line exceeds 4 MiB"},
 			})
+			if readErr == io.EOF {
+				break
+			}
 			continue
 		}
-		// Notifications have no id and require no reply.
-		if len(req.ID) == 0 {
-			continue
+		if readErr != nil && readErr != io.EOF {
+			s.wg.Wait()
+			return readErr
 		}
-		resp := dispatch(ctx, req, h)
-		if err := enc.Encode(resp); err != nil {
-			return err
+		trimmed := bytes.TrimSpace(line)
+		if len(trimmed) > 0 {
+			var req rpcRequest
+			if err := json.Unmarshal(trimmed, &req); err != nil {
+				_ = s.write(rpcResponse{
+					JSONRPC: "2.0",
+					ID:      json.RawMessage("null"),
+					Error:   &rpcError{Code: -32700, Message: "invalid JSON"},
+				})
+			} else if req.Method == "notifications/cancelled" {
+				var p struct {
+					RequestID json.RawMessage `json:"requestId"`
+				}
+				if json.Unmarshal(req.Params, &p) == nil {
+					s.cancelRequest(normalizeID(p.RequestID))
+				}
+			} else if len(bytes.TrimSpace(req.ID)) == 0 {
+				// Other notifications require no reply.
+			} else if isControlMethod(req.Method) {
+				resp := dispatchControl(req, s.handler)
+				if err := s.write(resp); err != nil {
+					s.wg.Wait()
+					return err
+				}
+			} else if req.Method == "resources/read" {
+				// Copy req.ID/Params because scratch buffer is reused on the next line.
+				idCopy := append(json.RawMessage(nil), req.ID...)
+				paramsCopy := append(json.RawMessage(nil), req.Params...)
+				reqCopy := rpcRequest{JSONRPC: req.JSONRPC, ID: idCopy, Method: req.Method, Params: paramsCopy}
+				idKey := normalizeID(idCopy)
+				rctx, cancel := context.WithCancel(ctx)
+				s.track(idKey, cancel)
+				s.wg.Add(1)
+				go func() {
+					defer s.wg.Done()
+					defer s.untrack(idKey)
+					defer cancel()
+					_ = s.write(handleResourceRead(rctx, reqCopy, s.handler))
+				}()
+			} else if req.Method == "tools/call" {
+				idCopy := append(json.RawMessage(nil), req.ID...)
+				paramsCopy := append(json.RawMessage(nil), req.Params...)
+				reqCopy := rpcRequest{JSONRPC: req.JSONRPC, ID: idCopy, Method: req.Method, Params: paramsCopy}
+				idKey := normalizeID(idCopy)
+				rctx, cancel := context.WithCancel(ctx)
+				// Register synchronously before spawning so an immediate notifications/cancelled cannot race.
+				s.track(idKey, cancel)
+				s.wg.Add(1)
+				go func() {
+					defer s.wg.Done()
+					defer s.untrack(idKey)
+					defer cancel()
+					select {
+					case s.sem <- struct{}{}:
+						defer func() { <-s.sem }()
+					case <-rctx.Done():
+						_ = s.write(cancelledResponse(reqCopy.ID))
+						return
+					}
+					resp := s.execToolCall(rctx, reqCopy)
+					_ = s.write(resp)
+				}()
+			} else {
+				_ = s.write(rpcResponse{
+					JSONRPC: "2.0",
+					ID:      req.ID,
+					Error:   &rpcError{Code: -32601, Message: "method not found: " + req.Method},
+				})
+			}
+		}
+		if readErr == io.EOF {
+			break
 		}
 	}
-	return scanner.Err()
+	s.wg.Wait()
+	return nil
+}
+
+// readBoundedLine reads one newline-delimited frame using reusable scratch storage.
+// Oversized lines drain cleanly until '\n' (or EOF) and report tooLarge=true without closing the stream.
+func readBoundedLine(rd *bufio.Reader, scratch *[]byte, limit int) ([]byte, bool, error) {
+	chunk, err := rd.ReadSlice('\n')
+	if err != bufio.ErrBufferFull {
+		if len(chunk) > limit {
+			return nil, true, err
+		}
+		return chunk, false, err
+	}
+	buf := (*scratch)[:0]
+	tooLarge := false
+	if len(chunk) > limit {
+		tooLarge = true
+	} else {
+		buf = append(buf, chunk...)
+	}
+	for err == bufio.ErrBufferFull {
+		chunk, err = rd.ReadSlice('\n')
+		if tooLarge || len(buf)+len(chunk) > limit {
+			tooLarge = true
+			continue
+		}
+		buf = append(buf, chunk...)
+	}
+	*scratch = buf
+	if tooLarge {
+		return nil, true, err
+	}
+	return buf, false, err
 }
 
 func negotiateVersion(requested string) string {
@@ -103,8 +315,35 @@ func negotiateVersion(requested string) string {
 	return SupportedProtocolVersions[0]
 }
 
-func dispatch(ctx context.Context, req rpcRequest, h Handler) rpcResponse {
+func serverCapabilities() map[string]any {
+	return map[string]any{
+		"tools":     map[string]any{},
+		"resources": map[string]any{},
+		"prompts":   map[string]any{},
+		"extensions": map[string]any{
+			"io.modelcontextprotocol/skills": map[string]any{},
+		},
+	}
+}
+
+func dispatchControl(req rpcRequest, h Handler) rpcResponse {
 	switch req.Method {
+	case "server/discover":
+		return rpcResponse{
+			JSONRPC: "2.0",
+			ID:      req.ID,
+			Result: map[string]any{
+				"protocolVersion": SupportedProtocolVersions[0],
+				"serverInfo": map[string]any{
+					"name":    "agentscreen",
+					"version": h.Version,
+				},
+				"capabilities": serverCapabilities(),
+				"resultType":   "ok",
+				"ttlMs":        0,
+				"cacheScope":   "private",
+			},
+		}
 	case "initialize":
 		var params struct {
 			ProtocolVersion string `json:"protocolVersion"`
@@ -119,43 +358,74 @@ func dispatch(ctx context.Context, req rpcRequest, h Handler) rpcResponse {
 					"name":    "agentscreen",
 					"version": h.Version,
 				},
-				"capabilities": map[string]any{
-					"tools":     map[string]any{},
-					"resources": map[string]any{},
-					"prompts":   map[string]any{},
-				},
+				"capabilities": serverCapabilities(),
 			},
 		}
 	case "ping":
 		return rpcResponse{JSONRPC: "2.0", ID: req.ID, Result: map[string]any{}}
 	case "tools/list":
-		return rpcResponse{JSONRPC: "2.0", ID: req.ID, Result: map[string]any{"tools": DefaultTools()}}
-	case "tools/call":
-		return handleToolCall(ctx, req, h)
+		return rpcResponse{
+			JSONRPC: "2.0",
+			ID:      req.ID,
+			Result: map[string]any{
+				"resultType": "complete",
+				"ttlMs":      0,
+				"cacheScope": "private",
+				"tools":      DefaultTools(),
+			},
+		}
 	case "resources/list":
-		return rpcResponse{JSONRPC: "2.0", ID: req.ID, Result: map[string]any{"resources": Resources()}}
-	case "resources/read":
-		return handleResourceRead(ctx, req, h)
+		return rpcResponse{
+			JSONRPC: "2.0",
+			ID:      req.ID,
+			Result: map[string]any{
+				"resultType": "complete",
+				"ttlMs":      0,
+				"cacheScope": "private",
+				"resources":  Resources(),
+			},
+		}
 	case "skills/list":
-		sum := sha256.Sum256([]byte(embeddedSkill))
-		return rpcResponse{JSONRPC: "2.0", ID: req.ID, Result: map[string]any{
-			"skills": []map[string]any{{
-				"uri":    "skill://agentscreen/SKILL.md",
-				"name":   "agentscreen",
-				"bytes":  len(embeddedSkill),
-				"sha256": hex.EncodeToString(sum[:]),
-			}},
-		}}
+		return rpcResponse{
+			JSONRPC: "2.0",
+			ID:      req.ID,
+			Result: map[string]any{
+				"resultType": "complete",
+				"ttlMs":      0,
+				"cacheScope": "private",
+				"skills": []map[string]any{{
+					"uri":    "skill://agentscreen/SKILL.md",
+					"name":   "agentscreen",
+					"bytes":  len(embeddedSkill),
+					"sha256": embeddedSkillSHA256,
+				}},
+			},
+		}
 	case "skills/get":
-		sum := sha256.Sum256([]byte(embeddedSkill))
-		return rpcResponse{JSONRPC: "2.0", ID: req.ID, Result: map[string]any{
-			"uri":     "skill://agentscreen/SKILL.md",
-			"name":    "agentscreen",
-			"content": embeddedSkill,
-			"sha256":  hex.EncodeToString(sum[:]),
-		}}
+		return rpcResponse{
+			JSONRPC: "2.0",
+			ID:      req.ID,
+			Result: map[string]any{
+				"resultType": "complete",
+				"ttlMs":      0,
+				"cacheScope": "private",
+				"uri":        "skill://agentscreen/SKILL.md",
+				"name":       "agentscreen",
+				"content":    embeddedSkill,
+				"sha256":     embeddedSkillSHA256,
+			},
+		}
 	case "prompts/list":
-		return rpcResponse{JSONRPC: "2.0", ID: req.ID, Result: map[string]any{"prompts": Prompts()}}
+		return rpcResponse{
+			JSONRPC: "2.0",
+			ID:      req.ID,
+			Result: map[string]any{
+				"resultType": "complete",
+				"ttlMs":      0,
+				"cacheScope": "private",
+				"prompts":    Prompts(),
+			},
+		}
 	case "prompts/get":
 		return handlePromptGet(req)
 	default:
@@ -167,7 +437,7 @@ func dispatch(ctx context.Context, req rpcRequest, h Handler) rpcResponse {
 	}
 }
 
-func handleToolCall(ctx context.Context, req rpcRequest, h Handler) rpcResponse {
+func (s *server) execToolCall(ctx context.Context, req rpcRequest) rpcResponse {
 	var params struct {
 		Name      string         `json:"name"`
 		Arguments map[string]any `json:"arguments"`
@@ -175,8 +445,18 @@ func handleToolCall(ctx context.Context, req rpcRequest, h Handler) rpcResponse 
 	if err := json.Unmarshal(req.Params, &params); err != nil {
 		return rpcResponse{JSONRPC: "2.0", ID: req.ID, Error: &rpcError{Code: -32602, Message: "invalid tools/call params"}}
 	}
+	if sid := strArg(params.Arguments, "sessionId"); sid != "" {
+		mu := s.sessionLock(sid)
+		mu.Lock()
+		defer mu.Unlock()
+	}
+	if ctx.Err() != nil {
+		return cancelledResponse(req.ID)
+	}
+
 	var res any
 	var err error
+	h := s.handler
 	switch params.Name {
 	case "agentscreen_doctor":
 		res, err = callOrUnsupported(h.Doctor, ctx, params.Name)
@@ -209,6 +489,54 @@ func handleToolCall(ctx context.Context, req rpcRequest, h Handler) rpcResponse 
 		} else {
 			res, err = h.Move(ctx, strArg(params.Arguments, "sessionId"), intArg(params.Arguments, "pid", 0), strArg(params.Arguments, "title"))
 		}
+	case "agentscreen_run_and_capture":
+		args := RunAndCaptureArgs{
+			Name:        strArg(params.Arguments, "name"),
+			Width:       intArg(params.Arguments, "width", 1920),
+			Height:      intArg(params.Arguments, "height", 1080),
+			TTLSec:      intArg(params.Arguments, "ttlSec", 120),
+			Command:     strSliceArg(params.Arguments, "command"),
+			Output:      strArg(params.Arguments, "output"),
+			EvidenceDir: strArg(params.Arguments, "evidenceDir"),
+			SettleMs:    intArg(params.Arguments, "settleMs", 200),
+		}
+		if args.Output == "" {
+			err = protocol.APIError{Code: protocol.ErrInvalidInput, Message: "output path is required"}
+		} else if args.Width < 640 || args.Width > 3840 || args.Height < 640 || args.Height > 3840 || args.Width*args.Height > 3840*2160 {
+			err = protocol.APIError{Code: protocol.ErrInvalidInput, Message: "width and height must be 640..3840 and at most 8.3M pixels"}
+		} else if args.TTLSec < 1 || args.TTLSec > 86400 {
+			err = protocol.APIError{Code: protocol.ErrInvalidInput, Message: "ttlSec must be 1..86400"}
+		} else if args.SettleMs < 0 || args.SettleMs > 10000 {
+			err = protocol.APIError{Code: protocol.ErrInvalidInput, Message: "settleMs must be 0..10000"}
+		} else if h.RunAndCapture == nil {
+			err = unsupported(params.Name)
+		} else {
+			res, err = h.RunAndCapture(ctx, args)
+		}
+	case "agentscreen_assert_visual_change":
+		args := AssertChangeArgs{
+			Before:            strArg(params.Arguments, "before"),
+			After:             strArg(params.Arguments, "after"),
+			SessionID:         strArg(params.Arguments, "sessionId"),
+			Output:            strArg(params.Arguments, "output"),
+			MinChangedPercent: floatArg(params.Arguments, "minChangedPercent", 0),
+			TimeoutMs:         intArg(params.Arguments, "timeoutMs", 0),
+			PollMs:            intArg(params.Arguments, "pollMs", 100),
+		}
+		if args.Before == "" {
+			err = protocol.APIError{Code: protocol.ErrInvalidInput, Message: "before path is required"}
+		} else if args.MinChangedPercent < 0 || args.MinChangedPercent > 100 {
+			err = protocol.APIError{Code: protocol.ErrInvalidInput, Message: "minChangedPercent must be 0..100"}
+		} else if args.TimeoutMs < 0 || args.TimeoutMs > 30000 {
+			err = protocol.APIError{Code: protocol.ErrInvalidInput, Message: "timeoutMs must be 0..30000"}
+		} else {
+			if args.PollMs < 50 {
+				args.PollMs = 50
+			} else if args.PollMs > 5000 {
+				args.PollMs = 5000
+			}
+			res, err = runAssertVisualChange(ctx, h, args)
+		}
 	case "agentscreen_close_session":
 		if h.Close == nil {
 			err = unsupported(params.Name)
@@ -230,28 +558,106 @@ func handleToolCall(ctx context.Context, req rpcRequest, h Handler) rpcResponse 
 	default:
 		return rpcResponse{JSONRPC: "2.0", ID: req.ID, Error: &rpcError{Code: -32602, Message: "unknown tool: " + params.Name}}
 	}
+
 	if err != nil {
 		msg := err.Error()
+		code := errorCodeOf(err)
 		if api, ok := err.(protocol.APIError); ok && api.Message != "" {
 			msg = api.Message
 		}
-		payload, _ := json.Marshal(protocol.Failure(params.Name, errorCodeOf(err), msg))
+		if ctx.Err() != nil && code == protocol.ErrInternal {
+			code = protocol.ErrCancelled
+			msg = "request cancelled"
+		}
+		env := protocol.Failure(params.Name, code, msg)
+		payload, _ := json.Marshal(env)
 		return rpcResponse{
 			JSONRPC: "2.0",
 			ID:      req.ID,
 			Result: map[string]any{
-				"isError": true,
-				"content": []map[string]any{{"type": "text", "text": string(payload)}},
+				"resultType":        "complete",
+				"isError":           true,
+				"structuredContent": env,
+				"content":           []map[string]any{{"type": "text", "text": string(payload)}},
 			},
 		}
 	}
-	payload, _ := json.Marshal(protocol.Success(params.Name, res))
+	env := protocol.Success(params.Name, res)
+	payload, _ := json.Marshal(env)
 	return rpcResponse{
 		JSONRPC: "2.0",
 		ID:      req.ID,
 		Result: map[string]any{
-			"isError": false,
-			"content": []map[string]any{{"type": "text", "text": string(payload)}},
+			"resultType":        "complete",
+			"isError":           false,
+			"structuredContent": env,
+			"content":           []map[string]any{{"type": "text", "text": string(payload)}},
+		},
+	}
+}
+
+func runAssertVisualChange(ctx context.Context, h Handler, args AssertChangeArgs) (any, error) {
+	if h.AssertChange != nil {
+		return h.AssertChange(ctx, args)
+	}
+	if args.After != "" {
+		return ComparePNGs(args.Before, args.After, args.MinChangedPercent)
+	}
+	if h.Capture == nil {
+		return nil, unsupported("agentscreen_assert_visual_change")
+	}
+	afterPath := args.Output
+	cleanup := false
+	if afterPath == "" {
+		tmp, err := os.CreateTemp("", "agentscreen-assert-*.png")
+		if err != nil {
+			return nil, err
+		}
+		afterPath = tmp.Name()
+		_ = tmp.Close()
+		cleanup = true
+	}
+	defer func() {
+		if cleanup {
+			_ = os.Remove(afterPath)
+		}
+	}()
+
+	deadline := time.Now().Add(time.Duration(args.TimeoutMs) * time.Millisecond)
+	var last DiffResult
+	for {
+		if _, err := h.Capture(ctx, args.SessionID, afterPath); err != nil {
+			return nil, err
+		}
+		diff, err := ComparePNGs(args.Before, afterPath, args.MinChangedPercent)
+		if err != nil {
+			return nil, err
+		}
+		last = diff
+		if diff.Changed || args.TimeoutMs == 0 || time.Now().After(deadline) {
+			return last, nil
+		}
+		timer := time.NewTimer(time.Duration(args.PollMs) * time.Millisecond)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return nil, protocol.APIError{Code: protocol.ErrCancelled, Message: "visual change wait cancelled"}
+		case <-timer.C:
+		}
+	}
+}
+
+func cancelledResponse(id json.RawMessage) rpcResponse {
+	env := protocol.Failure("tools/call", protocol.ErrCancelled, "request cancelled")
+	payload, _ := json.Marshal(env)
+	return rpcResponse{
+		JSONRPC: "2.0",
+		ID:      id,
+		Result: map[string]any{
+			"resultType":        "complete",
+			"isError":           true,
+			"structuredContent": env,
+			"content":           []map[string]any{{"type": "text", "text": string(payload)}},
 		},
 	}
 }
@@ -266,6 +672,9 @@ func handleResourceRead(ctx context.Context, req rpcRequest, h Handler) rpcRespo
 	switch params.URI {
 	case "skill://agentscreen/SKILL.md":
 		return rpcResponse{JSONRPC: "2.0", ID: req.ID, Result: map[string]any{
+			"resultType": "complete",
+			"ttlMs":      0,
+			"cacheScope": "private",
 			"contents": []map[string]any{{
 				"uri":      params.URI,
 				"mimeType": "text/markdown",
@@ -279,6 +688,9 @@ func handleResourceRead(ctx context.Context, req rpcRequest, h Handler) rpcRespo
 		}
 		raw, _ := json.Marshal(res)
 		return rpcResponse{JSONRPC: "2.0", ID: req.ID, Result: map[string]any{
+			"resultType": "complete",
+			"ttlMs":      0,
+			"cacheScope": "private",
 			"contents": []map[string]any{{
 				"uri":      params.URI,
 				"mimeType": "application/json",
@@ -307,7 +719,7 @@ func handlePromptGet(req rpcRequest) rpcResponse {
 				"role": "user",
 				"content": map[string]any{
 					"type": "text",
-					"text": fmt.Sprintf("Run `agentscreen_doctor`, provision an isolated virtual display, load unpacked extension %q using a fresh temp profile (prefer Chrome for Testing/Chromium on Chrome 137+), capture disk-first evidence via `agentscreen_capture`, verify `nonUniformPixels: true`, and close the display.", extDir),
+					"text": fmt.Sprintf("Run `agentscreen_doctor`, provision an isolated virtual display (or use `agentscreen_run_and_capture`), load unpacked extension %q using a fresh temp profile (prefer Chrome for Testing/Chromium on Chrome 137+), assert visual changes via `agentscreen_assert_visual_change`, verify `nonUniformPixels: true`, and close the display.", extDir),
 				},
 			}},
 		}}
@@ -319,7 +731,7 @@ func handlePromptGet(req rpcRequest) rpcResponse {
 				"role": "user",
 				"content": map[string]any{
 					"type": "text",
-					"text": fmt.Sprintf("Run `agentscreen_doctor`, open an isolated virtual display, launch %q on it without stealing host focus, capture disk-first screenshots with `agentscreen_capture`, and release the session cleanly.", cmd),
+					"text": fmt.Sprintf("Run `agentscreen_doctor`, then invoke `agentscreen_run_and_capture` for %q on an isolated virtual display without stealing host focus and inspect the disk-first screenshot + manifest.", cmd),
 				},
 			}},
 		}}
@@ -354,12 +766,37 @@ func strArg(args map[string]any, key string) string {
 	return v
 }
 
+func strSliceArg(args map[string]any, key string) []string {
+	raw, ok := args[key].([]any)
+	if !ok {
+		return nil
+	}
+	out := make([]string, 0, len(raw))
+	for _, item := range raw {
+		if s, ok := item.(string); ok {
+			out = append(out, s)
+		}
+	}
+	return out
+}
+
 func intArg(args map[string]any, key string, fallback int) int {
 	switch v := args[key].(type) {
 	case float64:
 		return int(v)
 	case int:
 		return v
+	default:
+		return fallback
+	}
+}
+
+func floatArg(args map[string]any, key string, fallback float64) float64 {
+	switch v := args[key].(type) {
+	case float64:
+		return v
+	case int:
+		return float64(v)
 	default:
 		return fallback
 	}

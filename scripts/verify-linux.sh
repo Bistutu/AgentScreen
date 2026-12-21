@@ -3,71 +3,26 @@ set -eu
 
 binary=${1:-agentscreen}
 output=${2:-/tmp/agentscreen-linux-verification.png}
+pngcheck_bin=${3:-}
+script_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 export QA_BINARY="$binary" QA_OUTPUT="$output" QA_TEMP="$tmp"
 
+if [ -z "$pngcheck_bin" ]; then
+  if [ -x "$PWD/qa/pngcheck" ]; then
+    pngcheck_bin="$PWD/qa/pngcheck"
+  elif [ -d "$script_dir/../platforms/cmd/pngcheck" ] && command -v go >/dev/null 2>&1; then
+    (cd "$script_dir/../platforms" && go build -o "$tmp/pngcheck" ./cmd/pngcheck)
+    pngcheck_bin="$tmp/pngcheck"
+  else
+    echo "pngcheck binary not found; pass path as 3rd argument or install Go" >&2
+    exit 1
+  fi
+fi
+
 verify_png() {
-  python3 - "$1" "$2" <<'PY'
-import struct, sys, zlib
-path, expected = sys.argv[1], sys.argv[2]
-exp_w, exp_h = map(int, expected.split("x"))
-data = open(path, "rb").read()
-assert data[:8] == b"\x89PNG\r\n\x1a\n", "missing PNG signature"
-pos = 8
-ihdr = None
-idat = bytearray()
-while pos < len(data):
-    length = struct.unpack(">I", data[pos:pos+4])[0]
-    ctype = data[pos+4:pos+8]
-    payload = data[pos+8:pos+8+length]
-    pos += 12 + length
-    if ctype == b"IHDR":
-        ihdr = struct.unpack(">IIBBBBB", payload)
-    elif ctype == b"IDAT":
-        idat.extend(payload)
-    elif ctype == b"IEND":
-        break
-assert ihdr is not None, "missing IHDR"
-w, h, bit_depth, color_type, _, _, _ = ihdr
-assert (w, h) == (exp_w, exp_h), f"got {w}x{h}, want {exp_w}x{exp_h}"
-assert bit_depth == 8 and color_type in (2, 6), f"unexpected format: depth={bit_depth} type={color_type}"
-bpp = 3 if color_type == 2 else 4
-stride = w * bpp
-raw = zlib.decompress(bytes(idat))
-def paeth(a, b, c):
-    p = a + b - c
-    pa, pb, pc = abs(p - a), abs(p - b), abs(p - c)
-    if pa <= pb and pa <= pc: return a
-    return b if pb <= pc else c
-prev = bytearray(stride)
-center_y = h // 2
-center_px = None
-row_off = 0
-for y in range(h):
-    ftype = raw[row_off]
-    row = bytearray(raw[row_off+1:row_off+1+stride])
-    row_off += 1 + stride
-    if ftype == 1:
-        for i in range(bpp, stride): row[i] = (row[i] + row[i-bpp]) & 0xFF
-    elif ftype == 2:
-        for i in range(stride): row[i] = (row[i] + prev[i]) & 0xFF
-    elif ftype == 3:
-        for i in range(stride):
-            a = row[i-bpp] if i >= bpp else 0
-            row[i] = (row[i] + ((a + prev[i]) >> 1)) & 0xFF
-    elif ftype == 4:
-        for i in range(stride):
-            a = row[i-bpp] if i >= bpp else 0
-            b = prev[i]
-            c = prev[i-bpp] if i >= bpp else 0
-            row[i] = (row[i] + paeth(a, b, c)) & 0xFF
-    if y == center_y:
-        cx = (w // 2) * bpp
-        center_px = tuple(row[cx:cx+3])
-    prev = row
-assert center_px == (0x26, 0x8E, 0x68), f"center pixel {center_px}, want (38, 142, 104)"
-PY
+  "$pngcheck_bin" "$1" "$2" "#268E68"
 }
 
 doctor_json=$("$binary" doctor --json)

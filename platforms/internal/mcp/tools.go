@@ -1,9 +1,18 @@
 package mcp
 
-import _ "embed"
+import (
+	"crypto/sha256"
+	_ "embed"
+	"encoding/hex"
+)
 
 //go:embed SKILL.md
 var embeddedSkill string
+
+var embeddedSkillSHA256 = func() string {
+	sum := sha256.Sum256([]byte(embeddedSkill))
+	return hex.EncodeToString(sum[:])
+}()
 
 // ToolDef defines a flat, client-safe MCP tool schema (no $defs/$ref/anyOf/oneOf/allOf/null).
 type ToolDef struct {
@@ -29,11 +38,19 @@ func prop(typ, desc string) map[string]any {
 	return map[string]any{"type": typ, "description": desc}
 }
 
+func arrayProp(itemType, desc string) map[string]any {
+	return map[string]any{
+		"type":        "array",
+		"description": desc,
+		"items":       map[string]any{"type": itemType},
+	}
+}
+
 func enumProp(desc string, values ...string) map[string]any {
 	return map[string]any{"type": "string", "description": desc, "enum": values}
 }
 
-// DefaultTools returns the tight 8-tool AgentScreen MCP surface.
+// DefaultTools returns the tight 10-tool AgentScreen MCP surface including 2 macro composite tools.
 func DefaultTools() []ToolDef {
 	return []ToolDef{
 		{
@@ -43,7 +60,7 @@ func DefaultTools() []ToolDef {
 		},
 		{
 			Name:        "agentscreen_create_session",
-			Description: "Create a leased virtual display session for isolated QA (macOS daemon; Linux uses ephemeral `agentscreen run`).",
+			Description: "Create a leased virtual display session for isolated QA (macOS daemon; Linux uses ephemeral `agentscreen run` or `agentscreen_run_and_capture`).",
 			InputSchema: schema(map[string]any{
 				"name":   prop("string", "Optional human-readable display label."),
 				"width":  prop("integer", "Display width in pixels (640-3840)."),
@@ -76,11 +93,38 @@ func DefaultTools() []ToolDef {
 		},
 		{
 			Name:        "agentscreen_capture",
-			Description: "Disk-first screenshot capture returning path, SHA-256, dimensions, backend, and nonUniformPixels check (no inline base64 bloat).",
+			Description: "Disk-first screenshot capture returning path, SHA-256, bytes, dimensions, backend, and nonUniformPixels check (no inline base64 bloat).",
 			InputSchema: schema(map[string]any{
 				"sessionId": prop("string", "Optional session ID (or omit inside a Linux lease)."),
 				"output":    prop("string", "Destination PNG file path."),
 			}, "output"),
+		},
+		{
+			Name:        "agentscreen_run_and_capture",
+			Description: "Macro tool: provision an ephemeral virtual display, optionally run a command, wait settleMs, capture a disk-first PNG (with SHA-256 and nonUniformPixels), optionally write agentscreen-manifest.json, and tear down cleanly in 1 LLM turn.",
+			InputSchema: schema(map[string]any{
+				"name":        prop("string", "Optional human-readable display label."),
+				"width":       prop("integer", "Display width in pixels (640-3840, default 1920)."),
+				"height":      prop("integer", "Display height in pixels (640-3840, default 1080)."),
+				"ttlSec":      prop("integer", "Lease lifetime in seconds (1-86400, default 120)."),
+				"command":     arrayProp("string", "Optional command argv executed inside the display lease before capture."),
+				"output":      prop("string", "Destination PNG file path."),
+				"evidenceDir": prop("string", "Optional directory containing output where agentscreen-manifest.json will be written."),
+				"settleMs":    prop("integer", "Optional delay in milliseconds before capture (0-10000, default 200)."),
+			}, "output"),
+		},
+		{
+			Name:        "agentscreen_assert_visual_change",
+			Description: "Macro tool: compare before/after PNGs (or poll a live session until pixels change within timeoutMs) using exact RGB diffing (never perceptual dHash), returning changed, changedPercent, changedPixels, and boundingBox.",
+			InputSchema: schema(map[string]any{
+				"before":            prop("string", "Path to baseline PNG screenshot."),
+				"after":             prop("string", "Optional path to updated PNG screenshot; if omitted, polls sessionId or current lease."),
+				"sessionId":         prop("string", "Optional session ID to poll when after is omitted."),
+				"output":            prop("string", "Optional destination path for the polled after PNG."),
+				"minChangedPercent": prop("number", "Minimum changed pixel percentage (0-100, default 0 = any changed pixel)."),
+				"timeoutMs":         prop("integer", "Maximum polling window in milliseconds when after is omitted (0-30000, default 0)."),
+				"pollMs":            prop("integer", "Polling interval in milliseconds (50-5000, default 100)."),
+			}, "before"),
 		},
 		{
 			Name:        "agentscreen_request_input_lease",
@@ -98,7 +142,7 @@ func DefaultTools() []ToolDef {
 				"force":     prop("boolean", "Force close even if windows remain on the display."),
 			}, "sessionId"),
 		},
-		// Keep helper referenced so future tools reuse enumProp cleanly.
+		// Keep enumProp referenced for future typed enum fields.
 	}
 }
 

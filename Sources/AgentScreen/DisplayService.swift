@@ -5,8 +5,10 @@ import VirtualDisplayBridge
 
 @MainActor
 final class DisplayService {
+    private static let virtualDisplayAvailable = SFVirtualDisplay.isAvailable()
     private let registry = DisplayRegistry(backend: MacDisplayBackend())
     private var timer: Timer?
+    private var scheduledDeadline: Date?
     private var stopping = false
 
     func respond(to request: DisplayRequest) async -> DisplayResponse {
@@ -29,7 +31,7 @@ final class DisplayService {
         switch request.operation {
         case .doctor:
             return DisplayResponse(doctor: DisplayDoctor(
-                pid: getpid(), virtualDisplayAvailable: SFVirtualDisplay.isAvailable(),
+                pid: getpid(), virtualDisplayAvailable: Self.virtualDisplayAvailable,
                 screenRecordingGranted: CGPreflightScreenCaptureAccess(), accessibilityGranted: AXIsProcessTrusted()
             ))
         case .list:
@@ -44,18 +46,40 @@ final class DisplayService {
             return DisplayResponse(session: try registry.renew(id: request.sessionID(), ttl: ttl))
         case .screenshot:
             let session = try onlineSession(from: request)
-            let png = try await ScreenCapture.screenshot(session)
+            if let outputPath = request.outputPath {
+                let capture = try await ScreenCapture.captureTempFile(session, outputPath: outputPath)
+                let current: DisplaySession
+                do {
+                    current = try onlineSession(from: request)
+                } catch {
+                    ScreenCapture.discardTempFile(capture)
+                    throw error
+                }
+                guard current.displayID == session.displayID else {
+                    ScreenCapture.discardTempFile(capture)
+                    throw DisplayFailure(.offline, "The virtual display changed during capture.")
+                }
+                try ScreenCapture.commitTempFile(capture)
+                return DisplayResponse(
+                    session: session, path: capture.targetPath,
+                    sha256: capture.sha256, width: capture.width, height: capture.height
+                )
+            }
+            let shot = try await ScreenCapture.screenshotData(session)
             let current = try onlineSession(from: request)
             guard current.displayID == session.displayID else {
                 throw DisplayFailure(.offline, "The virtual display changed during capture.")
             }
-            return DisplayResponse(session: session, png: png)
+            return DisplayResponse(
+                session: session, png: shot.data,
+                sha256: shot.sha256, width: shot.width, height: shot.height
+            )
         case .move:
             let session = try onlineSession(from: request)
             guard let pid = request.pid, let destination = session.visibleBounds ?? session.bounds else {
                 throw DisplayFailure(.invalidInput, "Supply the application PID.")
             }
-            try WindowMover.move(pid: pid, index: request.window, title: request.name, destination: destination)
+            try await WindowMover.moveAsync(pid: pid, index: request.window, title: request.name, destination: destination)
             return DisplayResponse(session: session)
         case .stop:
             registry.expire()
@@ -73,13 +97,18 @@ final class DisplayService {
     }
 
     func expireAfterWake() {
+        scheduledDeadline = nil
         registry.expire()
         scheduleExpiration()
     }
 
     private func scheduleExpiration() {
+        let deadline = registry.nextExpiration
+        guard deadline != scheduledDeadline else { return }
         timer?.invalidate()
-        guard let deadline = registry.nextExpiration else { return }
+        timer = nil
+        scheduledDeadline = deadline
+        guard let deadline else { return }
         let timer = Timer(fire: deadline, interval: 0, repeats: false) { [weak self] _ in
             Task { @MainActor in self?.expireAfterWake() }
         }
