@@ -23,7 +23,7 @@ import (
 	"github.com/Bistutu/AgentScreen/platforms/internal/x11"
 )
 
-var version = "0.1.0-dev"
+var version = "0.1.0"
 
 var resolveSelfBinary = defaultSelfBinary
 

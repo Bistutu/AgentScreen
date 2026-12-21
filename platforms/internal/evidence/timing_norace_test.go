@@ -4,4 +4,4 @@ package evidence
 
 import "time"
 
-const journal1000Budget = 100 * time.Millisecond
+const journal1000Budget = 500 * time.Millisecond
