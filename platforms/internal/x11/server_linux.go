@@ -2,7 +2,6 @@ package x11
 
 import (
 	"bufio"
-	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -25,7 +24,70 @@ const (
 	waitidPPID          = 1
 	waitidWExited       = 0x00000004
 	waitidWNowait       = 0x01000000
+	xvfbStderrCap       = 8 * 1024
 )
+
+// stderrRing retains at most the trailing cap bytes written by Xvfb without unbounded growth in long leases.
+type stderrRing struct {
+	mu   sync.Mutex
+	buf  []byte
+	pos  int
+	full bool
+}
+
+func newStderrRing(capacity int) *stderrRing {
+	return &stderrRing{buf: make([]byte, capacity)}
+}
+
+func (r *stderrRing) Write(p []byte) (int, error) {
+	if len(p) == 0 {
+		return 0, nil
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	origLen := len(p)
+	capLen := len(r.buf)
+	if len(p) >= capLen {
+		copy(r.buf, p[len(p)-capLen:])
+		r.pos = 0
+		r.full = true
+		return origLen, nil
+	}
+	first := capLen - r.pos
+	if first > len(p) {
+		first = len(p)
+	}
+	copy(r.buf[r.pos:], p[:first])
+	if first < len(p) {
+		copy(r.buf[0:], p[first:])
+	}
+	r.pos = (r.pos + len(p)) % capLen
+	if r.pos == 0 || first < len(p) {
+		r.full = true
+	}
+	return origLen, nil
+}
+
+func (r *stderrRing) Len() int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.full {
+		return len(r.buf)
+	}
+	return r.pos
+}
+
+func (r *stderrRing) String() string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if !r.full {
+		return string(r.buf[:r.pos])
+	}
+	out := make([]byte, len(r.buf))
+	n := copy(out, r.buf[r.pos:])
+	copy(out[n:], r.buf[:r.pos])
+	return string(out)
+}
 
 type Lease struct {
 	Display string        `json:"display"`
@@ -36,13 +98,17 @@ type Lease struct {
 }
 
 // Run launches an isolated Xvfb display, runs args inside it, and guarantees cleanup on exit, signal, or TTL.
+// Note: Run enables PR_SET_CHILD_SUBREAPER on the calling process and reaps orphaned grandchildren on return,
+// so it belongs to CLI-style execution rather than multi-tenant library daemons with independent child watchers.
 func Run(ctx context.Context, size geometry.Size, args []string, onReady func(Lease)) (int, error) {
 	// On Linux, Pdeathsig belongs to the OS thread that forked the child.
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
 
-	// Adopt orphaned grandchildren so we can clean up the entire subtree on exit/signal/TTL.
+	// Adopt orphaned grandchildren so we can reap the entire subtree on exit/signal/TTL.
 	_, _, _ = syscall.Syscall(syscall.SYS_PRCTL, prSetChildSubreaper, 1, 0)
+	// Registered before stopServer so orphan reaping runs strictly AFTER server.Wait() finishes.
+	defer reapOrphans()
 
 	if len(args) == 0 {
 		return 2, fmt.Errorf("supply a program to run")
@@ -74,12 +140,12 @@ func Run(ctx context.Context, size geometry.Size, args []string, onReady func(Le
 	}
 	defer reader.Close()
 
-	// Capture Xvfb startup stderr (e.g. xkbcomp warnings) so --json callers see clean metadata on startup.
-	var xvfbStderr bytes.Buffer
+	// Retain only the trailing 8 KiB of Xvfb stderr so long leases cannot leak memory.
+	xvfbStderr := newStderrRing(xvfbStderrCap)
 	server := exec.Command(xvfbPath, "-displayfd", "3", "-screen", "0", size.String()+"x24",
 		"-nolisten", "tcp", "-auth", authority, "-noreset")
 	server.ExtraFiles = []*os.File{writer}
-	server.Stderr = &xvfbStderr
+	server.Stderr = xvfbStderr
 	server.SysProcAttr = &syscall.SysProcAttr{Pdeathsig: syscall.SIGKILL}
 	if err := server.Start(); err != nil {
 		writer.Close()
@@ -146,6 +212,21 @@ func Run(ctx context.Context, size geometry.Size, args []string, onReady func(Le
 	case <-ctx.Done():
 		terminateGroup(pid, commandExited, reap)
 		return deadlineCode(context.Cause(ctx)), context.Cause(ctx)
+	}
+}
+
+// reapOrphans drains any exited children adopted via PR_SET_CHILD_SUBREAPER without blocking.
+// Must only run after server.Wait() and command.Wait() have completed so their exit statuses are never stolen.
+func reapOrphans() {
+	for {
+		var status syscall.WaitStatus
+		pid, err := syscall.Wait4(-1, &status, syscall.WNOHANG, nil)
+		if err == syscall.EINTR {
+			continue
+		}
+		if pid <= 0 || err != nil {
+			return
+		}
 	}
 }
 
@@ -219,11 +300,11 @@ func WithSignalExitCode(parent context.Context, sig os.Signal) error {
 
 func (lease Lease) environment() []string {
 	replace := map[string]string{
-		"DISPLAY":                 lease.Display,
-		"XAUTHORITY":              lease.authority,
+		"DISPLAY":                   lease.Display,
+		"XAUTHORITY":                lease.authority,
 		"AGENTSCREEN_X11_DISPLAY":   lease.Display,
 		"AGENTSCREEN_X11_AUTHORITY": lease.authority,
-		"XDG_SESSION_TYPE":        "x11",
+		"XDG_SESSION_TYPE":          "x11",
 	}
 	remove := map[string]struct{}{
 		"WAYLAND_DISPLAY": {},

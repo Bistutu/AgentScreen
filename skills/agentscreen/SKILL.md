@@ -8,7 +8,7 @@ allowed-tools: Bash(agentscreen:*) mcp__agentscreen__*
 
 # AgentScreen
 
-Use AgentScreen as a **display and evidence substrate** — pair it with `playwright-cli`, CDP, `chrome-devtools-mcp`, `cua-driver`, or `agent-desktop` for DOM and UI interactions.
+Use AgentScreen as a **display and evidence substrate** — pair it with `playwright-cli`, CDP, `chrome-devtools-mcp`, `cua-driver`, or `agent-desktop` for DOM and UI interactions. The MCP server exposes **10 flat tools** (including 2 single-turn macro tools) over dual `2026-07-28` / `2025-06-18` stdio.
 
 ## Safety Boundaries
 
@@ -20,7 +20,10 @@ Use AgentScreen as a **display and evidence substrate** — pair it with `playwr
 ## Recommended Workflow
 
 1. **Check capabilities first**: run `agentscreen doctor --json` (or MCP tool `agentscreen_doctor`).
-2. **Linux ephemeral QA**:
+2. **Prefer macro tools over multi-turn chatter**:
+   - `agentscreen_run_and_capture`: provision an ephemeral virtual display, optionally run a command, wait `settleMs`, capture a disk-first PNG (SHA-256 + `nonUniformPixels`), optionally write `agentscreen-manifest.json`, and tear down cleanly in **1 LLM turn**.
+   - `agentscreen_assert_visual_change`: compare `before`/`after` PNGs (or poll a live session up to `timeoutMs`) using **exact RGB diffing** (never perceptual `dHash`, which misses small toasts/badges) and return `changed`, `changedPercent`, `changedPixels`, and `boundingBox`.
+3. **Linux ephemeral QA (CLI)**:
    ```bash
    agentscreen run --size 1920x1080 --ttl 900 --lease-file ./lease.json -- <command>
    ```
@@ -29,12 +32,12 @@ Use AgentScreen as a **display and evidence substrate** — pair it with `playwr
    agentscreen screenshot --output ./evidence/frame.png --json
    ```
    Check `nonUniformPixels: true` so blank/black captures never pass silently.
-3. **macOS persistent display QA**:
+4. **macOS persistent display QA**:
    - Create a display with bounded TTL (`create --name "Browser QA" --size 1920x1080 --ttl 900 --json`).
    - Capture screenshots with `screenshot <session> --output ./evidence/frame.png`.
    - Always close displays when finished (`close <session>`).
-4. **Disk-first MCP captures**: prefer returning file paths + SHA-256 digests (`agentscreen_capture`) instead of inline base64 images to preserve context tokens.
-5. **Windows (experimental x64)**: enumerate with `agentscreen list --json` and target only non-primary recognized virtual displays. ARM64 virtual capture is currently unsupported due to WHQL signing and GDI black-frame limits.
+5. **Disk-first MCP captures**: prefer returning file paths + SHA-256 digests (`agentscreen_capture` / `agentscreen_run_and_capture`) instead of inline base64 images to preserve context tokens.
+6. **Windows (experimental x64)**: enumerate with `agentscreen list --json` and target only non-primary recognized virtual displays. ARM64 virtual capture is currently unsupported due to WHQL signing and GDI black-frame limits.
 
 ## Exit Codes
 

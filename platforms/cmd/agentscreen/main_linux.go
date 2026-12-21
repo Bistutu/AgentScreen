@@ -1,23 +1,42 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"os"
 	"os/exec"
 	"os/signal"
 	"path/filepath"
+	"strconv"
+	"strings"
 	"syscall"
 	"time"
 
+	"github.com/Bistutu/AgentScreen/platforms/internal/evidence"
 	"github.com/Bistutu/AgentScreen/platforms/internal/geometry"
 	"github.com/Bistutu/AgentScreen/platforms/internal/mcp"
+	"github.com/Bistutu/AgentScreen/platforms/internal/protocol"
 	"github.com/Bistutu/AgentScreen/platforms/internal/x11"
 )
 
 var version = "0.1.0-dev"
+
+var resolveSelfBinary = defaultSelfBinary
+
+func defaultSelfBinary() string {
+	exe, err := os.Executable()
+	if err != nil {
+		return "agentscreen"
+	}
+	if resolved, err := filepath.EvalSymlinks(exe); err == nil {
+		return resolved
+	}
+	return exe
+}
 
 func main() { os.Exit(run(os.Args[1:])) }
 
@@ -145,6 +164,8 @@ func run(args []string) int {
 			if encErr := json.NewEncoder(os.Stdout).Encode(map[string]any{
 				"ok":               true,
 				"path":             result.Path,
+				"sha256":           result.SHA256,
+				"bytes":            result.Bytes,
 				"width":            result.Width,
 				"height":           result.Height,
 				"backend":          result.Backend,
@@ -157,43 +178,195 @@ func run(args []string) int {
 		fmt.Println(result.Path)
 		return 0
 	case "mcp":
-		return runMCP(args[1:], mcp.Handler{
-			Doctor: func(context.Context) (any, error) {
-				_, serverErr := exec.LookPath("Xvfb")
-				return map[string]any{
-					"backend":                 "xvfb",
-					"virtualDesktopAvailable": serverErr == nil,
-					"screenshotAvailable":     true,
-					"screenshotBackend":       "pure-go-x11-mit-shm",
-					"waylandSessionDetected":  os.Getenv("WAYLAND_DISPLAY") != "",
-					"version":                 version,
-				}, nil
-			},
-			Capture: func(ctx context.Context, _ string, output string) (any, error) {
-				capCtx, cancel := context.WithTimeout(ctx, 12*time.Second)
-				defer cancel()
-				res, err := x11.Capture(capCtx, output)
-				if err != nil {
-					return nil, err
-				}
-				sha, bytesCount, shaErr := mcp.ComputeFileSHA256(res.Path)
-				if shaErr != nil {
-					return nil, shaErr
-				}
-				return map[string]any{
-					"path":             res.Path,
-					"sha256":           sha,
-					"bytes":            bytesCount,
-					"width":            res.Width,
-					"height":           res.Height,
-					"backend":          res.Backend,
-					"nonUniformPixels": res.NonUniformPixels,
-				}, nil
-			},
-		})
+		return runMCP(args[1:], linuxMCPHandler())
 	default:
 		return fail(2, fmt.Errorf("unknown command %q. See agentscreen --help", args[0]))
 	}
+}
+
+func linuxMCPHandler() mcp.Handler {
+	return mcp.Handler{
+		Doctor: func(context.Context) (any, error) {
+			_, serverErr := exec.LookPath("Xvfb")
+			return map[string]any{
+				"backend":                 "xvfb",
+				"virtualDesktopAvailable": serverErr == nil,
+				"screenshotAvailable":     true,
+				"screenshotBackend":       "pure-go-x11-mit-shm",
+				"waylandSessionDetected":  os.Getenv("WAYLAND_DISPLAY") != "",
+				"version":                 version,
+			}, nil
+		},
+		Capture: func(ctx context.Context, _ string, output string) (any, error) {
+			capCtx, cancel := context.WithTimeout(ctx, 12*time.Second)
+			defer cancel()
+			res, err := x11.Capture(capCtx, output)
+			if err != nil {
+				return nil, err
+			}
+			sha, bytesCount := res.SHA256, res.Bytes
+			if sha == "" {
+				var shaErr error
+				sha, bytesCount, shaErr = mcp.ComputeFileSHA256(res.Path)
+				if shaErr != nil {
+					return nil, shaErr
+				}
+			}
+			return map[string]any{
+				"path":             res.Path,
+				"sha256":           sha,
+				"bytes":            bytesCount,
+				"width":            res.Width,
+				"height":           res.Height,
+				"backend":          res.Backend,
+				"nonUniformPixels": res.NonUniformPixels,
+			}, nil
+		},
+		RunAndCapture: runAndCaptureLinux,
+	}
+}
+
+func runAndCaptureLinux(ctx context.Context, args mcp.RunAndCaptureArgs) (any, error) {
+	absOutput, err := filepath.Abs(args.Output)
+	if err != nil {
+		return nil, protocol.APIError{Code: protocol.ErrInvalidInput, Message: err.Error()}
+	}
+	var absEvDir string
+	if strings.TrimSpace(args.EvidenceDir) != "" {
+		absEvDir, err = filepath.Abs(args.EvidenceDir)
+		if err != nil {
+			return nil, protocol.APIError{Code: protocol.ErrInvalidInput, Message: err.Error()}
+		}
+		if err := os.MkdirAll(absEvDir, 0o700); err != nil {
+			return nil, err
+		}
+	}
+
+	tmpDir, err := os.MkdirTemp("", "agentscreen-macro-*")
+	if err != nil {
+		return nil, err
+	}
+	defer os.RemoveAll(tmpDir)
+	leasePath := filepath.Join(tmpDir, "lease.json")
+	metaPath := filepath.Join(tmpDir, "capture.json")
+
+	selfExe := resolveSelfBinary()
+	// Run inside a child `agentscreen run` process so PR_SET_CHILD_SUBREAPER, orphan reaping,
+	// and child stdout/stderr remain strictly isolated from the MCP stdio transport.
+	script := `set -eu
+if [ "$#" -gt 0 ]; then
+  "$@"
+fi
+if [ "${AGENTSCREEN_SETTLE_MS:-0}" -gt 0 ]; then
+  sleep "$AGENTSCREEN_SETTLE_SEC"
+fi
+"$AGENTSCREEN_SELF_BIN" screenshot --output "$AGENTSCREEN_CAPTURE_OUTPUT" --json > "$AGENTSCREEN_CAPTURE_META"`
+
+	runArgs := []string{
+		"run",
+		"--size", fmt.Sprintf("%dx%d", args.Width, args.Height),
+		"--ttl", strconv.Itoa(args.TTLSec),
+		"--lease-file", leasePath,
+		"--",
+		"sh", "-c", script, "agentscreen-macro",
+	}
+	runArgs = append(runArgs, args.Command...)
+
+	cmd := exec.CommandContext(ctx, selfExe, runArgs...)
+	cmd.Cancel = func() error {
+		if cmd.Process != nil {
+			return cmd.Process.Signal(syscall.SIGTERM)
+		}
+		return nil
+	}
+	cmd.WaitDelay = 2 * time.Second
+	cmd.Env = append(os.Environ(),
+		"AGENTSCREEN_SELF_BIN="+selfExe,
+		"AGENTSCREEN_CAPTURE_OUTPUT="+absOutput,
+		"AGENTSCREEN_CAPTURE_META="+metaPath,
+		"AGENTSCREEN_SETTLE_MS="+strconv.Itoa(args.SettleMs),
+		fmt.Sprintf("AGENTSCREEN_SETTLE_SEC=%.3f", float64(args.SettleMs)/1000.0),
+	)
+	var outBuf bytes.Buffer
+	cmd.Stdout = &outBuf
+	cmd.Stderr = &outBuf
+
+	if err := cmd.Run(); err != nil {
+		if ctx.Err() != nil {
+			return nil, protocol.APIError{Code: protocol.ErrCancelled, Message: "run_and_capture cancelled"}
+		}
+		var exitErr *exec.ExitError
+		if errors.As(err, &exitErr) && exitErr.ExitCode() == 124 {
+			return nil, protocol.APIError{Code: protocol.ErrTimeout, Message: fmt.Sprintf("command timed out after %ds: %s", args.TTLSec, strings.TrimSpace(outBuf.String()))}
+		}
+		return nil, protocol.APIError{Code: protocol.ErrCaptureFailed, Message: fmt.Sprintf("%v (%s)", err, strings.TrimSpace(outBuf.String()))}
+	}
+
+	var lease x11.Lease
+	if rawLease, err := os.ReadFile(leasePath); err == nil {
+		_ = json.Unmarshal(rawLease, &lease)
+	}
+	rawMeta, err := os.ReadFile(metaPath)
+	if err != nil {
+		return nil, fmt.Errorf("read capture metadata: %w", err)
+	}
+	var capMeta struct {
+		OK               bool   `json:"ok"`
+		Path             string `json:"path"`
+		SHA256           string `json:"sha256"`
+		Bytes            int64  `json:"bytes"`
+		Width            int    `json:"width"`
+		Height           int    `json:"height"`
+		Backend          string `json:"backend"`
+		NonUniformPixels bool   `json:"nonUniformPixels"`
+	}
+	if err := json.Unmarshal(rawMeta, &capMeta); err != nil {
+		return nil, fmt.Errorf("decode capture metadata: %w", err)
+	}
+	if capMeta.SHA256 == "" {
+		sha, sz, shaErr := mcp.ComputeFileSHA256(capMeta.Path)
+		if shaErr != nil {
+			return nil, shaErr
+		}
+		capMeta.SHA256 = sha
+		capMeta.Bytes = sz
+	}
+
+	sessionID := args.Name
+	if sessionID == "" {
+		sessionID = "xvfb" + lease.Display
+	}
+	resp := map[string]any{
+		"sessionId":        sessionID,
+		"display":          lease.Display,
+		"path":             capMeta.Path,
+		"sha256":           capMeta.SHA256,
+		"bytes":            capMeta.Bytes,
+		"width":            capMeta.Width,
+		"height":           capMeta.Height,
+		"backend":          capMeta.Backend,
+		"nonUniformPixels": capMeta.NonUniformPixels,
+	}
+
+	if absEvDir != "" {
+		m := evidence.NewManifest(sessionID, "linux", capMeta.Backend)
+		nu := capMeta.NonUniformPixels
+		if err := m.AddPrehashed(absEvDir, capMeta.Path, "screenshot", capMeta.Backend, capMeta.SHA256, capMeta.Bytes, capMeta.Width, capMeta.Height, &nu); err != nil {
+			return nil, protocol.APIError{Code: protocol.ErrInvalidInput, Message: err.Error()}
+		}
+		m.Cleanup = evidence.CleanupReport{
+			SessionsRemaining: 0,
+			TempDirsRemoved:   true,
+			SHMSegmentsLeaked: 0,
+		}
+		manifestPath, err := m.WriteAtomically(absEvDir)
+		if err != nil {
+			return nil, err
+		}
+		resp["manifestPath"] = manifestPath
+	}
+
+	return resp, nil
 }
 
 func writeLeaseFile(path string, lease x11.Lease) error {

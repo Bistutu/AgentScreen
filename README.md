@@ -27,7 +27,7 @@ It is designed as a **display and evidence substrate**, not yet another mouse-an
 
 - **Real headed displays, zero VM tax** — macOS creates real `CGVirtualDisplay` outputs with `ScreenCaptureKit` capture and optional live preview; Linux spawns isolated `Xvfb` workspaces captured via **pure-Go `0600` `MIT-SHM` (zero ImageMagick, ~3.4 MB static binary)**.
 - **8.6–8.8× faster Linux captures than ImageMagick `import`** — Measured on Ubuntu 24.04 x86_64: `17.2 ms` (720p), `36.7 ms` (1080p), and `143.0 ms` (4K) warm end-to-end PNG capture with **0 leaked SysV SHM segments** even under `SIGKILL`.
-- **Dual-protocol MCP + 12-client installer** — Ships a zero-dep Go stdio MCP server negotiating `2026-07-28` and legacy `2025-06-18` / `2025-03-26` / `2024-11-05`, **8 tight flat tools**, disk-first SHA-256 captures, embedded `skill://agentscreen/SKILL.md`, and `agentscreen mcp install`.
+- **Dual-protocol MCP + 12-client installer** — Ships a zero-dep Go stdio MCP server negotiating `2026-07-28` and legacy `2025-06-18` / `2025-03-26` / `2024-11-05`, **10 tight flat tools** (including macro `agentscreen_run_and_capture` and `agentscreen_assert_visual_change`), disk-first SHA-256 captures, embedded `skill://agentscreen/SKILL.md`, and `agentscreen mcp install`.
 - **Honest security & limits** — Virtual displays are **not** a security sandbox. Same OS users share filesystem, keychain, and clipboard. See [SECURITY.md](./SECURITY.md) and the [FAQ](./docs/en/faq.md).
 
 ## Platform Status
@@ -87,7 +87,7 @@ swift test --enable-code-coverage
 
 ## MCP Server & Agent Integration
 
-AgentScreen includes a zero-dependency Go MCP server (`stdio` NDJSON) with 8 flat, client-safe tools, disk-first SHA-256 captures, an embedded `SKILL.md` resource, and a one-command installer supporting 12 clients (`claude-code`, `codex`, `cursor`, `antigravity`, `gemini-cli`, `opencode`, `vscode`, `zed`, `cline`, `goose`, `kiro`, `lm-studio`):
+AgentScreen includes a zero-dependency Go MCP server (`stdio` NDJSON) with 10 flat, client-safe tools, `server/discover` + `structuredContent` (`2026-07-28`), concurrent worker pool + real cancellation, disk-first SHA-256 captures, an embedded `SKILL.md` resource, and a one-command installer supporting 12 clients (`claude-code`, `codex`, `cursor`, `antigravity`, `gemini-cli`, `opencode`, `vscode`, `zed`, `cline`, `goose`, `kiro`, `lm-studio`):
 
 ```bash
 ./agentscreen mcp status

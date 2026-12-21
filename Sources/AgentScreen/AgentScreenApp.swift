@@ -48,11 +48,11 @@ final class Dashboard: ObservableObject {
     private var refreshTicket = 0
     private let previews = PreviewWindows()
 
-    func refresh() async {
+    func refresh(startIfNeeded: Bool = true) async {
         refreshTicket += 1
         let ticket = refreshTicket
         do {
-            let response = try await Self.call(DisplayRequest(.list))
+            let response = try await Self.call(DisplayRequest(.list), startIfNeeded: startIfNeeded)
             guard ticket == refreshTicket, !Task.isCancelled else { return }
             sessions = response.sessions ?? []
             previews.reconcile(with: sessions ?? [])
@@ -89,13 +89,18 @@ final class Dashboard: ObservableObject {
         guard await picker.begin() == .OK, let url = picker.url else { return }
         var request = DisplayRequest(.screenshot)
         request.id = session.id
+        request.outputPath = url.path
         let result = try await Self.call(request)
-        if let png = result.png { try png.write(to: url, options: .atomic) }
+        if let png = result.png {
+            try png.write(to: url, options: .atomic)
+        } else if result.path == nil {
+            throw DisplayFailure(.captureFailed, "The screenshot did not produce a file.")
+        }
     }
 
-    static func call(_ request: DisplayRequest) async throws -> DisplayResponse {
+    static func call(_ request: DisplayRequest, startIfNeeded: Bool = true) async throws -> DisplayResponse {
         try await Task.detached(priority: .userInitiated) {
-            let response = try LocalClient.call(request)
+            let response = try LocalClient.call(request, startIfNeeded: startIfNeeded)
             if let failure = response.error { throw failure }
             return response
         }.value

@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"strings"
 	"syscall"
 
@@ -35,17 +36,17 @@ func runMCP(args []string, h mcp.Handler) int {
 			names = append(names, c.Name)
 		}
 		_ = json.NewEncoder(os.Stdout).Encode(map[string]any{
-			"ok":                true,
-			"protocolVersions":  mcp.SupportedProtocolVersions,
-			"toolCount":         len(mcp.DefaultTools()),
-			"supportedClients":  names,
-			"embeddedSkillURI":  "skill://agentscreen/SKILL.md",
+			"ok":               true,
+			"protocolVersions": mcp.SupportedProtocolVersions,
+			"toolCount":        len(mcp.DefaultTools()),
+			"supportedClients": names,
+			"embeddedSkillURI": "skill://agentscreen/SKILL.md",
 		})
 		return 0
 	case "install":
 		flags := flag.NewFlagSet("mcp install", flag.ContinueOnError)
 		clientFlag := flags.String("client", "", "Comma-separated client names (e.g. claude-code,codex,cursor,antigravity)")
-		all := flags.Bool("all", false, "Configure all supported MCP clients")
+		all := flags.Bool("all", false, "Configure all detected supported MCP clients")
 		dryRun := flags.Bool("dry-run", false, "Preview changes without modifying config files")
 		uninstall := flags.Bool("uninstall", false, "Remove AgentScreen entries from client configs")
 		if err := flags.Parse(args[1:]); err != nil {
@@ -72,6 +73,8 @@ func runMCP(args []string, h mcp.Handler) int {
 		exe, err := os.Executable()
 		if err != nil {
 			exe = "agentscreen"
+		} else if resolved, symErr := filepath.EvalSymlinks(exe); symErr == nil {
+			exe = resolved
 		}
 		results, err := mcp.Install(home, exe, selected, *dryRun, *uninstall)
 		if err != nil {

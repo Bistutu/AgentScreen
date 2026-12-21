@@ -2,6 +2,7 @@ name: Native Linux, macOS, and Windows tests
 
 on:
   push:
+    branches: [main]
     paths:
       - platforms/**
       - Sources/**
@@ -42,6 +43,10 @@ on:
         default: false
         type: boolean
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 permissions:
   contents: read
 
@@ -69,7 +74,8 @@ jobs:
       - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
         with:
           go-version-file: platforms/go.mod
-          cache: false
+          cache: true
+          cache-dependency-path: platforms/go.sum
       - name: Install Xvfb and X11 test utilities (no ImageMagick required)
         run: |
           sudo apt-get update
@@ -84,8 +90,9 @@ jobs:
           go vet ./... 2>&1 | tee ../qa/go-vet.log
           go test -race -coverprofile=../qa/go-coverage.out ./... 2>&1 | tee ../qa/go-test.log
           CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o ../qa/agentscreen-linux ./cmd/agentscreen
+          CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o ../qa/pngcheck ./cmd/pngcheck
       - name: Verify real headless X11 sessions
-        run: sh scripts/verify-linux.sh "$PWD/qa/agentscreen-linux" "$PWD/qa/display.png" 2>&1 | tee qa/xvfb.log
+        run: sh scripts/verify-linux.sh "$PWD/qa/agentscreen-linux" "$PWD/qa/display.png" "$PWD/qa/pngcheck" 2>&1 | tee qa/xvfb.log
       - name: Verify skill sync and syntax-check JS scripts
         run: |
           cmp -s skills/agentscreen/SKILL.md platforms/internal/mcp/SKILL.md
@@ -142,7 +149,8 @@ jobs:
       - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
         with:
           go-version-file: platforms/go.mod
-          cache: false
+          cache: true
+          cache-dependency-path: platforms/go.sum
       - name: Vet, test, and build on Windows
         shell: pwsh
         working-directory: platforms
@@ -193,7 +201,8 @@ jobs:
       - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
         with:
           go-version-file: platforms/go.mod
-          cache: false
+          cache: true
+          cache-dependency-path: platforms/go.sum
       - name: Build AgentScreen for the Windows desktop
         shell: pwsh
         working-directory: platforms
@@ -231,28 +240,23 @@ jobs:
       - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
         with:
           go-version-file: platforms/go.mod
-          cache: false
+          cache: true
+          cache-dependency-path: platforms/go.sum
       - name: Build and test the preconfigured virtual output
         shell: pwsh
         run: |
           $qa = Join-Path $env:RUNNER_TEMP ('agentscreen-qa-' + $env:GITHUB_RUN_ID + '-' + $env:GITHUB_RUN_ATTEMPT)
           $null = New-Item -ItemType Directory -Force $qa
           "AGENTSCREEN_QA_DIRECTORY=$qa" >> $env:GITHUB_ENV
+          Push-Location platforms
           try {
-            Push-Location platforms
-            try {
-              go build -trimpath -o "$qa/agentscreen.exe" ./cmd/agentscreen
-              if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-            } finally {
-              Pop-Location
-            }
-            & ./scripts/verify-windows.ps1 -AgentScreen "$qa/agentscreen.exe" -UseSingleVirtualDisplay -Output "$qa/display.png" |
-              Tee-Object -FilePath "$qa/virtual-display.json"
+            go build -trimpath -o "$qa/agentscreen.exe" ./cmd/agentscreen
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           } finally {
-            if ($env:AGENTSCREEN_QA_DIRECTORY -and (Test-Path -LiteralPath $env:AGENTSCREEN_QA_DIRECTORY)) {
-              Write-Host "QA artifacts staged in $env:AGENTSCREEN_QA_DIRECTORY"
-            }
+            Pop-Location
           }
+          & ./scripts/verify-windows.ps1 -AgentScreen "$qa/agentscreen.exe" -UseSingleVirtualDisplay -Output "$qa/display.png" |
+            Tee-Object -FilePath "$qa/virtual-display.json"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: always() && env.AGENTSCREEN_QA_DIRECTORY != ''
         with:
@@ -260,3 +264,7 @@ jobs:
           path: |
             ${{ env.AGENTSCREEN_QA_DIRECTORY }}/*.json
             ${{ env.AGENTSCREEN_QA_DIRECTORY }}/*.png
+      - name: Clean up staged QA directory
+        if: always() && env.AGENTSCREEN_QA_DIRECTORY != ''
+        shell: pwsh
+        run: Remove-Item -Recurse -Force -LiteralPath $env:AGENTSCREEN_QA_DIRECTORY -ErrorAction SilentlyContinue

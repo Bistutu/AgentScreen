@@ -14,6 +14,7 @@ public struct DisplayRequest: Codable, Sendable {
     public var ttl: Int?
     public var pid: Int32?
     public var window: Int?
+    public var outputPath: String?
 
     public init(_ operation: Operation) { self.operation = operation }
 
@@ -45,18 +46,27 @@ public struct DisplayResponse: Codable, Sendable {
     public var doctor: DisplayDoctor?
     public var png: Data?
     public var path: String?
+    public var sha256: String?
+    public var width: Int?
+    public var height: Int?
 
     public init(error: DisplayFailure? = nil, sessions: [DisplaySession]? = nil, session: DisplaySession? = nil,
-                doctor: DisplayDoctor? = nil, png: Data? = nil, path: String? = nil) {
+                doctor: DisplayDoctor? = nil, png: Data? = nil, path: String? = nil,
+                sha256: String? = nil, width: Int? = nil, height: Int? = nil) {
         self.error = error
         self.sessions = sessions
         self.session = session
         self.doctor = doctor
         self.png = png
         self.path = path
+        self.sha256 = sha256
+        self.width = width
+        self.height = height
     }
 
-    private enum CodingKeys: String, CodingKey { case ok, error, sessions, session, doctor, png, path }
+    private enum CodingKeys: String, CodingKey {
+        case ok, error, sessions, session, doctor, png, path, sha256, width, height
+    }
 
     public init(from decoder: Decoder) throws {
         let box = try decoder.container(keyedBy: CodingKeys.self)
@@ -70,6 +80,9 @@ public struct DisplayResponse: Codable, Sendable {
         doctor = try box.decodeIfPresent(DisplayDoctor.self, forKey: .doctor)
         png = try box.decodeIfPresent(Data.self, forKey: .png)
         path = try box.decodeIfPresent(String.self, forKey: .path)
+        sha256 = try box.decodeIfPresent(String.self, forKey: .sha256)
+        width = try box.decodeIfPresent(Int.self, forKey: .width)
+        height = try box.decodeIfPresent(Int.self, forKey: .height)
     }
 
     public func encode(to encoder: Encoder) throws {
@@ -81,6 +94,9 @@ public struct DisplayResponse: Codable, Sendable {
         try box.encodeIfPresent(doctor, forKey: .doctor)
         try box.encodeIfPresent(png, forKey: .png)
         try box.encodeIfPresent(path, forKey: .path)
+        try box.encodeIfPresent(sha256, forKey: .sha256)
+        try box.encodeIfPresent(width, forKey: .width)
+        try box.encodeIfPresent(height, forKey: .height)
     }
 }
 

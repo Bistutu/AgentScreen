@@ -1,10 +1,17 @@
 package main
 
 import (
+	"bytes"
+	"context"
 	"encoding/json"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"strings"
 	"testing"
+
+	"github.com/Bistutu/AgentScreen/platforms/internal/evidence"
+	"github.com/Bistutu/AgentScreen/platforms/internal/mcp"
 )
 
 func TestLinuxCLIBasicFlagsAndValidation(t *testing.T) {
@@ -75,5 +82,69 @@ func TestDoctorJSONContract(t *testing.T) {
 	_ = r.Close()
 	if payload["screenshotAvailable"] != true || payload["screenshotBackend"] != "pure-go-x11-mit-shm" {
 		t.Fatalf("unexpected doctor payload: %+v", payload)
+	}
+}
+
+func TestLinuxMCPRunAndCaptureAndAssertVisualChange(t *testing.T) {
+	if _, err := exec.LookPath("Xvfb"); err != nil {
+		t.Skip("Xvfb not installed")
+	}
+	if _, err := exec.LookPath("xsetroot"); err != nil {
+		t.Skip("xsetroot not installed")
+	}
+
+	binDir := t.TempDir()
+	binPath := filepath.Join(binDir, "agentscreen-testbin")
+	build := exec.Command("go", "build", "-o", binPath, ".")
+	if out, err := build.CombinedOutput(); err != nil {
+		t.Fatalf("go build failed: %v\n%s", err, out)
+	}
+
+	origResolver := resolveSelfBinary
+	resolveSelfBinary = func() string { return binPath }
+	defer func() { resolveSelfBinary = origResolver }()
+
+	evDir := t.TempDir()
+	beforePath := filepath.Join(evDir, "before.png")
+	afterPath := filepath.Join(evDir, "after.png")
+
+	req := strings.Join([]string{
+		`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"agentscreen_run_and_capture","arguments":{"width":640,"height":640,"ttlSec":20,"settleMs":50,"output":"` + filepath.ToSlash(beforePath) + `","evidenceDir":"` + filepath.ToSlash(evDir) + `"}}}`,
+		`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"agentscreen_run_and_capture","arguments":{"width":640,"height":640,"ttlSec":20,"settleMs":50,"command":["xsetroot","-solid","#268e68"],"output":"` + filepath.ToSlash(afterPath) + `","evidenceDir":"` + filepath.ToSlash(evDir) + `"}}}`,
+	}, "\n") + "\n"
+
+	var out bytes.Buffer
+	if err := mcp.Serve(context.Background(), strings.NewReader(req), &out, linuxMCPHandler()); err != nil {
+		t.Fatal(err)
+	}
+	lines := strings.Split(strings.TrimSpace(out.String()), "\n")
+	if len(lines) != 2 {
+		t.Fatalf("got %d lines, want 2: %s", len(lines), out.String())
+	}
+	if !strings.Contains(lines[0], `"isError":false`) || !strings.Contains(lines[1], `"isError":false`) {
+		t.Fatalf("macro run_and_capture failed: %s", out.String())
+	}
+
+	// Verify manifest was written via prehashed path and SHA matches file.
+	manifestRaw, err := os.ReadFile(filepath.Join(evDir, evidence.ManifestFileName))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var man evidence.Manifest
+	if err := json.Unmarshal(manifestRaw, &man); err != nil {
+		t.Fatal(err)
+	}
+	if len(man.Artifacts) != 1 || len(man.Artifacts[0].SHA256) != 64 || man.Artifacts[0].Bytes <= 0 {
+		t.Fatalf("unexpected evidence manifest: %+v", man)
+	}
+
+	// Now verify agentscreen_assert_visual_change over MCP detects 100% color change.
+	diffReq := `{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"agentscreen_assert_visual_change","arguments":{"before":"` + filepath.ToSlash(beforePath) + `","after":"` + filepath.ToSlash(afterPath) + `"}}}` + "\n"
+	var diffOut bytes.Buffer
+	if err := mcp.Serve(context.Background(), strings.NewReader(diffReq), &diffOut, linuxMCPHandler()); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(diffOut.String(), `"changed":true`) || !strings.Contains(diffOut.String(), `"changedPixels":409600`) {
+		t.Fatalf("unexpected visual change result: %s", diffOut.String())
 	}
 }

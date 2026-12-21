@@ -1,16 +1,21 @@
 package x11
 
 import (
-	"bytes"
+	"bufio"
 	"context"
+	"crypto/sha256"
 	"encoding/binary"
+	"encoding/hex"
 	"fmt"
 	"image"
 	"image/png"
+	"io"
+	"math"
 	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 
 	"github.com/gen2brain/shm"
 	"github.com/jezek/xgb"
@@ -26,7 +31,14 @@ type CaptureResult struct {
 	Height           int    `json:"height"`
 	Backend          string `json:"backend"`
 	NonUniformPixels bool   `json:"nonUniformPixels"`
+	SHA256           string `json:"sha256,omitempty"`
+	Bytes            int64  `json:"bytes,omitempty"`
 }
+
+var (
+	umaskOnce   sync.Once
+	cachedUmask os.FileMode = 0o022
+)
 
 // Screenshot captures the leased X11 root window using pure-Go MIT-SHM (0600 perms, immediate IPC_RMID)
 // with automatic xproto.GetImage fallback, eliminating any external ImageMagick dependency.
@@ -35,7 +47,8 @@ func Screenshot(ctx context.Context, path string) error {
 	return err
 }
 
-// Capture captures the leased X11 root window to path and returns metadata including non-uniformity check.
+// Capture captures the leased X11 root window to path and returns metadata including non-uniformity check,
+// streaming SHA-256 digest, and byte count without re-reading the file from disk.
 func Capture(ctx context.Context, path string) (CaptureResult, error) {
 	display, authority := os.Getenv("AGENTSCREEN_X11_DISPLAY"), os.Getenv("AGENTSCREEN_X11_AUTHORITY")
 	if display == "" || authority == "" || display != os.Getenv("DISPLAY") || authority != os.Getenv("XAUTHORITY") {
@@ -81,35 +94,25 @@ func captureDisplay(ctx context.Context, display, path string) (CaptureResult, e
 	if w <= 0 || h <= 0 {
 		return CaptureResult{}, fmt.Errorf("invalid X11 screen dimensions %dx%d", w, h)
 	}
+	if uint64(w)*uint64(h)*4 > uint64(math.MaxInt32) {
+		return CaptureResult{}, fmt.Errorf("X11 screen dimensions %dx%d exceed framebuffer limit", w, h)
+	}
 	if err := ctx.Err(); err != nil {
 		return CaptureResult{}, err
 	}
 
 	msb := setup.ImageByteOrder == xproto.ImageOrderMSBFirst
-	raw, backend, err := captureRootPixels(conn, scr.Root, w, h)
+	img := image.NewRGBA(image.Rect(0, 0, w, h))
+	backend, nonUniform, err := captureRootIntoRGBA(conn, scr.Root, w, h, img, msb)
 	if err != nil {
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return CaptureResult{}, ctxErr
 		}
 		return CaptureResult{}, err
 	}
-	if len(raw) < w*h*4 {
-		return CaptureResult{}, fmt.Errorf("unexpected X11 image buffer size: got %d, want at least %d", len(raw), w*h*4)
-	}
 
-	img := image.NewRGBA(image.Rect(0, 0, w, h))
-	nonUniform := swizzleAndProbeUniform(raw, img, w, h, msb)
-
-	var buf bytes.Buffer
-	encoder := png.Encoder{CompressionLevel: png.BestSpeed}
-	if err := encoder.Encode(&buf, img); err != nil {
-		return CaptureResult{}, fmt.Errorf("encode screenshot PNG: %w", err)
-	}
-	pngBytes := buf.Bytes()
-	if err := verifyPNGHeader(pngBytes, w, h); err != nil {
-		return CaptureResult{}, err
-	}
-	if err := atomicWriteFile(absPath, pngBytes); err != nil {
+	sha, written, err := atomicWritePNG(absPath, img)
+	if err != nil {
 		return CaptureResult{}, err
 	}
 	return CaptureResult{
@@ -118,6 +121,8 @@ func captureDisplay(ctx context.Context, display, path string) (CaptureResult, e
 		Height:           h,
 		Backend:          backend,
 		NonUniformPixels: nonUniform,
+		SHA256:           sha,
+		Bytes:            written,
 	}, nil
 }
 
@@ -157,33 +162,38 @@ func queryRandRSize(conn *xgb.Conn, root xproto.Window) (int, int, error) {
 	return 0, 0, fmt.Errorf("no active RANDR CRTC")
 }
 
-func captureRootPixels(conn *xgb.Conn, root xproto.Window, w, h int) ([]byte, string, error) {
+// captureRootIntoRGBA swizzles directly from the MIT-SHM mapping into dst, eliminating the redundant full-frame copy.
+func captureRootIntoRGBA(conn *xgb.Conn, root xproto.Window, w, h int, dst *image.RGBA, msb bool) (string, bool, error) {
 	if ext, err := xproto.QueryExtension(conn, uint16(len("MIT-SHM")), "MIT-SHM").Reply(); err == nil && ext.Present {
-		if data, err := captureWithMITSHM(conn, root, w, h); err == nil {
-			return data, "mit-shm", nil
+		if nonUniform, err := captureWithMITSHMInto(conn, root, w, h, dst, msb); err == nil {
+			return "mit-shm", nonUniform, nil
 		}
 	}
 	reply, err := xproto.GetImage(conn, xproto.ImageFormatZPixmap, xproto.Drawable(root), 0, 0, uint16(w), uint16(h), 0xffffffff).Reply()
 	if err != nil {
-		return nil, "", fmt.Errorf("capture X11 root window via GetImage: %w", err)
+		return "", false, fmt.Errorf("capture X11 root window via GetImage: %w", err)
 	}
-	return reply.Data, "getimage", nil
+	byteSize := w * h * 4
+	if len(reply.Data) < byteSize {
+		return "", false, fmt.Errorf("unexpected X11 image buffer size: got %d, want at least %d", len(reply.Data), byteSize)
+	}
+	return "getimage", swizzleAndProbeUniform(reply.Data[:byteSize], dst, w, h, msb), nil
 }
 
-// captureWithMITSHM copies the root window pixels via a private 0600 SysV shared-memory segment.
-// IPC_RMID is called immediately after AttachChecked so even SIGKILL cannot leak the segment.
-func captureWithMITSHM(conn *xgb.Conn, root xproto.Window, w, h int) ([]byte, error) {
+// captureWithMITSHMInto copies root pixels via a private 0600 SysV shared-memory segment and swizzles
+// straight into dst before detaching. IPC_RMID runs immediately after AttachChecked so SIGKILL cannot leak it.
+func captureWithMITSHMInto(conn *xgb.Conn, root xproto.Window, w, h int, dst *image.RGBA, msb bool) (bool, error) {
 	if err := mshm.Init(conn); err != nil {
-		return nil, err
+		return false, err
 	}
 	seg, err := mshm.NewSegId(conn)
 	if err != nil {
-		return nil, err
+		return false, err
 	}
 	byteSize := w * h * 4
 	shmID, err := shm.Get(shm.IPC_PRIVATE, byteSize, shm.IPC_CREAT|0o600)
 	if err != nil {
-		return nil, fmt.Errorf("shmget: %w", err)
+		return false, fmt.Errorf("shmget: %w", err)
 	}
 	attached := false
 	defer func() {
@@ -193,78 +203,197 @@ func captureWithMITSHM(conn *xgb.Conn, root xproto.Window, w, h int) ([]byte, er
 	}()
 	data, err := shm.At(shmID, 0, 0)
 	if err != nil {
-		return nil, fmt.Errorf("shmat: %w", err)
+		return false, fmt.Errorf("shmat: %w", err)
 	}
 	if err := mshm.AttachChecked(conn, seg, uint32(shmID), false).Check(); err != nil {
 		_ = shm.Dt(data)
-		return nil, fmt.Errorf("MIT-SHM attach: %w", err)
+		return false, fmt.Errorf("MIT-SHM attach: %w", err)
 	}
 	attached = true
 	if err := shm.Rm(shmID); err != nil {
 		_ = mshm.DetachChecked(conn, seg).Check()
 		_ = shm.Dt(data)
-		return nil, fmt.Errorf("shmctl IPC_RMID: %w", err)
+		return false, fmt.Errorf("shmctl IPC_RMID: %w", err)
 	}
 	defer func() {
 		_ = mshm.DetachChecked(conn, seg).Check()
 		_ = shm.Dt(data)
 	}()
 	if _, err := mshm.GetImage(conn, xproto.Drawable(root), 0, 0, uint16(w), uint16(h), 0xffffffff, xproto.ImageFormatZPixmap, seg, 0).Reply(); err != nil {
-		return nil, fmt.Errorf("MIT-SHM GetImage: %w", err)
+		return false, fmt.Errorf("MIT-SHM GetImage: %w", err)
 	}
-	out := make([]byte, byteSize)
-	copy(out, data[:byteSize])
-	return out, nil
+	if len(data) < byteSize {
+		return false, fmt.Errorf("unexpected MIT-SHM buffer size: got %d, want at least %d", len(data), byteSize)
+	}
+	return swizzleAndProbeUniform(data[:byteSize], dst, w, h, msb), nil
 }
 
+// swizzleAndProbeUniform converts 32-bpp ZPixmap rows into RGBA (alpha=0xff) without unsafe pointer casts
+// (race/checkptr safe on all architectures) and reports whether any two pixels differ in RGB.
 func swizzleAndProbeUniform(src []byte, dst *image.RGBA, w, h int, msb bool) bool {
+	if w <= 0 || h <= 0 {
+		return false
+	}
 	stride := w * 4
-	nonUniform := false
-	var r0, g0, b0 byte
-	hasRef := false
-	for y := 0; y < h; y++ {
-		srow := src[y*stride : (y+1)*stride]
-		drow := dst.Pix[y*dst.Stride : y*dst.Stride+stride]
-		if msb {
+	if len(src) < stride*h || len(dst.Pix) < dst.Stride*(h-1)+stride {
+		return false
+	}
+	if msb {
+		r0, g0, b0 := src[1], src[2], src[3]
+		var diff byte
+		for y := 0; y < h; y++ {
+			srow := src[y*stride : (y+1)*stride]
+			drow := dst.Pix[y*dst.Stride : y*dst.Stride+stride]
 			for i := 0; i < stride; i += 4 {
 				r, g, b := srow[i+1], srow[i+2], srow[i+3]
 				drow[i], drow[i+1], drow[i+2], drow[i+3] = r, g, b, 0xff
-				if !nonUniform {
-					if !hasRef {
-						r0, g0, b0, hasRef = r, g, b, true
-					} else if r != r0 || g != g0 || b != b0 {
-						nonUniform = true
-					}
-				}
+				diff |= (r ^ r0) | (g ^ g0) | (b ^ b0)
 			}
-		} else {
-			for i := 0; i < stride; i += 4 {
-				r, g, b := srow[i+2], srow[i+1], srow[i]
-				drow[i], drow[i+1], drow[i+2], drow[i+3] = r, g, b, 0xff
-				if !nonUniform {
-					if !hasRef {
-						r0, g0, b0, hasRef = r, g, b, true
-					} else if r != r0 || g != g0 || b != b0 {
-						nonUniform = true
-					}
-				}
+		}
+		return diff != 0
+	}
+
+	// Lane-safe little-endian SWAR64: processes 2 pixels per iteration with zero cross-lane shift bleed.
+	ref := binary.LittleEndian.Uint32(src[0:4]) & 0x00ffffff
+	ref64 := uint64(ref) | (uint64(ref) << 32)
+	const (
+		rgbMask64 = uint64(0x00ffffff00ffffff)
+		alpha64   = uint64(0xff000000ff000000)
+		rMask64   = uint64(0x00ff000000ff0000)
+		bMask64   = uint64(0x000000ff000000ff)
+		gMask64   = uint64(0x0000ff000000ff00)
+	)
+	var diff uint64
+	for y := 0; y < h; y++ {
+		srow := src[y*stride : (y+1)*stride]
+		drow := dst.Pix[y*dst.Stride : y*dst.Stride+stride]
+		diff |= swizzleRowLSBSWAR64(srow, drow, ref, ref64, rgbMask64, alpha64, rMask64, bMask64, gMask64)
+	}
+	return diff != 0
+}
+
+func swizzleRowLSBSWAR64(srow, drow []byte, ref uint32, ref64, rgbMask64, alpha64, rMask64, bMask64, gMask64 uint64) uint64 {
+	var diff uint64
+	n := len(srow)
+	i := 0
+	for ; i+8 <= n; i += 8 {
+		v := binary.LittleEndian.Uint64(srow[i : i+8])
+		diff |= (v & rgbMask64) ^ ref64
+		out := ((v & rMask64) >> 16) | ((v & bMask64) << 16) | (v & gMask64) | alpha64
+		binary.LittleEndian.PutUint64(drow[i:i+8], out)
+	}
+	for ; i+4 <= n; i += 4 {
+		v := binary.LittleEndian.Uint32(srow[i : i+4])
+		diff |= uint64((v & 0x00ffffff) ^ ref)
+		drow[i] = byte(v >> 16)
+		drow[i+1] = byte(v >> 8)
+		drow[i+2] = byte(v)
+		drow[i+3] = 0xff
+	}
+	return diff
+}
+
+func swizzleRectInto(src []byte, dst *image.RGBA, rect image.Rectangle, msb bool) {
+	rw, rh := rect.Dx(), rect.Dy()
+	if rw <= 0 || rh <= 0 {
+		return
+	}
+	srcStride := rw * 4
+	if msb {
+		for y := 0; y < rh; y++ {
+			srow := src[y*srcStride : (y+1)*srcStride]
+			o := dst.PixOffset(rect.Min.X, rect.Min.Y+y)
+			drow := dst.Pix[o : o+srcStride]
+			for i := 0; i < srcStride; i += 4 {
+				drow[i], drow[i+1], drow[i+2], drow[i+3] = srow[i+1], srow[i+2], srow[i+3], 0xff
+			}
+		}
+		return
+	}
+	const (
+		rgbMask64 = uint64(0x00ffffff00ffffff)
+		alpha64   = uint64(0xff000000ff000000)
+		rMask64   = uint64(0x00ff000000ff0000)
+		bMask64   = uint64(0x000000ff000000ff)
+		gMask64   = uint64(0x0000ff000000ff00)
+	)
+	for y := 0; y < rh; y++ {
+		srow := src[y*srcStride : (y+1)*srcStride]
+		o := dst.PixOffset(rect.Min.X, rect.Min.Y+y)
+		drow := dst.Pix[o : o+srcStride]
+		_ = swizzleRowLSBSWAR64(srow, drow, 0, 0, rgbMask64, alpha64, rMask64, bMask64, gMask64)
+	}
+}
+
+func probeUniformRGBA(img *image.RGBA) bool {
+	b := img.Bounds()
+	w, h := b.Dx(), b.Dy()
+	if w <= 0 || h <= 0 {
+		return false
+	}
+	stride := w * 4
+	ref := binary.LittleEndian.Uint32(img.Pix[0:4]) & 0x00ffffff
+	ref64 := uint64(ref) | (uint64(ref) << 32)
+	const rgbMask64 = uint64(0x00ffffff00ffffff)
+	for y := 0; y < h; y++ {
+		row := img.Pix[y*img.Stride : y*img.Stride+stride]
+		i := 0
+		for ; i+8 <= stride; i += 8 {
+			if (binary.LittleEndian.Uint64(row[i:i+8]) & rgbMask64) != ref64 {
+				return true
+			}
+		}
+		for ; i+4 <= stride; i += 4 {
+			if (binary.LittleEndian.Uint32(row[i:i+4]) & 0x00ffffff) != ref {
+				return true
 			}
 		}
 	}
-	return nonUniform
+	return false
 }
 
-func verifyPNGHeader(data []byte, wantW, wantH int) error {
-	const sig = "\x89PNG\r\n\x1a\n"
-	if len(data) < 24 || string(data[:8]) != sig || string(data[12:16]) != "IHDR" {
-		return fmt.Errorf("encoded screenshot failed PNG signature verification")
+type countingWriter struct {
+	w io.Writer
+	n int64
+}
+
+func (c *countingWriter) Write(p []byte) (int, error) {
+	n, err := c.w.Write(p)
+	c.n += int64(n)
+	return n, err
+}
+
+// atomicWritePNG encodes img as PNG (BestSpeed) directly to a temp file while streaming SHA-256 and byte count,
+// then atomically replaces absPath (preserving symlink targets without mutating them).
+func atomicWritePNG(absPath string, img *image.RGBA) (string, int64, error) {
+	temp, err := os.CreateTemp(filepath.Dir(absPath), ".agentscreen-png-*")
+	if err != nil {
+		return "", 0, err
 	}
-	gotW := int(binary.BigEndian.Uint32(data[16:20]))
-	gotH := int(binary.BigEndian.Uint32(data[20:24]))
-	if gotW != wantW || gotH != wantH {
-		return fmt.Errorf("encoded screenshot dimensions %dx%d do not match display %dx%d", gotW, gotH, wantW, wantH)
+	tempName := temp.Name()
+	defer os.Remove(tempName)
+
+	hasher := sha256.New()
+	cw := &countingWriter{w: io.MultiWriter(temp, hasher)}
+	bw := bufio.NewWriterSize(cw, 64*1024)
+	encoder := png.Encoder{CompressionLevel: png.BestSpeed}
+	if err := encoder.Encode(bw, img); err != nil {
+		_ = temp.Close()
+		return "", 0, fmt.Errorf("encode screenshot PNG: %w", err)
 	}
-	return nil
+	if err := bw.Flush(); err != nil {
+		_ = temp.Close()
+		return "", 0, err
+	}
+	if err := temp.Close(); err != nil {
+		return "", 0, err
+	}
+	// Match standard file creation mode (0644 &^ umask) without mutating process-wide umask.
+	_ = os.Chmod(tempName, 0o644&^cachedProcessUmask())
+	if err := os.Rename(tempName, absPath); err != nil {
+		return "", 0, err
+	}
+	return hex.EncodeToString(hasher.Sum(nil)), cw.n, nil
 }
 
 func atomicWriteFile(absPath string, data []byte) error {
@@ -282,9 +411,15 @@ func atomicWriteFile(absPath string, data []byte) error {
 	if err := temp.Close(); err != nil {
 		return err
 	}
-	// Match standard file creation mode (0644 &^ umask) without mutating process-wide umask.
-	_ = os.Chmod(tempName, 0o644 &^ readProcessUmask())
+	_ = os.Chmod(tempName, 0o644&^cachedProcessUmask())
 	return os.Rename(tempName, absPath)
+}
+
+func cachedProcessUmask() os.FileMode {
+	umaskOnce.Do(func() {
+		cachedUmask = readProcessUmask()
+	})
+	return cachedUmask
 }
 
 func readProcessUmask() os.FileMode {

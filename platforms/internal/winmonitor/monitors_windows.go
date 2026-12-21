@@ -2,6 +2,7 @@ package winmonitor
 
 import (
 	"fmt"
+	"strings"
 	"sync"
 	"syscall"
 	"unsafe"
@@ -24,20 +25,29 @@ type displayDevice struct {
 	RegistryPath [128]uint16
 }
 
+const (
+	dwmwaExtendedFrameBounds = 9
+	dwmwaCloaked             = 14
+	monitorDefaultToNull     = 0
+)
+
 var (
-	user32          = syscall.NewLazyDLL("user32.dll")
-	setDPI          = user32.NewProc("SetProcessDpiAwarenessContext")
-	enumMonitors    = user32.NewProc("EnumDisplayMonitors")
-	getMonitorInfo  = user32.NewProc("GetMonitorInfoW")
-	enumDevices     = user32.NewProc("EnumDisplayDevicesW")
-	enumWindows     = user32.NewProc("EnumWindows")
-	getWindowPID    = user32.NewProc("GetWindowThreadProcessId")
-	isWindowVisible = user32.NewProc("IsWindowVisible")
-	isIconic        = user32.NewProc("IsIconic")
-	getWindowRect   = user32.NewProc("GetWindowRect")
-	setWindowPos    = user32.NewProc("SetWindowPos")
-	getDC           = user32.NewProc("GetDC")
-	releaseDC       = user32.NewProc("ReleaseDC")
+	user32                = syscall.NewLazyDLL("user32.dll")
+	setDPI                = user32.NewProc("SetProcessDpiAwarenessContext")
+	enumMonitors          = user32.NewProc("EnumDisplayMonitors")
+	getMonitorInfo        = user32.NewProc("GetMonitorInfoW")
+	monitorFromRect       = user32.NewProc("MonitorFromRect")
+	enumDevices           = user32.NewProc("EnumDisplayDevicesW")
+	enumWindows           = user32.NewProc("EnumWindows")
+	getWindowPID          = user32.NewProc("GetWindowThreadProcessId")
+	isWindowVisible       = user32.NewProc("IsWindowVisible")
+	isIconic              = user32.NewProc("IsIconic")
+	getWindowRect         = user32.NewProc("GetWindowRect")
+	setWindowPos          = user32.NewProc("SetWindowPos")
+	getDC                 = user32.NewProc("GetDC")
+	releaseDC             = user32.NewProc("ReleaseDC")
+	dwmapi                = syscall.NewLazyDLL("dwmapi.dll")
+	dwmGetWindowAttribute = dwmapi.NewProc("DwmGetWindowAttribute")
 
 	enumMonitorsMu       sync.Mutex
 	enumMonitorsOnce     sync.Once
@@ -111,6 +121,56 @@ func Virtual(device string) (Monitor, error) {
 	return selectVirtual(displays, device)
 }
 
+// verifyMonitorUnchanged confirms the target HMONITOR still matches expected bounds
+// without repeating full EnumDisplayDevicesW + EnumDisplayMonitors enumeration.
+func verifyMonitorUnchanged(monitor Monitor, checkWorkArea bool) error {
+	if monitorFromRect.Find() != nil {
+		current, err := Virtual(monitor.Device)
+		if err != nil || current.Bounds != monitor.Bounds || (checkWorkArea && current.WorkArea != monitor.WorkArea) {
+			return fmt.Errorf("virtual display changed")
+		}
+		return nil
+	}
+	bounds := monitor.Bounds
+	hm, _, _ := monitorFromRect.Call(uintptr(unsafe.Pointer(&bounds)), monitorDefaultToNull)
+	if hm == 0 {
+		return fmt.Errorf("virtual display is no longer active")
+	}
+	info := monitorInfo{Size: uint32(unsafe.Sizeof(monitorInfo{}))}
+	ok, _, _ := getMonitorInfo.Call(hm, uintptr(unsafe.Pointer(&info)))
+	if ok == 0 {
+		return fmt.Errorf("virtual display metadata unavailable")
+	}
+	if !strings.EqualFold(syscall.UTF16ToString(info.Device[:]), monitor.Device) ||
+		info.Flags&1 != 0 ||
+		info.Bounds != monitor.Bounds ||
+		(checkWorkArea && info.WorkArea != monitor.WorkArea) {
+		return fmt.Errorf("virtual display changed")
+	}
+	return nil
+}
+
+func isWindowCloaked(window uintptr) bool {
+	if dwmGetWindowAttribute.Find() != nil {
+		return false
+	}
+	var cloaked uint32
+	hr, _, _ := dwmGetWindowAttribute.Call(window, dwmwaCloaked, uintptr(unsafe.Pointer(&cloaked)), unsafe.Sizeof(cloaked))
+	return hr == 0 && cloaked != 0
+}
+
+func visibleFrameBounds(window uintptr, fallback Rect) Rect {
+	if dwmGetWindowAttribute.Find() != nil {
+		return fallback
+	}
+	var frame Rect
+	hr, _, _ := dwmGetWindowAttribute.Call(window, dwmwaExtendedFrameBounds, uintptr(unsafe.Pointer(&frame)), unsafe.Sizeof(frame))
+	if hr == 0 && frame.valid() {
+		return frame
+	}
+	return fallback
+}
+
 func Move(monitor Monitor, pid uint32, index int) error {
 	enumWindowsOnce.Do(func() {
 		enumWindowsCallback = syscall.NewCallback(func(window, data uintptr) uintptr {
@@ -121,7 +181,7 @@ func Move(monitor Monitor, pid uint32, index int) error {
 			}
 			visible, _, _ := isWindowVisible.Call(window)
 			minimized, _, _ := isIconic.Call(window)
-			if visible != 0 && minimized == 0 {
+			if visible != 0 && minimized == 0 && !isWindowCloaked(window) {
 				enumWindowsResult = append(enumWindowsResult, window)
 			}
 			return 1
@@ -149,26 +209,30 @@ func Move(monitor Monitor, pid uint32, index int) error {
 	if ok == 0 {
 		return fmt.Errorf("read window bounds: %w", err)
 	}
-	width, height := original.Width(), original.Height()
+	// Align using DWM extended frame bounds so invisible Windows 10/11 resize borders don't reject or skew centering.
+	visible := visibleFrameBounds(window, original)
+	width, height := visible.Width(), visible.Height()
 	area := monitor.WorkArea
 	if width <= 0 || height <= 0 || width > area.Width() || height > area.Height() {
 		return fmt.Errorf("resize the window to fit the selected display")
 	}
-	x := area.Left + (area.Width()-width)/2
-	y := area.Top + (area.Height()-height)/2
-	current, monitorErr := Virtual(monitor.Device)
-	if monitorErr != nil || current.Bounds != monitor.Bounds || current.WorkArea != area {
+	padLeft := visible.Left - original.Left
+	padTop := visible.Top - original.Top
+	x := area.Left + (area.Width()-width)/2 - padLeft
+	y := area.Top + (area.Height()-height)/2 - padTop
+	if err := verifyMonitorUnchanged(monitor, true); err != nil {
 		return fmt.Errorf("virtual display changed before moving the window")
 	}
 	const flags = 0x1 | 0x4 | 0x10 // NOSIZE | NOZORDER | NOACTIVATE
-	ok, _, err = setWindowPos.Call(window, 0, uintptr(x), uintptr(y), 0, 0, flags)
+	ok, _, err = setWindowPos.Call(window, 0, uintptr(uint32(x)), uintptr(uint32(y)), 0, 0, flags)
 	if ok == 0 {
 		return fmt.Errorf("move window: %w", err)
 	}
-	var moved Rect
-	ok, _, _ = getWindowRect.Call(window, uintptr(unsafe.Pointer(&moved)))
+	var movedOuter Rect
+	ok, _, _ = getWindowRect.Call(window, uintptr(unsafe.Pointer(&movedOuter)))
+	moved := visibleFrameBounds(window, movedOuter)
 	if ok == 0 || moved.Left < area.Left || moved.Right > area.Right || moved.Top < area.Top || moved.Bottom > area.Bottom {
-		setWindowPos.Call(window, 0, uintptr(original.Left), uintptr(original.Top), 0, 0, flags)
+		_, _, _ = setWindowPos.Call(window, 0, uintptr(uint32(original.Left)), uintptr(uint32(original.Top)), 0, 0, flags)
 		return fmt.Errorf("window did not move fully inside the virtual display")
 	}
 	return nil

@@ -122,19 +122,17 @@ Connect a non-primary Virtual Display Driver output before capture or move.`)
 				if err != nil {
 					return nil, err
 				}
-				if err := winmonitor.Screenshot(monitor, path); err != nil {
-					return nil, err
-				}
-				sha, bytesCount, err := mcp.ComputeFileSHA256(path)
+				res, err := winmonitor.Capture(monitor, path)
 				if err != nil {
 					return nil, err
 				}
 				return map[string]any{
-					"path":   path,
-					"sha256": sha,
-					"bytes":  bytesCount,
-					"width":  monitor.Bounds.Width(),
-					"height": monitor.Bounds.Height(),
+					"path":             res.Path,
+					"sha256":           res.SHA256,
+					"bytes":            res.Bytes,
+					"width":            res.Width,
+					"height":           res.Height,
+					"nonUniformPixels": res.NonUniformPixels,
 				}, nil
 			},
 		})

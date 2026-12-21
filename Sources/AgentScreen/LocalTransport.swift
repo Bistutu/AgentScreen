@@ -187,7 +187,7 @@ final class LocalServer: @unchecked Sendable {
         guard locked >= 0 else { throw socketError("Open the AgentScreen service lock") }
         guard flock(locked, LOCK_EX | LOCK_NB) == 0 else {
             Darwin.close(locked)
-            throw DisplayFailure(.busy, "A AgentScreen service is already running.")
+            throw DisplayFailure(.busy, "An AgentScreen service is already running.")
         }
         let fd = socket(AF_UNIX, SOCK_STREAM, 0)
         guard fd >= 0 else {
@@ -264,7 +264,16 @@ final class LocalServer: @unchecked Sendable {
     private func respond(_ fd: Int32, _ response: DisplayResponse) {
         defer { finish(fd) }
         guard let data = try? DisplayJSON.encode(response) else { return }
-        try? Wire.write(fd, data: data, limit: Wire.responseLimit)
+        if data.count <= Wire.responseLimit {
+            try? Wire.write(fd, data: data, limit: Wire.responseLimit)
+        } else {
+            let tooLarge = DisplayResponse(
+                error: DisplayFailure(.transport, "The AgentScreen reply exceeded its size limit.")
+            )
+            if let fallback = try? DisplayJSON.encode(tooLarge) {
+                try? Wire.write(fd, data: fallback, limit: Wire.responseLimit)
+            }
+        }
     }
 
     private func finish(_ fd: Int32) {

@@ -1,6 +1,9 @@
 import AppKit
 import CoreMedia
+import CoreVideo
+import Dispatch
 import DisplayCore
+import Foundation
 import QuartzCore
 import ScreenCaptureKit
 import SwiftUI
@@ -204,6 +207,8 @@ final class PreviewController: NSObject, ObservableObject, NSWindowDelegate {
 
     private func discardFrames() {
         frames?.invalidate()
+        frames?.surface = nil
+        frames?.onFailure = nil
         frames = nil
     }
 
@@ -233,6 +238,7 @@ final class PreviewController: NSObject, ObservableObject, NSWindowDelegate {
         output.surface = surface
         output.onFailure = { [weak self, weak output] failure in
             guard let self, let output, self.frames === output else { return }
+            ScreenCapture.invalidateDisplay(self.session.displayID)
             self.discardFrames()
             self.appliedProfile = nil
             self.stream = nil
@@ -245,9 +251,19 @@ final class PreviewController: NSObject, ObservableObject, NSWindowDelegate {
         #if DEBUG
         streamPhase = "starting"
         #endif
-        try await stream.startCapture()
+        do {
+            try await stream.startCapture()
+        } catch {
+            output.invalidate()
+            output.surface = nil
+            output.onFailure = nil
+            ScreenCapture.invalidateDisplay(session.displayID)
+            throw error
+        }
         if Task.isCancelled {
             output.invalidate()
+            output.surface = nil
+            output.onFailure = nil
             try? await stream.stopCapture()
             throw CancellationError()
         }
@@ -284,8 +300,9 @@ private struct CaptureProfile: Equatable {
         settings.width = width
         settings.height = height
         settings.pixelFormat = kCVPixelFormatType_32BGRA
+        settings.colorSpaceName = CGColorSpace.sRGB
         settings.minimumFrameInterval = CMTime(value: 1, timescale: Int32(fps))
-        settings.queueDepth = 3
+        settings.queueDepth = 2
         settings.showsCursor = false
         return settings
     }
@@ -394,13 +411,32 @@ private final class PreviewFrames: NSObject, SCStreamOutput, SCStreamDelegate, @
     private let lock = NSLock()
     private var active = true
     private var newest: CVPixelBuffer?
-    private var deliveryQueued = false
+    private let deliverySource: DispatchSourceUserDataOr
     #if DEBUG
     private var received = 0
     private var coalesced = 0
     var receivedCount: Int { lock.withLock { received } }
     var coalescedCount: Int { lock.withLock { coalesced } }
     #endif
+
+    override init() {
+        let source = DispatchSource.makeUserDataOrSource(queue: .main)
+        self.deliverySource = source
+        super.init()
+        source.setEventHandler { [weak self] in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                self.deliver()
+            }
+        }
+        source.resume()
+    }
+
+    deinit {
+        if !deliverySource.isCancelled {
+            deliverySource.cancel()
+        }
+    }
 
     func stream(_ stream: SCStream, didOutputSampleBuffer sampleBuffer: CMSampleBuffer, of type: SCStreamOutputType) {
         guard type == .screen, let pixels = sampleBuffer.imageBuffer,
@@ -414,32 +450,40 @@ private final class PreviewFrames: NSObject, SCStreamOutput, SCStreamDelegate, @
         if newest != nil { coalesced += 1 }
         #endif
         newest = pixels
-        let needsDelivery = !deliveryQueued
-        deliveryQueued = true
+        deliverySource.or(data: 1)
         lock.unlock()
-        if needsDelivery {
-            Task { @MainActor [weak self] in self?.deliver() }
-        }
     }
 
     func stream(_ stream: SCStream, didStopWithError error: Error) {
         let failure = DisplayFailure(.captureFailed, error.localizedDescription)
-        Task { @MainActor [weak self] in self?.onFailure?(failure) }
+        DispatchQueue.main.async { [weak self] in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                self.onFailure?(failure)
+            }
+        }
     }
 
     func invalidate() {
         lock.lock()
+        let wasActive = active
         active = false
         newest = nil
         lock.unlock()
+        if wasActive {
+            deliverySource.cancel()
+        }
     }
 
     @MainActor private func deliver() {
         lock.lock()
-        let pixels = newest
+        guard active, let pixels = newest else {
+            newest = nil
+            lock.unlock()
+            return
+        }
         newest = nil
-        deliveryQueued = false
         lock.unlock()
-        if let pixels { surface?.show(pixels) }
+        surface?.show(pixels)
     }
 }
