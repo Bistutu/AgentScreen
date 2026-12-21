@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -107,11 +108,12 @@ func TestJournal1000ArtifactsCompactAndTruncatedReplay(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { _ = j.Close() })
 	info, err := os.Lstat(j.Path())
 	if err != nil {
 		t.Fatal(err)
 	}
-	if info.Mode().Perm() != 0o600 {
+	if runtime.GOOS != "windows" && info.Mode().Perm() != 0o600 {
 		t.Fatalf("journal mode = %o, want 0600", info.Mode().Perm())
 	}
 
@@ -170,6 +172,7 @@ func TestJournal1000ArtifactsCompactAndTruncatedReplay(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { _ = cj.Close() })
 	for i := 0; i < 5; i++ {
 		if err := cj.Append(Artifact{Kind: "screenshot", Path: "a.png", SHA256: fakeSHA, Bytes: 10}); err != nil {
 			t.Fatal(err)
