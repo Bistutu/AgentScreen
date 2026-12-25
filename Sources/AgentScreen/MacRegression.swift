@@ -34,7 +34,7 @@ enum MacRegression {
         try check(model.sessions?.isEmpty == true, "Dashboard did not load the empty state")
 
         fputs("Native QA: dashboard service connected (pid=\(getpid()))\n", stderr)
-        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 840, height: 465),
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1020, height: 640),
                               styleMask: [.titled, .closable, .miniaturizable, .resizable],
                               backing: .buffered, defer: false)
         fputs("Native QA: dashboard window allocated\n", stderr)
@@ -45,27 +45,30 @@ enum MacRegression {
         fputs("Native QA: dashboard attached\n", stderr)
         position(window, on: stageScreen)
         window.orderFrontRegardless()
-        defer { window.close() }
+        defer {
+            model.streamHub.stopAll()
+            window.contentView = nil
+            window.close()
+        }
         try await Task.sleep(for: .milliseconds(400))
         fputs("Native QA: capturing empty dashboard\n", stderr)
         try snapshot(window, at: output.appendingPathComponent("dashboard-empty.png"))
 
         fputs("Native QA: creating test displays\n", stderr)
         let testSize = try PixelSize(parsing: ProcessInfo.processInfo.environment["AGENTSCREEN_QA_PREVIEW_SIZE"] ?? "1920x1080")
-        try await model.create(name: "Browser QA", size: testSize)
         var testError: Error?
         var testedMove = false
         var testedMinimize = false
+        var defaultStageAutoStarted = false
+        var stageSwitchVerified = false
+        var dashboardHideStoppedCapture = false
         var samples: [[String: Any]] = []
         var captureSize: PixelSize?
         var streamStarts = 0
         do {
-            try await model.create(name: "Portrait", size: PixelSize(width: 1080, height: 1920))
-            try check(model.sessions?.count == 2, "Dashboard did not show both displays")
-            guard let session = model.sessions?.first else { throw failure("No display to preview") }
-            try await Task.sleep(for: .milliseconds(400))
-            fputs("Native QA: capturing populated dashboard\n", stderr)
-            try snapshot(window, at: output.appendingPathComponent("dashboard.png"))
+            let session = try await model.create(name: "Browser QA", size: testSize)
+            try check(model.selectedSessionID == session.id, "Creating a display did not select it automatically")
+            try check(model.sessions?.count == 1, "Dashboard did not show the created display")
 
             let testScreen = try await screen(session.displayID)
             let fixture = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 700, height: 340),
@@ -77,7 +80,63 @@ enum MacRegression {
             position(fixture, on: testScreen)
             fixture.orderFrontRegardless()
             defer { fixture.close() }
-            if let portrait = model.sessions?.last, let portraitBounds = portrait.bounds {
+            var progress = 0
+            let pulse = Timer.scheduledTimer(withTimeInterval: 1 / 60, repeats: true) { _ in
+                MainActor.assumeIsolated {
+                    progress = (progress + 2) % 100
+                    animation.progress = Double(progress) / 100
+                    animation.needsDisplay = true
+                }
+            }
+            defer { pulse.invalidate() }
+
+            fputs("Native QA: verifying default-live embedded stage\n", stderr)
+            do {
+                try await until("Default-live embedded stage did not auto-start") {
+                    model.stageHasStream && model.stagePresentedSize != nil
+                }
+            } catch {
+                throw failure("\(error.localizedDescription). \(stageStateDescription(model))")
+            }
+            defaultStageAutoStarted = true
+
+            let portrait = try await model.create(name: "Portrait", size: PixelSize(width: 1080, height: 1920))
+            try check(model.sessions?.count == 2, "Dashboard did not show both displays")
+            try check(model.selectedSessionID == portrait.id, "Creating a second display did not select it automatically")
+            fputs("Native QA: verifying stage switch to portrait display\n", stderr)
+            do {
+                try await until("Embedded stage did not present a portrait frame") {
+                    model.stageHasStream && model.stagePresentedSize.map { $0.height > $0.width } == true
+                }
+            } catch {
+                throw failure("\(error.localizedDescription). \(stageStateDescription(model))")
+            }
+
+            fputs("Native QA: verifying stage switch back to Browser QA\n", stderr)
+            let expectedStageSize = DisplayUXMath.captureDimensions(
+                sourceWidth: testSize.width,
+                sourceHeight: testSize.height,
+                maxEdge: model.stageSinkConfig.maxEdge
+            )
+            model.selectedSessionID = session.id
+            do {
+                try await until("Embedded stage did not switch back to Browser QA") {
+                    guard model.stageHasStream, let presented = model.stagePresentedSize else { return false }
+                    let orientationMatches = testSize.isPortrait
+                        ? presented.height > presented.width
+                        : presented.width >= presented.height
+                    return orientationMatches && presented == expectedStageSize
+                }
+            } catch {
+                throw failure("\(error.localizedDescription). \(stageStateDescription(model))")
+            }
+            stageSwitchVerified = true
+
+            try await Task.sleep(for: .milliseconds(250))
+            fputs("Native QA: capturing populated dashboard\n", stderr)
+            try snapshot(window, at: output.appendingPathComponent("dashboard.png"))
+
+            if let portraitBounds = (model.sessions?.first(where: { $0.id == portrait.id }) ?? portrait).bounds {
                 let status = try await Dashboard.call(DisplayRequest(.doctor)).doctor
                 if status?.accessibilityGranted == true {
                     var request = DisplayRequest(.move)
@@ -94,15 +153,42 @@ enum MacRegression {
                     testedMove = true
                 }
             }
-            var progress = 0
-            let pulse = Timer.scheduledTimer(withTimeInterval: 1 / 60, repeats: true) { _ in
-                MainActor.assumeIsolated {
-                    progress = (progress + 2) % 100
-                    animation.progress = Double(progress) / 100
-                    animation.needsDisplay = true
+
+            fputs("Native QA: verifying dashboard hide pauses all embedded streams\n", stderr)
+            window.miniaturize(nil)
+            try await Task.sleep(for: .milliseconds(450))
+            let dashboardMiniaturized = window.isMiniaturized
+            if !dashboardMiniaturized { window.orderOut(nil) }
+            do {
+                try await until("Dashboard continued capturing after the window was hidden") {
+                    !model.hasAnyEmbeddedStream
                 }
+            } catch {
+                throw failure("\(error.localizedDescription). activeStreams=\(model.activeStreamCount) \(stageStateDescription(model))")
             }
-            defer { pulse.invalidate() }
+            if dashboardMiniaturized || window.isMiniaturized {
+                window.deminiaturize(nil)
+            } else {
+                window.orderFrontRegardless()
+            }
+            do {
+                try await until("Dashboard stage did not resume") {
+                    model.stageHasStream && model.stagePresentedSize != nil
+                }
+            } catch {
+                throw failure("\(error.localizedDescription). \(stageStateDescription(model))")
+            }
+            dashboardHideStoppedCapture = true
+
+            fputs("Native QA: hiding dashboard before standalone preview benchmark\n", stderr)
+            window.orderOut(nil)
+            do {
+                try await until("Dashboard streams did not stop before preview benchmark") {
+                    !model.hasAnyEmbeddedStream
+                }
+            } catch {
+                throw failure("\(error.localizedDescription). activeStreams=\(model.activeStreamCount) \(stageStateDescription(model))")
+            }
 
             fputs("Native QA: starting preview\n", stderr)
             let controller = PreviewController(session: session) { }
@@ -161,7 +247,11 @@ enum MacRegression {
                 testedMinimize = preview.isMiniaturized
                 if !testedMinimize { preview.orderOut(nil) }
                 try await until("Preview continued capturing after the window was hidden") { !controller.hasStream }
-                if testedMinimize { preview.deminiaturize(nil) } else { preview.orderFrontRegardless() }
+                if testedMinimize || preview.isMiniaturized {
+                    preview.deminiaturize(nil)
+                } else {
+                    preview.orderFrontRegardless()
+                }
                 try await until("Preview did not resume") { controller.hasStream && controller.presentedSize != nil }
                 try check(controller.streamStarts == 2, "Showing the preview again did not start a fresh capture stream")
                 preview.close()
@@ -170,6 +260,10 @@ enum MacRegression {
             streamStarts = controller.streamStarts
         } catch {
             testError = error
+        }
+        model.streamHub.stopAll()
+        if testError != nil {
+            await model.refresh(startIfNeeded: false)
         }
         for active in model.sessions ?? [] {
             try? await model.close(active)
@@ -180,6 +274,9 @@ enum MacRegression {
         let report: [String: Any] = [
             "passed": true, "previewSamples": samples, "captureStoppedOnHideAndClose": true,
             "nativeMinimizeExercised": testedMinimize, "windowMoveExercised": testedMove,
+            "defaultStageAutoStarted": defaultStageAutoStarted,
+            "stageSwitchVerified": stageSwitchVerified,
+            "dashboardHideStoppedCapture": dashboardHideStoppedCapture,
             "sourceWidth": testSize.width, "sourceHeight": testSize.height,
             "previewWidth": captureSize?.width ?? 0, "previewHeight": captureSize?.height ?? 0,
             "liveConfigurationKeptStream": true, "streamStartsIncludingResume": streamStarts,
@@ -187,6 +284,14 @@ enum MacRegression {
         ]
         try JSONSerialization.data(withJSONObject: report, options: [.prettyPrinted, .sortedKeys])
             .write(to: output.appendingPathComponent("native-ui.json"), options: .atomic)
+    }
+
+    private static func stageStateDescription(_ model: Dashboard) -> String {
+        guard let selected = model.selectedSession else {
+            return "selected=nil sessions=\(model.sessions?.count ?? -1) activeStreams=\(model.activeStreamCount)"
+        }
+        let streamInfo = model.streamHub.existingStream(for: selected.id)?.stateDescription ?? "no stream"
+        return "selected=\(selected.name)(\(selected.size.label)) activeStreams=\(model.activeStreamCount) \(streamInfo)"
     }
 
     private static func screen(_ id: CGDirectDisplayID) async throws -> NSScreen {

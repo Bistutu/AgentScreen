@@ -198,6 +198,351 @@ final class DisplayCoreTests: XCTestCase {
         XCTAssertNil(pool.acquire())
     }
 
+    func testPixelSizeFormattingAspectAndFittedWindowSize() {
+        XCTAssertEqual(PixelSize(width: 1920, height: 1080).label, "1920 × 1080")
+        XCTAssertEqual(PixelSize(width: 3840, height: 2160).label, "3840 × 2160")
+        XCTAssertEqual(PixelSize(width: 1080, height: 1920).label, "1080 × 1920")
+        XCTAssertFalse(PixelSize(width: 1920, height: 1080).label.contains(","))
+
+        XCTAssertEqual(PixelSize(width: 1920, height: 1080).aspectRatio, 16.0 / 9.0, accuracy: 0.0001)
+        XCTAssertEqual(PixelSize(width: 1080, height: 1920).aspectRatio, 9.0 / 16.0, accuracy: 0.0001)
+        XCTAssertEqual(PixelSize(width: 1080, height: 1080).aspectRatio, 1.0, accuracy: 0.0001)
+        XCTAssertEqual(PixelSize(width: 1920, height: 0).aspectRatio, 16.0 / 9.0, accuracy: 0.0001)
+
+        XCTAssertFalse(PixelSize(width: 1920, height: 1080).isPortrait)
+        XCTAssertFalse(PixelSize(width: 1080, height: 1080).isPortrait)
+        XCTAssertTrue(PixelSize(width: 1080, height: 1920).isPortrait)
+
+        let landscape = PixelSize(width: 1920, height: 1080).fittedWindowSize()
+        XCTAssertEqual(landscape.width, 780)
+        XCTAssertEqual(landscape.height, 479)
+
+        let portrait = PixelSize(width: 1080, height: 1920).fittedWindowSize()
+        XCTAssertEqual(portrait.width, 360)
+        XCTAssertEqual(portrait.height, 640)
+
+        let square = PixelSize(width: 1080, height: 1080).fittedWindowSize()
+        XCTAssertEqual(square.width, 600)
+        XCTAssertEqual(square.height, 640)
+
+        let ultrawide = PixelSize(width: 3840, height: 640).fittedWindowSize()
+        XCTAssertEqual(ultrawide.width, 780)
+        XCTAssertEqual(ultrawide.height, 280)
+
+        let custom = PixelSize(width: 1080, height: 1920).fittedWindowSize(
+            maxWidth: 780, maxHeight: 640, minWidth: 300, minHeight: 240, chromeHeight: 40
+        )
+        XCTAssertEqual(custom.width, 338)
+        XCTAssertEqual(custom.height, 640)
+
+        let degenerate = PixelSize(width: 0, height: 0).fittedWindowSize()
+        XCTAssertEqual(degenerate.width, 780)
+        XCTAssertEqual(degenerate.height, 479)
+    }
+
+    func testCaptureDimensionsScalingEvennessAndNativePassthrough() {
+        XCTAssertEqual(
+            DisplayUXMath.captureDimensions(sourceWidth: 1920, sourceHeight: 1080, maxEdge: 1600),
+            PixelSize(width: 1600, height: 900)
+        )
+        XCTAssertEqual(
+            DisplayUXMath.captureDimensions(sourceWidth: 1920, sourceHeight: 1080, maxEdge: 360),
+            PixelSize(width: 360, height: 202)
+        )
+        XCTAssertEqual(
+            DisplayUXMath.captureDimensions(sourceWidth: 1080, sourceHeight: 1920, maxEdge: 360),
+            PixelSize(width: 202, height: 360)
+        )
+        XCTAssertEqual(
+            DisplayUXMath.captureDimensions(sourceWidth: 2560, sourceHeight: 1440, maxEdge: 960),
+            PixelSize(width: 960, height: 540)
+        )
+        XCTAssertEqual(
+            DisplayUXMath.captureDimensions(sourceWidth: 3840, sourceHeight: 2160, maxEdge: 1600),
+            PixelSize(width: 1600, height: 900)
+        )
+
+        // Native passthrough when maxEdge is nil or source fits within maxEdge.
+        XCTAssertEqual(
+            DisplayUXMath.captureDimensions(sourceWidth: 3840, sourceHeight: 2160, maxEdge: nil),
+            PixelSize(width: 3840, height: 2160)
+        )
+        XCTAssertEqual(
+            DisplayUXMath.captureDimensions(sourceWidth: 1280, sourceHeight: 720, maxEdge: 1600),
+            PixelSize(width: 1280, height: 720)
+        )
+        XCTAssertEqual(
+            DisplayUXMath.captureDimensions(sourceWidth: 1600, sourceHeight: 900, maxEdge: 1600),
+            PixelSize(width: 1600, height: 900)
+        )
+
+        // Invalid dimensions and tiny caps produce safe, even dimensions >= 2.
+        XCTAssertEqual(
+            DisplayUXMath.captureDimensions(sourceWidth: 0, sourceHeight: 1080, maxEdge: 1600),
+            PixelSize(width: 2, height: 2)
+        )
+        XCTAssertEqual(
+            DisplayUXMath.captureDimensions(sourceWidth: 1920, sourceHeight: -10, maxEdge: 1600),
+            PixelSize(width: 2, height: 2)
+        )
+        XCTAssertEqual(
+            DisplayUXMath.captureDimensions(sourceWidth: 1920, sourceHeight: 1080, maxEdge: 0),
+            PixelSize(width: 2, height: 2)
+        )
+
+        let oddScaled = DisplayUXMath.captureDimensions(sourceWidth: 1441, sourceHeight: 901, maxEdge: 511)
+        XCTAssertEqual(oddScaled.width % 2, 0)
+        XCTAssertEqual(oddScaled.height % 2, 0)
+        XCTAssertGreaterThanOrEqual(oddScaled.width, 2)
+        XCTAssertGreaterThanOrEqual(oddScaled.height, 2)
+    }
+
+    func testExtendedTTLAdditiveBehaviorAndClamping() {
+        let now = Date(timeIntervalSince1970: 1_000_000)
+        XCTAssertEqual(DisplayUXMath.extendedTTL(currentExpiresAt: nil, now: now, adding: 1800), 1800)
+        XCTAssertEqual(
+            DisplayUXMath.extendedTTL(currentExpiresAt: now.addingTimeInterval(600), now: now, adding: 1800),
+            2400
+        )
+        XCTAssertEqual(
+            DisplayUXMath.extendedTTL(currentExpiresAt: now.addingTimeInterval(600.1), now: now, adding: 1800),
+            2401
+        )
+        XCTAssertEqual(
+            DisplayUXMath.extendedTTL(currentExpiresAt: now.addingTimeInterval(-120), now: now, adding: 1800),
+            1800
+        )
+        XCTAssertEqual(
+            DisplayUXMath.extendedTTL(currentExpiresAt: now.addingTimeInterval(3600), now: now, adding: 1800),
+            5400
+        )
+        XCTAssertEqual(
+            DisplayUXMath.extendedTTL(currentExpiresAt: now.addingTimeInterval(86_000), now: now, adding: 1800),
+            DisplayRegistry.maximumTTL
+        )
+        XCTAssertEqual(
+            DisplayUXMath.extendedTTL(currentExpiresAt: Date.distantFuture, now: now, adding: 1800),
+            DisplayRegistry.maximumTTL
+        )
+        XCTAssertEqual(
+            DisplayUXMath.extendedTTL(currentExpiresAt: nil, now: now, adding: Int.max),
+            DisplayRegistry.maximumTTL
+        )
+        XCTAssertEqual(DisplayUXMath.extendedTTL(currentExpiresAt: nil, now: now, adding: 0), 1)
+        XCTAssertEqual(DisplayUXMath.extendedTTL(currentExpiresAt: nil, now: now, adding: -60), 1)
+    }
+
+    func testRemainingLeaseLabelFormattingWarningAndExpiration() {
+        let now = Date(timeIntervalSince1970: 1_000_000)
+
+        let expiredNow = DisplayUXMath.remainingLeaseLabel(expiresAt: now, now: now)
+        XCTAssertEqual(expiredNow.text, "")
+        XCTAssertTrue(expiredNow.isExpiring)
+        XCTAssertTrue(expiredNow.isWarning)
+
+        let expiredPast = DisplayUXMath.remainingLeaseLabel(expiresAt: now.addingTimeInterval(-15), now: now)
+        XCTAssertEqual(expiredPast.text, "")
+        XCTAssertTrue(expiredPast.isExpiring)
+        XCTAssertTrue(expiredPast.isWarning)
+
+        let subSecond = DisplayUXMath.remainingLeaseLabel(expiresAt: now.addingTimeInterval(0.2), now: now)
+        XCTAssertEqual(subSecond.text, "0:01")
+        XCTAssertFalse(subSecond.isExpiring)
+        XCTAssertTrue(subSecond.isWarning)
+
+        let seconds = DisplayUXMath.remainingLeaseLabel(expiresAt: now.addingTimeInterval(45), now: now)
+        XCTAssertEqual(seconds.text, "0:45")
+        XCTAssertFalse(seconds.isExpiring)
+        XCTAssertTrue(seconds.isWarning)
+
+        let underWarning = DisplayUXMath.remainingLeaseLabel(expiresAt: now.addingTimeInterval(299), now: now)
+        XCTAssertEqual(underWarning.text, "4:59")
+        XCTAssertFalse(underWarning.isExpiring)
+        XCTAssertTrue(underWarning.isWarning)
+
+        let atFiveMinutes = DisplayUXMath.remainingLeaseLabel(expiresAt: now.addingTimeInterval(300), now: now)
+        XCTAssertEqual(atFiveMinutes.text, "5:00")
+        XCTAssertFalse(atFiveMinutes.isExpiring)
+        XCTAssertFalse(atFiveMinutes.isWarning)
+
+        let minutes = DisplayUXMath.remainingLeaseLabel(expiresAt: now.addingTimeInterval(872), now: now)
+        XCTAssertEqual(minutes.text, "14:32")
+        XCTAssertFalse(minutes.isExpiring)
+        XCTAssertFalse(minutes.isWarning)
+
+        let almostHour = DisplayUXMath.remainingLeaseLabel(expiresAt: now.addingTimeInterval(3599), now: now)
+        XCTAssertEqual(almostHour.text, "59:59")
+        XCTAssertFalse(almostHour.isExpiring)
+        XCTAssertFalse(almostHour.isWarning)
+
+        let oneHour = DisplayUXMath.remainingLeaseLabel(expiresAt: now.addingTimeInterval(3600), now: now)
+        XCTAssertEqual(oneHour.text, "1:00:00")
+        XCTAssertFalse(oneHour.isExpiring)
+        XCTAssertFalse(oneHour.isWarning)
+
+        let overHour = DisplayUXMath.remainingLeaseLabel(expiresAt: now.addingTimeInterval(3665), now: now)
+        XCTAssertEqual(overHour.text, "1:01:05")
+        XCTAssertFalse(overHour.isExpiring)
+        XCTAssertFalse(overHour.isWarning)
+    }
+
+    func testSanitizedFilename() {
+        XCTAssertEqual(DisplayUXMath.sanitizedFilename("Browser QA"), "Browser QA")
+        XCTAssertEqual(DisplayUXMath.sanitizedFilename("QA/Stage:1\\Test"), "QA-Stage-1-Test")
+        XCTAssertEqual(DisplayUXMath.sanitizedFilename("Line1\nLine2"), "Line1-Line2")
+        XCTAssertEqual(DisplayUXMath.sanitizedFilename("Line1\r\nLine2"), "Line1-Line2")
+        XCTAssertEqual(DisplayUXMath.sanitizedFilename("Bell\u{0007}Name"), "Bell-Name")
+        XCTAssertEqual(DisplayUXMath.sanitizedFilename("  My   Virtual   Screen  "), "My Virtual Screen")
+        XCTAssertEqual(DisplayUXMath.sanitizedFilename(".hidden"), "hidden")
+        XCTAssertEqual(DisplayUXMath.sanitizedFilename("..foo.bar.."), "foo.bar")
+        XCTAssertEqual(DisplayUXMath.sanitizedFilename(" . foo   bar . "), "foo bar")
+        XCTAssertEqual(DisplayUXMath.sanitizedFilename("屏幕 1"), "屏幕 1")
+        XCTAssertEqual(DisplayUXMath.sanitizedFilename(""), "AgentScreen")
+        XCTAssertEqual(DisplayUXMath.sanitizedFilename("   "), "AgentScreen")
+        XCTAssertEqual(DisplayUXMath.sanitizedFilename("..."), "AgentScreen")
+        XCTAssertEqual(DisplayUXMath.sanitizedFilename(" . . ", fallback: "Capture"), "Capture")
+    }
+
+    func testShouldLaunchGUI() {
+        XCTAssertTrue(DisplayUXMath.shouldLaunchGUI(arguments: []))
+        XCTAssertTrue(DisplayUXMath.shouldLaunchGUI(arguments: ["-psn_0_12345"]))
+        XCTAssertTrue(DisplayUXMath.shouldLaunchGUI(arguments: ["-AppleLanguages", "(zh-Hans)"]))
+        XCTAssertTrue(DisplayUXMath.shouldLaunchGUI(arguments: ["-NSDocumentRevisionsDebugMode", "YES"]))
+        XCTAssertTrue(DisplayUXMath.shouldLaunchGUI(arguments: [
+            "-psn_0_99", "-AppleLocale", "en_US", "-NSForceRightToLeftWritingDirection", "NO",
+        ]))
+
+        XCTAssertFalse(DisplayUXMath.shouldLaunchGUI(arguments: ["list"]))
+        XCTAssertFalse(DisplayUXMath.shouldLaunchGUI(arguments: ["create", "--size", "1920x1080"]))
+        XCTAssertFalse(DisplayUXMath.shouldLaunchGUI(arguments: ["serve"]))
+        XCTAssertFalse(DisplayUXMath.shouldLaunchGUI(arguments: ["--help"]))
+        XCTAssertFalse(DisplayUXMath.shouldLaunchGUI(arguments: ["--version"]))
+        XCTAssertFalse(DisplayUXMath.shouldLaunchGUI(arguments: ["__verify_ui", "/tmp/out"]))
+        XCTAssertFalse(DisplayUXMath.shouldLaunchGUI(arguments: ["-AppleLanguages"]))
+        XCTAssertFalse(DisplayUXMath.shouldLaunchGUI(arguments: ["-NSDocumentRevisionsDebugMode"]))
+        XCTAssertFalse(DisplayUXMath.shouldLaunchGUI(arguments: ["-psn_0_1", "list"]))
+        XCTAssertFalse(DisplayUXMath.shouldLaunchGUI(arguments: ["-AppleLanguages", "(en)", "serve"]))
+        XCTAssertFalse(DisplayUXMath.shouldLaunchGUI(arguments: ["-appleLanguages", "(en)"]))
+        XCTAssertFalse(DisplayUXMath.shouldLaunchGUI(arguments: ["-psn"]))
+    }
+
+    func testGridColumnCount() {
+        XCTAssertEqual(DisplayUXMath.gridColumnCount(displayCount: 0, containerWidth: 1400, containerHeight: 900), 1)
+        XCTAssertEqual(DisplayUXMath.gridColumnCount(displayCount: 1, containerWidth: 1400, containerHeight: 900), 1)
+
+        XCTAssertEqual(DisplayUXMath.gridColumnCount(displayCount: 2, containerWidth: 599, containerHeight: 600), 1)
+        XCTAssertEqual(DisplayUXMath.gridColumnCount(displayCount: 2, containerWidth: 600, containerHeight: 600), 2)
+        XCTAssertEqual(DisplayUXMath.gridColumnCount(displayCount: 2, containerWidth: 1200, containerHeight: 600), 2)
+
+        XCTAssertEqual(DisplayUXMath.gridColumnCount(displayCount: 3, containerWidth: 599, containerHeight: 600), 1)
+        XCTAssertEqual(DisplayUXMath.gridColumnCount(displayCount: 4, containerWidth: 600, containerHeight: 600), 2)
+        XCTAssertEqual(DisplayUXMath.gridColumnCount(displayCount: 4, containerWidth: 1200, containerHeight: 800), 2)
+
+        XCTAssertEqual(DisplayUXMath.gridColumnCount(displayCount: 5, containerWidth: 599, containerHeight: 600), 1)
+        XCTAssertEqual(DisplayUXMath.gridColumnCount(displayCount: 5, containerWidth: 600, containerHeight: 600), 2)
+        XCTAssertEqual(DisplayUXMath.gridColumnCount(displayCount: 5, containerWidth: 899, containerHeight: 600), 2)
+        XCTAssertEqual(DisplayUXMath.gridColumnCount(displayCount: 5, containerWidth: 900, containerHeight: 600), 3)
+        XCTAssertEqual(DisplayUXMath.gridColumnCount(displayCount: 6, containerWidth: 1400, containerHeight: 800), 3)
+    }
+
+    func testRelativePlacement() {
+        let primary = DisplayRect(x: 0, y: 0, width: 1920, height: 1080)
+
+        XCTAssertEqual(
+            DisplayUXMath.relativePlacement(of: DisplayRect(x: 1920, y: 0, width: 1920, height: 1080), relativeTo: primary),
+            .right
+        )
+        XCTAssertEqual(
+            DisplayUXMath.relativePlacement(of: DisplayRect(x: 1918, y: 0, width: 1920, height: 1080), relativeTo: primary),
+            .right
+        )
+        XCTAssertEqual(
+            DisplayUXMath.relativePlacement(of: DisplayRect(x: -1920, y: 0, width: 1920, height: 1080), relativeTo: primary),
+            .left
+        )
+        XCTAssertEqual(
+            DisplayUXMath.relativePlacement(of: DisplayRect(x: -1918, y: 0, width: 1920, height: 1080), relativeTo: primary),
+            .left
+        )
+        XCTAssertEqual(
+            DisplayUXMath.relativePlacement(of: DisplayRect(x: 0, y: -1080, width: 1920, height: 1080), relativeTo: primary),
+            .above
+        )
+        XCTAssertEqual(
+            DisplayUXMath.relativePlacement(of: DisplayRect(x: 0, y: -1078, width: 1920, height: 1080), relativeTo: primary),
+            .above
+        )
+        XCTAssertEqual(
+            DisplayUXMath.relativePlacement(of: DisplayRect(x: 0, y: 1080, width: 1920, height: 1080), relativeTo: primary),
+            .below
+        )
+        XCTAssertEqual(
+            DisplayUXMath.relativePlacement(of: DisplayRect(x: 0, y: 1078, width: 1920, height: 1080), relativeTo: primary),
+            .below
+        )
+
+        // Overlapping / mirrored fallback via centers.
+        XCTAssertEqual(DisplayUXMath.relativePlacement(of: primary, relativeTo: primary), .secondary)
+        XCTAssertEqual(
+            DisplayUXMath.relativePlacement(of: DisplayRect(x: 200, y: 20, width: 1920, height: 1080), relativeTo: primary),
+            .right
+        )
+        XCTAssertEqual(
+            DisplayUXMath.relativePlacement(of: DisplayRect(x: -200, y: 20, width: 1920, height: 1080), relativeTo: primary),
+            .left
+        )
+        XCTAssertEqual(
+            DisplayUXMath.relativePlacement(of: DisplayRect(x: 20, y: 200, width: 1920, height: 1080), relativeTo: primary),
+            .below
+        )
+        XCTAssertEqual(
+            DisplayUXMath.relativePlacement(of: DisplayRect(x: 20, y: -200, width: 1920, height: 1080), relativeTo: primary),
+            .above
+        )
+    }
+
+    func testNextSelectedSessionID() {
+        let offline = DisplaySession(
+            id: UUID(), name: "Offline", displayID: 1, size: hd,
+            bounds: nil, visibleBounds: nil, expiresAt: nil
+        )
+        let firstOnline = DisplaySession(
+            id: UUID(), name: "First Online", displayID: 2, size: hd,
+            bounds: DisplayRect(x: 0, y: 0, width: 1920, height: 1080),
+            visibleBounds: DisplayRect(x: 0, y: 25, width: 1920, height: 1055),
+            expiresAt: nil
+        )
+        let secondOnline = DisplaySession(
+            id: UUID(), name: "Second Online", displayID: 3, size: hd,
+            bounds: DisplayRect(x: 1920, y: 0, width: 1920, height: 1080),
+            visibleBounds: DisplayRect(x: 1920, y: 25, width: 1920, height: 1055),
+            expiresAt: nil
+        )
+        let sessions = [offline, firstOnline, secondOnline]
+
+        XCTAssertNil(DisplayUXMath.nextSelectedSessionID(current: firstOnline.id, sessions: [], preferred: secondOnline.id))
+        XCTAssertEqual(
+            DisplayUXMath.nextSelectedSessionID(current: firstOnline.id, sessions: sessions, preferred: secondOnline.id),
+            secondOnline.id
+        )
+        XCTAssertEqual(
+            DisplayUXMath.nextSelectedSessionID(current: firstOnline.id, sessions: sessions, preferred: offline.id),
+            offline.id
+        )
+        XCTAssertEqual(
+            DisplayUXMath.nextSelectedSessionID(current: secondOnline.id, sessions: sessions, preferred: UUID()),
+            secondOnline.id
+        )
+        XCTAssertEqual(
+            DisplayUXMath.nextSelectedSessionID(current: UUID(), sessions: sessions, preferred: nil),
+            firstOnline.id
+        )
+        XCTAssertEqual(
+            DisplayUXMath.nextSelectedSessionID(current: nil, sessions: [offline]),
+            offline.id
+        )
+    }
+
     private func expect(_ code: DisplayFailure.Code, _ block: () async throws -> Void) async {
         do {
             try await block()
