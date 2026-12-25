@@ -685,7 +685,7 @@ class VisibilityTrackingView: NSView {
         }
     }
 
-    nonisolated @objc private func handleWorkspaceWillSleep(_ notification: Notification) {
+    @objc nonisolated private func handleWorkspaceWillSleep(_ notification: Notification) {
         Task { @MainActor [weak self] in
             guard let self, !self.isTornDown else { return }
             self.systemSleeping = true
@@ -693,7 +693,7 @@ class VisibilityTrackingView: NSView {
         }
     }
 
-    nonisolated @objc private func handleWorkspaceDidWake(_ notification: Notification) {
+    @objc nonisolated private func handleWorkspaceDidWake(_ notification: Notification) {
         Task { @MainActor [weak self] in
             guard let self, !self.isTornDown else { return }
             self.systemSleeping = false
