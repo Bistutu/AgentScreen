@@ -34,7 +34,7 @@ public enum AgentScreenCommand {
            !bundleVersion.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             return bundleVersion
         }
-        return "0.2.0"
+        return "0.3.0"
     }
 
     public static func run(_ original: [String]) -> Int32 {
