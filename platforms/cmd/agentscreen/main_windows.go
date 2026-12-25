@@ -12,7 +12,7 @@ import (
 	"github.com/Bistutu/AgentScreen/platforms/internal/winmonitor"
 )
 
-var version = "0.1.0"
+var version = "0.2.0"
 
 func main() {
 	winmonitor.EnableDesktopPixels()
