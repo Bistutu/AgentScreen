@@ -32,6 +32,20 @@ public struct DashboardView: View {
             Rectangle().fill(palette.borderHairline.color).frame(height: 1)
             mainContent(palette: palette)
         }
+        .overlay(alignment: .bottom) {
+            if let toast = model.toast {
+                let stageStripClearance: CGFloat = (model.sessions?.isEmpty == false && model.layoutMode == .stage) ? 48 : 16
+                StudioToastView(
+                    text: toast.text,
+                    systemImage: toast.systemImage,
+                    isWarning: toast.isWarning
+                )
+                .id(toast.id)
+                .padding(.bottom, stageStripClearance)
+                .allowsHitTesting(false)
+                .transition(MotionTokens.floatingTransition(reduceMotion: reduceMotion, animationsEnabled: animationsEnabled))
+            }
+        }
         .frame(minWidth: StudioWindowSize.studioMin.width, minHeight: StudioWindowSize.studioMin.height)
         .background(palette.surfaceCanvas.color)
         .foregroundStyle(palette.inkPrimary.color)
@@ -220,19 +234,29 @@ private struct StudioTopBar: View {
     var body: some View {
         let palette = StudioPalette.resolved(for: colorScheme)
 
-        HStack(spacing: 10) {
-            leadingSection(palette: palette)
+        GeometryReader { geo in
+            let showSwitcher = sessionsCount >= 2
+            let leadingMaxWidth = showSwitcher
+                ? max(120, (geo.size.width / 2) - 86 - 14 - 8)
+                : max(120, geo.size.width - 28)
 
-            Spacer(minLength: 8)
+            HStack(spacing: 10) {
+                leadingSection(palette: palette)
+                    .frame(maxWidth: showSwitcher ? leadingMaxWidth : .infinity, alignment: .leading)
+                    .clipped()
 
-            if sessionsCount >= 2 {
-                layoutModeSwitcher(palette: palette)
                 Spacer(minLength: 8)
-            }
 
-            trailingSection(palette: palette)
+                trailingSection(palette: palette)
+            }
+            .padding(.horizontal, 14)
+            .frame(width: geo.size.width, height: 46)
+            .overlay(alignment: .center) {
+                if showSwitcher {
+                    layoutModeSwitcher(palette: palette)
+                }
+            }
         }
-        .padding(.horizontal, 14)
         .frame(height: 46)
         .background(palette.surfaceElevated.color)
     }
@@ -256,27 +280,47 @@ private struct StudioTopBar: View {
                 if model.layoutMode == .stage, let selected = model.selectedSession {
                     if sessions.count >= 2 {
                         displaySwitcherMenu(sessions: sessions, selected: selected, palette: palette)
-                    } else {
-                        LiveSignalDot(tone: selected.online ? .live : .warning, pulsing: selected.online, size: 6)
-                        Text(verbatim: selected.name)
-                            .font(StudioTypography.bodySemibold)
-                            .foregroundStyle(palette.inkPrimary.color)
-                            .lineLimit(1)
-                            .truncationMode(.tail)
                             .layoutPriority(1)
+                    } else {
+                        HStack(spacing: 7) {
+                            LiveSignalDot(tone: selected.online ? .live : .warning, pulsing: selected.online, size: 6)
+                            Text(verbatim: selected.name)
+                                .font(StudioTypography.bodySemibold)
+                                .foregroundStyle(palette.inkPrimary.color)
+                                .lineLimit(1)
+                                .truncationMode(.tail)
+                        }
+                        .layoutPriority(1)
                     }
 
-                    Text(verbatim: selected.size.label)
-                        .studioMetricStyle()
-                        .foregroundStyle(palette.inkSecondary.color)
-                        .lineLimit(1)
+                    ViewThatFits(in: .horizontal) {
+                        HStack(spacing: 8) {
+                            Text(verbatim: selected.size.label)
+                                .studioMetricStyle()
+                                .foregroundStyle(palette.inkSecondary.color)
+                                .lineLimit(1)
+                                .fixedSize()
 
-                    if selected.isHiDPI {
-                        StudioMonoChip(ui("HiDPI", language: language), tone: .accent)
-                    }
+                            if selected.isHiDPI {
+                                StudioMonoChip(ui("HiDPI", language: language), tone: .accent)
+                            }
 
-                    if !selected.online {
-                        StudioMonoChip(ui("Offline", language: language), tone: .warning)
+                            if !selected.online {
+                                StudioMonoChip(ui("Offline", language: language), tone: .warning)
+                            }
+                        }
+                        HStack(spacing: 6) {
+                            if !selected.online {
+                                StudioMonoChip(ui("Offline", language: language), tone: .warning)
+                            } else {
+                                Text(verbatim: selected.size.label)
+                                    .studioMetricStyle()
+                                    .foregroundStyle(palette.inkSecondary.color)
+                                    .lineLimit(1)
+                                    .fixedSize()
+                            }
+                        }
+                        EmptyView()
                     }
                 } else {
                     AgentScreenMark(size: 22)
@@ -284,6 +328,8 @@ private struct StudioTopBar: View {
                         .font(StudioTypography.bodySemibold)
                         .foregroundStyle(palette.inkPrimary.color)
                         .lineLimit(1)
+                        .monospacedDigit()
+                        .layoutPriority(1)
                 }
             } else {
                 AgentScreenMark(size: 24)
@@ -299,22 +345,30 @@ private struct StudioTopBar: View {
                 } label: {
                     StudioMonoChip(ui("Simulated", language: language), tone: .accent)
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(StudioTactileButtonStyle(pressScale: 0.96))
             }
 
             if let backgroundFailure = model.backgroundFailure {
                 Button {
                     Task { await model.reconnect() }
                 } label: {
-                    StudioStatusBadge(
-                        label: ui("Reconnect", language: language),
-                        tone: .warning,
-                        iconName: "exclamationmark.triangle.fill"
-                    )
+                    ViewThatFits(in: .horizontal) {
+                        StudioStatusBadge(
+                            label: ui("Reconnect", language: language),
+                            tone: .warning,
+                            iconName: "exclamationmark.triangle.fill"
+                        )
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .font(.system(size: 10.5, weight: .semibold))
+                            .foregroundStyle(palette.statusWarning.color)
+                            .frame(width: 22, height: 22)
+                            .background(palette.statusWarningSoft.color, in: Circle())
+                    }
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(StudioTactileButtonStyle(pressScale: 0.96))
                 .fixedSize()
                 .help(backgroundFailure.message)
+                .accessibilityLabel(ui("Reconnect", language: language))
             }
         }
     }
@@ -343,6 +397,7 @@ private struct StudioTopBar: View {
         .overlay(
             RoundedRectangle(cornerRadius: StudioRadius.chip, style: .continuous)
                 .strokeBorder(palette.borderHairline.color, lineWidth: 1)
+                .allowsHitTesting(false)
         )
 
         if !animationsEnabled {
@@ -377,8 +432,13 @@ private struct StudioTopBar: View {
         }
         .padding(2.5)
         .background(palette.surfaceSubtle.color, in: Capsule(style: .continuous))
-        .overlay(Capsule(style: .continuous).strokeBorder(palette.borderHairline.color, lineWidth: 1))
+        .overlay(
+            Capsule(style: .continuous)
+                .strokeBorder(palette.borderHairline.color, lineWidth: 1)
+                .allowsHitTesting(false)
+        )
         .fixedSize()
+        .accessibilityElement(children: .contain)
     }
 
     private func modeButton(
@@ -410,8 +470,10 @@ private struct StudioTopBar: View {
                         .matchedGeometryEffect(id: "layout-mode", in: layoutNamespace)
                 }
             }
+            .contentShape(Capsule(style: .continuous))
         }
-        .buttonStyle(.plain)
+        .buttonStyle(StudioTactileButtonStyle(pressScale: 0.97))
+        .accessibilityAddTraits(active ? [.isButton, .isSelected] : .isButton)
     }
 
     private func trailingSection(palette: StudioPalette) -> some View {
@@ -498,6 +560,7 @@ private struct StudioTopBar: View {
 
 private struct HoverToolbarButton: View {
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.agentScreenAnimationsEnabled) private var animationsEnabled
     let systemImage: String
     var highlighted: Bool = false
     var accentTint: Bool = false
@@ -519,10 +582,13 @@ private struct HoverToolbarButton: View {
                 .overlay(
                     RoundedRectangle(cornerRadius: StudioRadius.chip, style: .continuous)
                         .strokeBorder(borderColor(palette: palette), lineWidth: 1)
+                        .allowsHitTesting(false)
                 )
+                .contentShape(RoundedRectangle(cornerRadius: StudioRadius.chip, style: .continuous))
         }
-        .buttonStyle(.plain)
+        .buttonStyle(StudioTactileButtonStyle(pressScale: 0.95))
         .disabled(disabled)
+        .animation(MotionTokens.hoverAnimation(animationsEnabled: animationsEnabled), value: hovered)
         .onHover { hovered = $0 }
         .help(help)
         .accessibilityLabel(help)
@@ -531,21 +597,22 @@ private struct HoverToolbarButton: View {
     private func foregroundColor(palette: StudioPalette) -> Color {
         if disabled { return palette.inkTertiary.color.opacity(0.45) }
         if accentTint { return palette.accentInk.color }
-        return palette.inkPrimary.color
+        if highlighted || hovered { return palette.inkPrimary.color }
+        return palette.inkSecondary.color
     }
 
     private func backgroundColor(palette: StudioPalette) -> Color {
         if disabled { return .clear }
-        if accentTint { return palette.accentSoft.color }
+        if accentTint { return palette.accentSoft.color.opacity(hovered ? 1.25 : 1.0) }
         if highlighted || hovered { return palette.surfaceSubtle.color }
         return .clear
     }
 
     private func borderColor(palette: StudioPalette) -> Color {
-        if disabled { return palette.borderHairline.color.opacity(0.6) }
+        if disabled { return .clear }
         if accentTint { return palette.accentBorder.color }
-        if hovered || highlighted { return palette.borderStrong.color }
-        return palette.borderHairline.color
+        if hovered || highlighted { return palette.borderHairline.color }
+        return .clear
     }
 }
 
@@ -565,7 +632,11 @@ private struct ScreenshotMenuButton: View {
         let label = Image(systemName: "camera")
             .font(.system(size: 12, weight: .medium))
             .frame(width: 28, height: 26)
-            .foregroundStyle(disabled ? palette.inkTertiary.color.opacity(0.45) : palette.inkPrimary.color)
+            .foregroundStyle(
+                disabled
+                    ? palette.inkTertiary.color.opacity(0.45)
+                    : (hovered ? palette.inkPrimary.color : palette.inkSecondary.color)
+            )
             .background(
                 (!disabled && hovered) ? palette.surfaceSubtle.color : .clear,
                 in: RoundedRectangle(cornerRadius: StudioRadius.chip, style: .continuous)
@@ -573,12 +644,13 @@ private struct ScreenshotMenuButton: View {
             .overlay(
                 RoundedRectangle(cornerRadius: StudioRadius.chip, style: .continuous)
                     .strokeBorder(
-                        disabled
-                            ? palette.borderHairline.color.opacity(0.6)
-                            : (hovered ? palette.borderStrong.color : palette.borderHairline.color),
+                        (!disabled && hovered) ? palette.borderHairline.color : .clear,
                         lineWidth: 1
                     )
+                    .allowsHitTesting(false)
             )
+            .contentShape(RoundedRectangle(cornerRadius: StudioRadius.chip, style: .continuous))
+            .animation(MotionTokens.hoverAnimation(animationsEnabled: animationsEnabled), value: hovered)
 
         if !animationsEnabled {
             label
@@ -990,22 +1062,25 @@ private struct DisplaySidebar: View {
                 } label: {
                     Image(systemName: "plus")
                         .font(.system(size: 11, weight: .semibold))
-                        .frame(width: 22, height: 22)
+                        .frame(width: 24, height: 24)
                         .foregroundStyle(model.canCreateDisplay ? palette.inkPrimary.color : palette.inkTertiary.color.opacity(0.5))
                         .background(
-                            (model.canCreateDisplay && addButtonHovered) ? palette.surfaceSubtle.color : palette.surfaceCanvas.color,
-                            in: RoundedRectangle(cornerRadius: 5, style: .continuous)
+                            (model.canCreateDisplay && addButtonHovered) ? palette.surfaceSubtle.color : .clear,
+                            in: RoundedRectangle(cornerRadius: 6, style: .continuous)
                         )
                         .overlay(
-                            RoundedRectangle(cornerRadius: 5, style: .continuous)
+                            RoundedRectangle(cornerRadius: 6, style: .continuous)
                                 .strokeBorder(
-                                    (model.canCreateDisplay && addButtonHovered) ? palette.borderStrong.color : palette.borderHairline.color,
+                                    (model.canCreateDisplay && addButtonHovered) ? palette.borderHairline.color : .clear,
                                     lineWidth: 1
                                 )
+                                .allowsHitTesting(false)
                         )
+                        .contentShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(StudioTactileButtonStyle(pressScale: 0.95))
                 .disabled(!model.canCreateDisplay)
+                .animation(MotionTokens.hoverAnimation(animationsEnabled: animationsEnabled), value: addButtonHovered)
                 .onHover { addButtonHovered = $0 }
                 .help(ui("New display", language: language))
                 .accessibilityLabel(ui("New display", language: language))
@@ -1063,6 +1138,7 @@ private struct SidebarDisplayTile: View {
                             .opacity(0.7)
                     }
                     LiveDisplaySurfaceView(stream: stream, config: Self.thumbnailConfig)
+                        .transaction { $0.animation = nil }
                         .allowsHitTesting(false)
                         .accessibilityLabel(ui("Live virtual display", language: language))
                 } else {
@@ -1216,6 +1292,7 @@ private struct LiveStageView: View {
 
                     if session.online && stream.issue == nil {
                         LiveDisplaySurfaceView(stream: stream, config: model.stageSinkConfig)
+                            .transaction { $0.animation = nil }
                             .accessibilityLabel(ui("Live virtual display", language: language))
                     } else if !session.online {
                         DisplayStageGlyph(size: session.size, maxWidth: 160, maxHeight: 96, isOffline: true)
@@ -1259,20 +1336,6 @@ private struct LiveStageView: View {
                         .padding(14)
                         Spacer()
                     }
-                }
-
-                if let toast = model.toast {
-                    VStack {
-                        Spacer()
-                        StudioToastView(
-                            text: toast.text,
-                            systemImage: toast.systemImage,
-                            isWarning: toast.isWarning
-                        )
-                        .padding(.bottom, 14)
-                    }
-                    .allowsHitTesting(false)
-                    .transition(MotionTokens.floatingTransition(reduceMotion: reduceMotion, animationsEnabled: animationsEnabled))
                 }
             }
             .frame(width: geo.size.width, height: geo.size.height)
@@ -1580,14 +1643,18 @@ private struct StageStatusStrip: View {
                 in: Capsule(style: .continuous)
             )
             .overlay(
-                Capsule(style: .continuous).strokeBorder(
-                    (pillHovered || showLocalStreamPopover) ? palette.borderStrong.color : palette.borderHairline.color,
-                    lineWidth: 1
-                )
+                Capsule(style: .continuous)
+                    .strokeBorder(
+                        (pillHovered || showLocalStreamPopover) ? palette.borderStrong.color : palette.borderHairline.color,
+                        lineWidth: 1
+                    )
+                    .allowsHitTesting(false)
             )
+            .contentShape(Capsule(style: .continuous))
         }
-        .buttonStyle(.plain)
+        .buttonStyle(StudioTactileButtonStyle(pressScale: 0.97))
         .fixedSize(horizontal: true, vertical: false)
+        .animation(MotionTokens.hoverAnimation(animationsEnabled: animationsEnabled), value: pillHovered)
         .onHover { pillHovered = $0 }
         .help(ui("Stream settings", language: language))
     }
@@ -1597,16 +1664,23 @@ private struct StageStatusStrip: View {
             if let expires = session.expiresAt {
                 leaseCountdown(expiresAt: expires, palette: palette)
 
-                Button(ui("+30m", language: language)) {
+                Button {
                     run { try await model.renew(session, adding: 1800) }
+                } label: {
+                    Text(ui("+30m", language: language))
+                        .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
+                        .foregroundStyle(palette.accentInk.color)
+                        .padding(.horizontal, 8)
+                        .frame(height: 22)
+                        .background(palette.accentSoft.color, in: Capsule(style: .continuous))
+                        .overlay(
+                            Capsule(style: .continuous)
+                                .strokeBorder(palette.accentBorder.color, lineWidth: 1)
+                                .allowsHitTesting(false)
+                        )
+                        .contentShape(Capsule(style: .continuous))
                 }
-                .buttonStyle(.plain)
-                .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
-                .foregroundStyle(palette.accentInk.color)
-                .padding(.horizontal, 7)
-                .padding(.vertical, 2.5)
-                .background(palette.accentSoft.color, in: Capsule(style: .continuous))
-                .overlay(Capsule(style: .continuous).strokeBorder(palette.accentBorder.color, lineWidth: 1))
+                .buttonStyle(StudioTactileButtonStyle(pressScale: 0.96))
                 .fixedSize(horizontal: true, vertical: false)
                 .help(ui("Extend 30 min", language: language))
             } else {
@@ -1718,6 +1792,7 @@ private struct StageStatusStrip: View {
 
 private struct SmallIconActionButton: View {
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.agentScreenAnimationsEnabled) private var animationsEnabled
     let systemImage: String
     var highlighted: Bool = false
     var destructiveHover: Bool = false
@@ -1739,9 +1814,11 @@ private struct SmallIconActionButton: View {
                     (!disabled && hovered) ? palette.surfaceSubtle.color : .clear,
                     in: RoundedRectangle(cornerRadius: 5, style: .continuous)
                 )
+                .contentShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
         }
-        .buttonStyle(.plain)
+        .buttonStyle(StudioTactileButtonStyle(pressScale: 0.95))
         .disabled(disabled)
+        .animation(MotionTokens.hoverAnimation(animationsEnabled: animationsEnabled), value: hovered)
         .onHover { hovered = $0 }
         .help(help)
         .accessibilityLabel(help)
@@ -1853,17 +1930,6 @@ private struct DisplayWallView: View {
                     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
                 }
             }
-
-            if let toast = model.toast {
-                StudioToastView(
-                    text: toast.text,
-                    systemImage: toast.systemImage,
-                    isWarning: toast.isWarning
-                )
-                .padding(.bottom, 14)
-                .allowsHitTesting(false)
-                .transition(MotionTokens.floatingTransition(reduceMotion: reduceMotion, animationsEnabled: animationsEnabled))
-            }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
@@ -1916,6 +1982,7 @@ private struct WallDisplayTile: View {
                     }
                     if stream.issue == nil {
                         LiveDisplaySurfaceView(stream: stream, config: wallConfig)
+                            .transaction { $0.animation = nil }
                             .allowsHitTesting(false)
                             .accessibilityLabel(ui("Live virtual display", language: language))
                     }
@@ -1991,12 +2058,22 @@ private struct WallDisplayTile: View {
                     .foregroundStyle(palette.inkPrimary.color)
                     .lineLimit(1)
                     .truncationMode(.tail)
-                Text(verbatim: session.size.label)
-                    .studioMicroMetricStyle()
-                    .foregroundStyle(palette.inkSecondary.color)
-                    .fixedSize()
-                if let expires = session.expiresAt {
-                    CompactLeaseBadge(expiresAt: expires, referenceDate: session.createdAt)
+                    .layoutPriority(1)
+                ViewThatFits(in: .horizontal) {
+                    HStack(spacing: 6) {
+                        Text(verbatim: session.size.label)
+                            .studioMicroMetricStyle()
+                            .foregroundStyle(palette.inkSecondary.color)
+                            .fixedSize()
+                        if let expires = session.expiresAt {
+                            CompactLeaseBadge(expiresAt: expires, referenceDate: session.createdAt)
+                        }
+                    }
+                    Text(verbatim: session.size.label)
+                        .studioMicroMetricStyle()
+                        .foregroundStyle(palette.inkSecondary.color)
+                        .fixedSize()
+                    EmptyView()
                 }
 
                 Spacer(minLength: 6)
@@ -2148,12 +2225,15 @@ private struct StreamSettingsPopover: View {
                                             .matchedGeometryEffect(id: "stage-fps", in: fpsNamespace)
                                     }
                                 }
+                                .contentShape(RoundedRectangle(cornerRadius: StudioRadius.chip, style: .continuous))
                         }
-                        .buttonStyle(.plain)
+                        .buttonStyle(StudioTactileButtonStyle(pressScale: 0.97))
+                        .accessibilityAddTraits(selected ? [.isButton, .isSelected] : .isButton)
                     }
                 }
                 .padding(2.5)
                 .background(RoundedRectangle(cornerRadius: StudioRadius.control, style: .continuous).fill(palette.surfaceSubtle.color))
+                .accessibilityElement(children: .contain)
                 .accessibilityLabel(ui("Preview frame rate", language: language))
             }
 
@@ -2261,6 +2341,7 @@ private struct StreamSettingsPopover: View {
 
 private struct HoverPopoverActionRow: View {
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.agentScreenAnimationsEnabled) private var animationsEnabled
     let title: String
     let systemImage: String
     var destructive: Bool = false
@@ -2292,7 +2373,8 @@ private struct HoverPopoverActionRow: View {
             )
             .contentShape(RoundedRectangle(cornerRadius: StudioRadius.chip, style: .continuous))
         }
-        .buttonStyle(.plain)
+        .buttonStyle(StudioTactileButtonStyle(pressScale: 0.98))
+        .animation(MotionTokens.hoverAnimation(animationsEnabled: animationsEnabled), value: hovered)
         .onHover { hovered = $0 }
     }
 }
@@ -2308,6 +2390,7 @@ private struct MoveWindowPopover: View {
     let run: (@escaping @MainActor () async throws -> Void) -> Void
 
     @State private var allWindows: [MovableWindow] = []
+    @State private var appIcons: [pid_t: NSImage] = [:]
     @State private var loading = true
 
     private var destination: DisplayRect? {
@@ -2497,6 +2580,7 @@ private struct MoveWindowPopover: View {
         .overlay(
             RoundedRectangle(cornerRadius: StudioRadius.control, style: .continuous)
                 .strokeBorder(palette.statusWarning.color.opacity(0.45), lineWidth: 1)
+                .allowsHitTesting(false)
         )
     }
 
@@ -2510,6 +2594,7 @@ private struct MoveWindowPopover: View {
 
         return MoveWindowRow(
             window: win,
+            appIcon: appIcons[win.pid],
             alreadyHere: alreadyHere,
             fits: fits,
             canMove: canMove
@@ -2532,6 +2617,13 @@ private struct MoveWindowPopover: View {
         let fetched = await Task.detached(priority: .userInitiated) {
             WindowInventory.listMovableWindows()
         }.value
+        var resolvedIcons: [pid_t: NSImage] = [:]
+        for pid in Set(fetched.map(\.pid)) {
+            if let icon = NSRunningApplication(processIdentifier: pid)?.icon {
+                resolvedIcons[pid] = icon
+            }
+        }
+        appIcons = resolvedIcons
         allWindows = fetched
         loading = false
     }
@@ -2540,8 +2632,10 @@ private struct MoveWindowPopover: View {
 private struct MoveWindowRow: View {
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.agentScreenLanguage) private var language
+    @Environment(\.agentScreenAnimationsEnabled) private var animationsEnabled
 
     let window: MovableWindow
+    let appIcon: NSImage?
     let alreadyHere: Bool
     let fits: Bool
     let canMove: Bool
@@ -2551,7 +2645,6 @@ private struct MoveWindowRow: View {
 
     var body: some View {
         let palette = StudioPalette.resolved(for: colorScheme)
-        let appIcon = NSRunningApplication(processIdentifier: window.pid)?.icon
 
         Button(action: onTap) {
             HStack(spacing: 8) {
@@ -2618,12 +2711,14 @@ private struct MoveWindowRow: View {
                         (canMove && hovered) ? palette.accentBorder.color : palette.borderHairline.color,
                         lineWidth: 1
                     )
+                    .allowsHitTesting(false)
             )
             .opacity(alreadyHere || fits ? 1.0 : 0.65)
             .contentShape(RoundedRectangle(cornerRadius: StudioRadius.chip + 1, style: .continuous))
         }
-        .buttonStyle(.plain)
+        .buttonStyle(StudioTactileButtonStyle(pressScale: 0.985))
         .disabled(!canMove)
+        .animation(MotionTokens.hoverAnimation(animationsEnabled: animationsEnabled), value: hovered)
         .onHover { hovered = $0 }
     }
 }
