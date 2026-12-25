@@ -120,9 +120,10 @@ func Capture(monitor Monitor, output string) (CaptureResult, error) {
 		return CaptureResult{}, fmt.Errorf("select screenshot bitmap: %w", err)
 	}
 	defer selectObject.Call(buffer, original)
-	const sourceCopy = 0x00CC0020
+	// SRCCOPY | CAPTUREBLT captures DWM-composited layered windows (Chromium, Electron, WinUI).
+	const sourceCopyCaptureBlt = 0x00CC0020 | 0x40000000
 	ok, _, err := bitBlt.Call(buffer, 0, 0, uintptr(width), uintptr(height), dc,
-		uintptr(uint32(monitor.Bounds.Left)), uintptr(uint32(monitor.Bounds.Top)), sourceCopy)
+		uintptr(uint32(monitor.Bounds.Left)), uintptr(uint32(monitor.Bounds.Top)), sourceCopyCaptureBlt)
 	if ok == 0 {
 		return CaptureResult{}, fmt.Errorf("capture the virtual display: %w", err)
 	}

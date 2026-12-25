@@ -3,40 +3,65 @@ import CoreGraphics
 import DisplayCore
 import SwiftUI
 
-struct DashboardView: View {
-    @ObservedObject var model: Dashboard
+/// Harmonized Stage-First Live Studio preserving 100% of AgentScreen's Stage/Wall/Sidebar,
+/// Move Window Here (`WindowInventory`), Stream Settings, Pop-out Preview, and Keyboard Shortcuts
+/// inside the adaptive Light/Dark Studio Monolith design & motion system.
+public struct DashboardView: View {
+    @ObservedObject public var model: Dashboard
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.agentScreenLanguage) private var language
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @State private var dismissedMismatchBanner = false
+    @Environment(\.agentScreenAnimationsEnabled) private var animationsEnabled
 
-    var body: some View {
+    @State private var dismissedMismatchBanner = false
+    @State private var shutterOpacity: Double = 0
+
+    public init(model: Dashboard) {
+        self.model = model
+    }
+
+    public var body: some View {
+        let palette = StudioPalette.resolved(for: colorScheme)
+
         VStack(alignment: .leading, spacing: 0) {
-            StudioTopBar(model: model, run: run)
-            Rectangle().fill(Palette.line.opacity(0.70)).frame(height: 1)
-            mainContent
+            StudioTopBar(
+                model: model,
+                onTriggerShutter: fireShutterFlash,
+                run: run
+            )
+            Rectangle().fill(palette.borderHairline.color).frame(height: 1)
+            mainContent(palette: palette)
         }
-        .frame(minWidth: 680, minHeight: 440)
-        .background(Palette.canvas)
-        .foregroundStyle(Palette.text)
-        .tint(Palette.mint)
+        .frame(minWidth: StudioWindowSize.studioMin.width, minHeight: StudioWindowSize.studioMin.height)
+        .background(palette.surfaceCanvas.color)
+        .foregroundStyle(palette.inkPrimary.color)
+        .tint(palette.accentFill.color)
         .background(
-            WindowVisibilityObserver { visible in
+            WindowVisibilityObserver(enabled: !model.isFixtureMode && animationsEnabled) { visible in
                 model.setDashboardVisible(visible)
             }
         )
-        .animation(reduceMotion ? nil : .easeInOut(duration: 0.16), value: model.sessions?.map(\.id))
-        .animation(reduceMotion ? nil : .easeInOut(duration: 0.16), value: model.layoutMode)
-        .animation(reduceMotion ? nil : .easeInOut(duration: 0.16), value: model.showSidebar)
-        .animation(reduceMotion ? nil : .easeInOut(duration: 0.18), value: model.toast?.id)
+        .studioAnimation(.smooth, value: model.sessions?.map(\.id))
+        .studioAnimation(.smooth, value: model.layoutMode)
+        .studioAnimation(.smooth, value: model.showSidebar)
+        .studioAnimation(.gentle, value: model.toast?.id)
         .task {
-            if model.sessions == nil {
+            if !model.isFixtureMode && model.sessions == nil {
                 await model.refresh(startIfNeeded: true, includeDoctor: true)
             }
         }
         .sheet(isPresented: $model.newDisplay) {
             CreateDisplaySheet(model: model)
+                .environment(\.agentScreenLanguage, language)
+                .environment(\.agentScreenAnimationsEnabled, animationsEnabled)
+        }
+        .sheet(isPresented: $model.permissionsSheetPresented) {
+            PermissionsSheetView(model: model)
+                .environment(\.agentScreenLanguage, language)
+                .environment(\.agentScreenAnimationsEnabled, animationsEnabled)
         }
         .confirmationDialog(
-            ui("Close this virtual display?"),
+            ui("Close this virtual display?", language: language),
             isPresented: Binding(
                 get: { model.pendingCloseSession != nil },
                 set: { if !$0 { model.pendingCloseSession = nil } }
@@ -44,44 +69,60 @@ struct DashboardView: View {
             titleVisibility: .visible,
             presenting: model.pendingCloseSession
         ) { session in
-            Button(ui("Close display"), role: .destructive) {
+            Button(ui("Close display", language: language), role: .destructive) {
                 run { try await model.close(session) }
             }
         } message: { _ in
-            Text(ui("macOS will move any remaining windows to another display."))
+            Text(ui("macOS will move any remaining windows to another display.", language: language))
         }
         .alert(
-            ui("Action could not finish"),
+            ui("Action could not finish", language: language),
             isPresented: Binding(
                 get: { model.actionFailure != nil },
                 set: { if !$0 { model.actionFailure = nil } }
             )
         ) {
-            Button(ui("OK"), role: .cancel) { }
+            Button(ui("OK", language: language), role: .cancel) {}
         } message: {
             Text(model.actionFailure ?? "")
         }
     }
 
     @ViewBuilder
-    private var mainContent: some View {
+    private func mainContent(palette: StudioPalette) -> some View {
         if let failure = model.failure, model.sessions == nil {
-            VStack(spacing: 14) {
-                Image(systemName: "exclamationmark.triangle")
-                    .font(.system(size: 26, weight: .light))
-                    .foregroundStyle(Palette.warning)
-                    .accessibilityHidden(true)
-                Text(ui("AgentScreen couldn’t connect"))
-                    .font(.headline)
-                Text(failure.message)
-                    .font(.system(size: 13))
-                    .foregroundStyle(Palette.dim)
-                    .multilineTextAlignment(.center)
-                    .frame(maxWidth: 380)
-                Button(ui("Try again")) {
-                    Task { await model.refresh(startIfNeeded: true, includeDoctor: true) }
+            VStack(spacing: StudioSpacing.md) {
+                ZStack {
+                    RoundedRectangle(cornerRadius: 14, style: .continuous)
+                        .fill(palette.surfaceElevated.color)
+                        .frame(width: 92, height: 60)
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                                .strokeBorder(palette.borderStrong.color, lineWidth: 1)
+                        )
+                        .shadow(color: palette.shadowColor.color.opacity(palette.isDark ? 0.35 : 0.08), radius: 10, x: 0, y: 4)
+                    Image(systemName: "bolt.horizontal.circle")
+                        .font(.system(size: 24, weight: .light))
+                        .foregroundStyle(palette.statusWarning.color)
                 }
-                .buttonStyle(FilledButton())
+                .accessibilityHidden(true)
+
+                VStack(spacing: 6) {
+                    Text(ui("AgentScreen couldn’t connect", language: language))
+                        .font(StudioTypography.emptyHeadline)
+                        .tracking(-0.3)
+                        .foregroundStyle(palette.inkPrimary.color)
+                    Text(failure.message)
+                        .font(StudioTypography.body)
+                        .foregroundStyle(palette.inkSecondary.color)
+                        .multilineTextAlignment(.center)
+                        .frame(maxWidth: 380)
+                }
+
+                Button(ui("Try again", language: language)) {
+                    Task { await model.reconnect() }
+                }
+                .buttonStyle(StudioPrimaryButtonStyle())
             }
             .padding(24)
             .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -89,7 +130,12 @@ struct DashboardView: View {
             if sessions.isEmpty {
                 StudioEmptyState(model: model, run: run)
             } else if sessions.count >= 2 && model.layoutMode == .wall {
-                DisplayWallView(model: model, sessions: sessions, run: run)
+                DisplayWallView(
+                    model: model,
+                    sessions: sessions,
+                    onTriggerShutter: fireShutterFlash,
+                    run: run
+                )
             } else if let selected = model.selectedSession {
                 HStack(spacing: 0) {
                     if sessions.count >= 2 && model.showSidebar {
@@ -97,24 +143,39 @@ struct DashboardView: View {
                             model: model,
                             sessions: sessions,
                             selectedID: selected.id,
+                            onTriggerShutter: fireShutterFlash,
                             run: run
                         )
-                        Rectangle().fill(Palette.line.opacity(0.70)).frame(width: 1)
+                        Rectangle().fill(palette.borderHairline.color).frame(width: 1)
                     }
                     LiveStageView(
                         model: model,
                         session: selected,
                         stream: model.streamHub.stream(for: selected),
                         dismissedMismatchBanner: $dismissedMismatchBanner,
+                        shutterOpacity: shutterOpacity,
+                        onTriggerShutter: fireShutterFlash,
                         run: run
                     )
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
         } else {
-            ProgressView()
-                .controlSize(.small)
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            VStack(spacing: StudioSpacing.sm) {
+                AgentScreenMark(size: 34)
+                ProgressView().controlSize(.small)
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+        }
+    }
+
+    private func fireShutterFlash() {
+        guard MotionTokens.allowsSpatialMotion(reduceMotion: reduceMotion, animationsEnabled: animationsEnabled) else {
+            return
+        }
+        shutterOpacity = 0.45
+        withAnimation(MotionTokens.shutterFlash) {
+            shutterOpacity = 0
         }
     }
 
@@ -129,11 +190,19 @@ struct DashboardView: View {
     }
 }
 
-// MARK: - Top Bar
+// MARK: - Unified Studio Top Bar
 
 private struct StudioTopBar: View {
     @ObservedObject var model: Dashboard
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.agentScreenLanguage) private var language
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.agentScreenAnimationsEnabled) private var animationsEnabled
+
+    let onTriggerShutter: () -> Void
     let run: (@escaping @MainActor () async throws -> Void) -> Void
+
+    @Namespace private var layoutNamespace
 
     private var sessionsCount: Int { model.sessions?.count ?? 0 }
 
@@ -141,101 +210,107 @@ private struct StudioTopBar: View {
         if sessionsCount >= DisplayRegistry.maximumDisplays {
             return uiFormat(
                 "Maximum %@ virtual displays reached. Close a display first.",
+                language: language,
                 String(DisplayRegistry.maximumDisplays)
             )
         }
-        return ui("New display")
+        return ui("New display", language: language)
     }
 
     var body: some View {
+        let palette = StudioPalette.resolved(for: colorScheme)
+
         HStack(spacing: 10) {
-            leadingSection
+            leadingSection(palette: palette)
 
             Spacer(minLength: 8)
 
             if sessionsCount >= 2 {
-                layoutModeSwitcher
+                layoutModeSwitcher(palette: palette)
                 Spacer(minLength: 8)
             }
 
-            trailingSection
+            trailingSection(palette: palette)
         }
         .padding(.horizontal, 14)
-        .frame(height: 44)
-        .background(Palette.panel)
+        .frame(height: 46)
+        .background(palette.surfaceElevated.color)
     }
 
     @ViewBuilder
-    private var leadingSection: some View {
+    private func leadingSection(palette: StudioPalette) -> some View {
         HStack(spacing: 8) {
             if let sessions = model.sessions, !sessions.isEmpty {
                 if sessions.count >= 2 && model.layoutMode == .stage {
                     HoverToolbarButton(
                         systemImage: "sidebar.leading",
                         highlighted: model.showSidebar,
-                        help: model.showSidebar ? ui("Hide sidebar") : ui("Show sidebar")
+                        help: ui(model.showSidebar ? "Hide sidebar" : "Show sidebar", language: language)
                     ) {
-                        model.showSidebar.toggle()
+                        withAnimation(MotionTokens.resolve(.smooth, reduceMotion: reduceMotion, animationsEnabled: animationsEnabled)) {
+                            model.showSidebar.toggle()
+                        }
                     }
                 }
 
                 if model.layoutMode == .stage, let selected = model.selectedSession {
                     if sessions.count >= 2 {
-                        displaySwitcherMenu(sessions: sessions, selected: selected)
+                        displaySwitcherMenu(sessions: sessions, selected: selected, palette: palette)
                     } else {
-                        Circle()
-                            .fill(selected.online ? Palette.mint : Palette.warning)
-                            .frame(width: 7, height: 7)
-                            .accessibilityHidden(true)
-                        Text(selected.name)
-                            .font(.system(size: 13, weight: .semibold))
+                        LiveSignalDot(tone: selected.online ? .live : .warning, pulsing: selected.online, size: 6)
+                        Text(verbatim: selected.name)
+                            .font(StudioTypography.bodySemibold)
+                            .foregroundStyle(palette.inkPrimary.color)
                             .lineLimit(1)
                             .truncationMode(.tail)
                             .layoutPriority(1)
                     }
 
-                    Text(selected.size.label)
-                        .font(.system(size: 12, design: .monospaced))
-                        .foregroundStyle(Palette.dim)
+                    Text(verbatim: selected.size.label)
+                        .studioMetricStyle()
+                        .foregroundStyle(palette.inkSecondary.color)
                         .lineLimit(1)
 
+                    if selected.isHiDPI {
+                        StudioMonoChip(ui("HiDPI", language: language), tone: .accent)
+                    }
+
                     if !selected.online {
-                        Text(ui("Offline"))
-                            .font(.system(size: 10, weight: .semibold))
-                            .foregroundStyle(Palette.warning)
-                            .padding(.horizontal, 6)
-                            .padding(.vertical, 2)
-                            .background(Palette.warning.opacity(0.14), in: Capsule())
-                            .fixedSize()
+                        StudioMonoChip(ui("Offline", language: language), tone: .warning)
                     }
                 } else {
                     AgentScreenMark(size: 22)
-                    Text(uiFormat("%@ virtual displays", String(sessions.count)))
-                        .font(.system(size: 13, weight: .semibold))
+                    Text(uiFormat("%@ virtual displays", language: language, String(sessions.count)))
+                        .font(StudioTypography.bodySemibold)
+                        .foregroundStyle(palette.inkPrimary.color)
                         .lineLimit(1)
                 }
             } else {
                 AgentScreenMark(size: 24)
-                Text("AgentScreen")
-                    .font(.system(size: 14, weight: .semibold))
+                Text(verbatim: "AgentScreen")
+                    .font(StudioTypography.sectionTitle)
+                    .foregroundStyle(palette.inkPrimary.color)
                     .lineLimit(1)
+            }
+
+            if model.doctor?.resolvedBackend == .mock {
+                Button {
+                    model.permissionsSheetPresented = true
+                } label: {
+                    StudioMonoChip(ui("Simulated", language: language), tone: .accent)
+                }
+                .buttonStyle(.plain)
             }
 
             if let backgroundFailure = model.backgroundFailure {
                 Button {
-                    Task { await model.refresh(startIfNeeded: true, includeDoctor: true) }
+                    Task { await model.reconnect() }
                 } label: {
-                    HStack(spacing: 4) {
-                        Image(systemName: "exclamationmark.triangle.fill")
-                            .font(.system(size: 10))
-                        Text(ui("Reconnect"))
-                            .font(.system(size: 11, weight: .medium))
-                    }
-                    .foregroundStyle(Palette.warning)
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 4)
-                    .background(Palette.warning.opacity(0.14), in: Capsule())
-                    .overlay(Capsule().strokeBorder(Palette.warning.opacity(0.4), lineWidth: 1))
+                    StudioStatusBadge(
+                        label: ui("Reconnect", language: language),
+                        tone: .warning,
+                        iconName: "exclamationmark.triangle.fill"
+                    )
                 }
                 .buttonStyle(.plain)
                 .fixedSize()
@@ -244,86 +319,121 @@ private struct StudioTopBar: View {
         }
     }
 
-    private func displaySwitcherMenu(sessions: [DisplaySession], selected: DisplaySession) -> some View {
-        Menu {
-            ForEach(sessions) { item in
-                Button {
-                    model.selectedSessionID = item.id
-                } label: {
-                    HStack {
-                        Text(verbatim: "\(item.name) (\(item.size.label))")
-                        if item.id == selected.id {
-                            Image(systemName: "checkmark")
+    @ViewBuilder
+    private func displaySwitcherMenu(
+        sessions: [DisplaySession],
+        selected: DisplaySession,
+        palette: StudioPalette
+    ) -> some View {
+        let pillLabel = HStack(spacing: 6) {
+            LiveSignalDot(tone: selected.online ? .live : .warning, pulsing: false, size: 6)
+            Text(verbatim: selected.name)
+                .font(StudioTypography.bodySemibold)
+                .foregroundStyle(palette.inkPrimary.color)
+                .lineLimit(1)
+                .truncationMode(.tail)
+                .layoutPriority(1)
+            Image(systemName: "chevron.up.chevron.down")
+                .font(.system(size: 9, weight: .semibold))
+                .foregroundStyle(palette.inkSecondary.color)
+        }
+        .padding(.horizontal, 8)
+        .frame(height: 26)
+        .background(palette.surfaceStage.color, in: RoundedRectangle(cornerRadius: StudioRadius.chip, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: StudioRadius.chip, style: .continuous)
+                .strokeBorder(palette.borderHairline.color, lineWidth: 1)
+        )
+
+        if !animationsEnabled {
+            pillLabel
+        } else {
+            Menu {
+                ForEach(sessions) { item in
+                    Button {
+                        model.selectedSessionID = item.id
+                    } label: {
+                        HStack {
+                            Text(verbatim: "\(item.name) (\(item.size.label))")
+                            if item.id == selected.id {
+                                Image(systemName: "checkmark")
+                            }
                         }
                     }
                 }
+            } label: {
+                pillLabel
             }
-        } label: {
-            HStack(spacing: 6) {
-                Circle()
-                    .fill(selected.online ? Palette.mint : Palette.warning)
-                    .frame(width: 7, height: 7)
-                    .accessibilityHidden(true)
-                Text(selected.name)
-                    .font(.system(size: 13, weight: .semibold))
-                    .foregroundStyle(Palette.text)
-                    .lineLimit(1)
-                    .truncationMode(.tail)
-                    .layoutPriority(1)
-                Image(systemName: "chevron.up.chevron.down")
-                    .font(.system(size: 9, weight: .semibold))
-                    .foregroundStyle(Palette.dim)
-            }
-            .padding(.horizontal, 7)
-            .frame(height: 26)
-            .background(Palette.stage.opacity(0.75), in: RoundedRectangle(cornerRadius: 6))
-            .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(Palette.line.opacity(0.75), lineWidth: 1))
+            .menuStyle(.borderlessButton)
+            .menuIndicator(.hidden)
+            .fixedSize(horizontal: false, vertical: true)
         }
-        .menuStyle(.borderlessButton)
-        .menuIndicator(.hidden)
-        .fixedSize(horizontal: false, vertical: true)
     }
 
-    private var layoutModeSwitcher: some View {
+    private func layoutModeSwitcher(palette: StudioPalette) -> some View {
         HStack(spacing: 2) {
-            modeButton(mode: .stage, title: ui("Stage"), icon: "rectangle")
-            modeButton(mode: .wall, title: ui("Wall"), icon: "square.grid.2x2")
+            modeButton(mode: .stage, title: ui("Stage", language: language), icon: "rectangle", palette: palette)
+            modeButton(mode: .wall, title: ui("Wall", language: language), icon: "square.grid.2x2", palette: palette)
         }
-        .padding(2)
-        .background(Palette.stage, in: Capsule())
-        .overlay(Capsule().strokeBorder(Palette.line, lineWidth: 1))
+        .padding(2.5)
+        .background(palette.surfaceSubtle.color, in: Capsule(style: .continuous))
+        .overlay(Capsule(style: .continuous).strokeBorder(palette.borderHairline.color, lineWidth: 1))
         .fixedSize()
     }
 
-    private func modeButton(mode: DisplayLayoutMode, title: String, icon: String) -> some View {
+    private func modeButton(
+        mode: DisplayLayoutMode,
+        title: String,
+        icon: String,
+        palette: StudioPalette
+    ) -> some View {
         let active = model.layoutMode == mode
         return Button {
-            model.layoutMode = mode
+            withAnimation(MotionTokens.resolve(.snappy, reduceMotion: reduceMotion, animationsEnabled: animationsEnabled)) {
+                model.layoutMode = mode
+            }
         } label: {
             HStack(spacing: 5) {
                 Image(systemName: icon)
                     .font(.system(size: 10, weight: .medium))
-                Text(title)
-                    .font(.system(size: 11, weight: .semibold))
+                Text(verbatim: title)
+                    .font(StudioTypography.caption)
             }
-            .foregroundStyle(active ? Palette.text : Palette.dim)
+            .foregroundStyle(active ? palette.inkPrimary.color : palette.inkSecondary.color)
             .padding(.horizontal, 10)
             .frame(height: 22)
-            .background(active ? Palette.elevated : Color.clear, in: Capsule())
+            .background {
+                if active {
+                    Capsule(style: .continuous)
+                        .fill(palette.surfaceElevated.color)
+                        .shadow(color: palette.shadowColor.color.opacity(0.10), radius: 2, x: 0, y: 1)
+                        .matchedGeometryEffect(id: "layout-mode", in: layoutNamespace)
+                }
+            }
         }
         .buttonStyle(.plain)
     }
 
-    private var trailingSection: some View {
+    private func trailingSection(palette: StudioPalette) -> some View {
         HStack(spacing: 6) {
             if model.layoutMode == .stage, let selected = model.selectedSession {
-                screenshotMenu(for: selected)
+                ScreenshotMenuButton(
+                    disabled: !selected.online || model.savingScreenshots.contains(selected.id),
+                    onSave: {
+                        onTriggerShutter()
+                        run { try await model.screenshot(selected) }
+                    },
+                    onCopy: {
+                        onTriggerShutter()
+                        run { try await model.copyScreenshot(selected) }
+                    }
+                )
 
                 HoverToolbarButton(
                     systemImage: "macwindow.on.rectangle",
                     highlighted: model.showMoveWindowPopover,
                     disabled: !selected.online,
-                    help: ui("Move window here…")
+                    help: ui("Move window here…", language: language)
                 ) {
                     model.showMoveWindowPopover.toggle()
                 }
@@ -335,9 +445,9 @@ private struct StudioTopBar: View {
                 HoverToolbarButton(
                     systemImage: "pip.enter",
                     highlighted: isPoppedOut,
-                    mintAccent: isPoppedOut,
+                    accentTint: isPoppedOut,
                     disabled: !selected.online,
-                    help: ui("Pop out window")
+                    help: ui("Pop out window", language: language)
                 ) {
                     model.showPreview(selected)
                 }
@@ -345,7 +455,7 @@ private struct StudioTopBar: View {
                 HoverToolbarButton(
                     systemImage: "slider.horizontal.3",
                     highlighted: model.showStreamSettingsPopover,
-                    help: ui("Stream settings")
+                    help: ui("Stream settings", language: language)
                 ) {
                     model.showStreamSettingsPopover.toggle()
                 }
@@ -360,33 +470,37 @@ private struct StudioTopBar: View {
                 }
             }
 
+            HoverToolbarButton(
+                systemImage: "gearshape",
+                highlighted: model.permissionsSheetPresented,
+                help: ui("Permissions & Settings", language: language)
+            ) {
+                model.permissionsSheetPresented = true
+            }
+
             Button {
                 model.newDisplay = true
             } label: {
-                Label(ui("New"), systemImage: "plus")
+                HStack(spacing: 4) {
+                    Image(systemName: "plus")
+                        .font(.system(size: 10.5, weight: .bold))
+                    Text(ui("New", language: language))
+                }
             }
-            .buttonStyle(FilledButton(compact: true))
+            .buttonStyle(StudioPrimaryButtonStyle(compact: true))
             .disabled(!model.canCreateDisplay)
             .help(newDisplayHelpText)
-            .accessibilityLabel(ui("New display"))
+            .accessibilityLabel(ui("New display", language: language))
         }
         .fixedSize()
-    }
-
-    private func screenshotMenu(for session: DisplaySession) -> some View {
-        let disabled = !session.online || model.savingScreenshots.contains(session.id)
-        return ScreenshotMenuButton(
-            disabled: disabled,
-            onSave: { run { try await model.screenshot(session) } },
-            onCopy: { run { try await model.copyScreenshot(session) } }
-        )
     }
 }
 
 private struct HoverToolbarButton: View {
+    @Environment(\.colorScheme) private var colorScheme
     let systemImage: String
     var highlighted: Bool = false
-    var mintAccent: Bool = false
+    var accentTint: Bool = false
     var disabled: Bool = false
     let help: String
     let action: () -> Void
@@ -394,48 +508,52 @@ private struct HoverToolbarButton: View {
     @State private var hovered = false
 
     var body: some View {
+        let palette = StudioPalette.resolved(for: colorScheme)
+
         Button(action: action) {
             Image(systemName: systemImage)
                 .font(.system(size: 12, weight: .medium))
                 .frame(width: 28, height: 26)
-                .foregroundStyle(foregroundColor)
-                .background(backgroundColor, in: RoundedRectangle(cornerRadius: 6))
+                .foregroundStyle(foregroundColor(palette: palette))
+                .background(backgroundColor(palette: palette), in: RoundedRectangle(cornerRadius: StudioRadius.chip, style: .continuous))
                 .overlay(
-                    RoundedRectangle(cornerRadius: 6)
-                        .strokeBorder(borderColor, lineWidth: 1)
+                    RoundedRectangle(cornerRadius: StudioRadius.chip, style: .continuous)
+                        .strokeBorder(borderColor(palette: palette), lineWidth: 1)
                 )
         }
         .buttonStyle(.plain)
         .disabled(disabled)
-        .onHover { hovering in
-            hovered = hovering
-        }
+        .onHover { hovered = $0 }
         .help(help)
         .accessibilityLabel(help)
     }
 
-    private var foregroundColor: Color {
-        if disabled { return Palette.dim.opacity(0.45) }
-        if mintAccent { return Palette.mint }
-        return Palette.text
+    private func foregroundColor(palette: StudioPalette) -> Color {
+        if disabled { return palette.inkTertiary.color.opacity(0.45) }
+        if accentTint { return palette.accentInk.color }
+        return palette.inkPrimary.color
     }
 
-    private var backgroundColor: Color {
-        if disabled { return Color.clear }
-        if mintAccent { return Palette.mint.opacity(hovered ? 0.22 : 0.14) }
-        if highlighted || hovered { return Palette.elevated }
-        return Color.clear
+    private func backgroundColor(palette: StudioPalette) -> Color {
+        if disabled { return .clear }
+        if accentTint { return palette.accentSoft.color }
+        if highlighted || hovered { return palette.surfaceSubtle.color }
+        return .clear
     }
 
-    private var borderColor: Color {
-        if disabled { return Palette.line.opacity(0.6) }
-        if mintAccent { return Palette.mint.opacity(0.65) }
-        if hovered || highlighted { return Palette.dim.opacity(0.55) }
-        return Palette.line
+    private func borderColor(palette: StudioPalette) -> Color {
+        if disabled { return palette.borderHairline.color.opacity(0.6) }
+        if accentTint { return palette.accentBorder.color }
+        if hovered || highlighted { return palette.borderStrong.color }
+        return palette.borderHairline.color
     }
 }
 
 private struct ScreenshotMenuButton: View {
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.agentScreenLanguage) private var language
+    @Environment(\.agentScreenAnimationsEnabled) private var animationsEnabled
+
     let disabled: Bool
     let onSave: () -> Void
     let onCopy: () -> Void
@@ -443,181 +561,199 @@ private struct ScreenshotMenuButton: View {
     @State private var hovered = false
 
     var body: some View {
-        Menu {
-            Button(action: onSave) {
-                Label(ui("Save screenshot…"), systemImage: "square.and.arrow.down")
+        let palette = StudioPalette.resolved(for: colorScheme)
+        let label = Image(systemName: "camera")
+            .font(.system(size: 12, weight: .medium))
+            .frame(width: 28, height: 26)
+            .foregroundStyle(disabled ? palette.inkTertiary.color.opacity(0.45) : palette.inkPrimary.color)
+            .background(
+                (!disabled && hovered) ? palette.surfaceSubtle.color : .clear,
+                in: RoundedRectangle(cornerRadius: StudioRadius.chip, style: .continuous)
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: StudioRadius.chip, style: .continuous)
+                    .strokeBorder(
+                        disabled
+                            ? palette.borderHairline.color.opacity(0.6)
+                            : (hovered ? palette.borderStrong.color : palette.borderHairline.color),
+                        lineWidth: 1
+                    )
+            )
+
+        if !animationsEnabled {
+            label
+                .accessibilityLabel(ui("Screenshot", language: language))
+        } else {
+            Menu {
+                Button(action: onSave) {
+                    Label(ui("Save screenshot…", language: language), systemImage: "square.and.arrow.down")
+                }
+                Button(action: onCopy) {
+                    Label(ui("Copy screenshot", language: language), systemImage: "doc.on.clipboard")
+                }
+            } label: {
+                label
             }
-            Button(action: onCopy) {
-                Label(ui("Copy screenshot"), systemImage: "doc.on.clipboard")
-            }
-        } label: {
-            Image(systemName: "camera")
-                .font(.system(size: 12, weight: .medium))
-                .frame(width: 28, height: 26)
-                .foregroundStyle(disabled ? Palette.dim.opacity(0.45) : Palette.text)
-                .background(
-                    (!disabled && hovered) ? Palette.elevated : Color.clear,
-                    in: RoundedRectangle(cornerRadius: 6)
-                )
-                .overlay(
-                    RoundedRectangle(cornerRadius: 6)
-                        .strokeBorder(
-                            disabled
-                                ? Palette.line.opacity(0.6)
-                                : (hovered ? Palette.dim.opacity(0.55) : Palette.line),
-                            lineWidth: 1
-                        )
-                )
+            .menuStyle(.borderlessButton)
+            .menuIndicator(.hidden)
+            .fixedSize()
+            .disabled(disabled)
+            .onHover { hovered = $0 }
+            .help(ui("Screenshot", language: language))
+            .accessibilityLabel(ui("Screenshot", language: language))
         }
-        .menuStyle(.borderlessButton)
-        .menuIndicator(.hidden)
-        .fixedSize()
-        .disabled(disabled)
-        .onHover { hovering in
-            hovered = hovering
-        }
-        .help(ui("Screenshot"))
-        .accessibilityLabel(ui("Screenshot"))
     }
 }
 
-// MARK: - Empty State
+// MARK: - Studio Empty State
 
 private struct StudioEmptyState: View {
     @ObservedObject var model: Dashboard
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.agentScreenLanguage) private var language
+    @Environment(\.agentScreenAnimationsEnabled) private var animationsEnabled
+
     let run: (@escaping @MainActor () async throws -> Void) -> Void
 
-    private static let quickPresets: [PixelSize] = [
-        PixelSize(width: 1920, height: 1080),
-        PixelSize(width: 1280, height: 720),
-        PixelSize(width: 2560, height: 1440),
-        PixelSize(width: 1080, height: 1920),
+    private static let quickPresets: [(title: String, size: PixelSize)] = [
+        ("1080p", PixelSize(width: 1920, height: 1080)),
+        ("1440p", PixelSize(width: 2560, height: 1440)),
+        ("720p", PixelSize(width: 1280, height: 720)),
+        ("Portrait", PixelSize(width: 1080, height: 1920)),
     ]
 
     var body: some View {
-        GeometryReader { geo in
-            ScrollView(.vertical) {
-                VStack(spacing: 14) {
-                    ZStack {
-                        Circle()
-                            .fill(Palette.mint.opacity(0.08))
-                            .frame(width: 112, height: 112)
-                            .blur(radius: 16)
-                        RoundedRectangle(cornerRadius: 11)
-                            .stroke(Palette.line, lineWidth: 1)
-                            .frame(width: 96, height: 60)
-                            .offset(x: -13, y: -9)
-                        RoundedRectangle(cornerRadius: 11)
-                            .fill(Palette.panel)
-                            .overlay(
-                                RoundedRectangle(cornerRadius: 11)
-                                    .strokeBorder(Palette.mint.opacity(0.55), lineWidth: 1)
-                            )
-                            .frame(width: 96, height: 60)
-                            .offset(x: 13, y: 9)
-                        Image(systemName: "display")
-                            .font(.system(size: 21, weight: .light))
-                            .foregroundStyle(Palette.mint)
-                            .offset(x: 13, y: 9)
-                    }
-                    .frame(width: 144, height: 86)
-                    .accessibilityHidden(true)
+        let palette = StudioPalette.resolved(for: colorScheme)
+        let content = VStack(spacing: StudioSpacing.lg) {
+            // Layered Studio Monolith display illustration
+            ZStack {
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    .fill(palette.surfaceStage.color)
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 12, style: .continuous)
+                            .strokeBorder(palette.borderStrong.color, lineWidth: 1)
+                    )
+                    .frame(width: 100, height: 64)
+                    .offset(x: -16, y: -11)
 
-                    VStack(spacing: 5) {
-                        Text(ui("No virtual displays"))
-                            .font(.system(size: 20, weight: .semibold))
-                        Text(ui("Create a virtual display to see its live screen right here — without disturbing your main desktop."))
-                            .font(.system(size: 13))
-                            .foregroundStyle(Palette.dim)
-                            .multilineTextAlignment(.center)
-                            .frame(maxWidth: 440)
-                    }
+                ZStack {
+                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        .fill(palette.surfaceElevated.color)
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                .strokeBorder(palette.accentBorder.color, lineWidth: 1.25)
+                        )
+                        .shadow(
+                            color: palette.accentFill.color.opacity(palette.isDark ? 0.22 : 0.12),
+                            radius: 14,
+                            x: 0,
+                            y: 6
+                        )
 
-                    Button {
-                        model.newDisplay = true
-                    } label: {
-                        Label(ui("New display"), systemImage: "plus")
-                    }
-                    .buttonStyle(FilledButton())
-                    .disabled(!model.canCreateDisplay || model.creating)
-
-                    VStack(spacing: 7) {
-                        HStack(spacing: 6) {
-                            Text(ui("Quick create"))
-                                .font(.system(size: 11, weight: .medium))
-                                .foregroundStyle(Palette.dim)
-                            if model.creating {
-                                ProgressView()
-                                    .controlSize(.mini)
-                            }
-                        }
-
-                        HStack(spacing: 8) {
-                            ForEach(Self.quickPresets, id: \.self) { size in
-                                Button {
-                                    Task { await model.quickCreate(size: size) }
-                                } label: {
-                                    HStack(spacing: 5) {
-                                        Image(systemName: size.isPortrait ? "rectangle.portrait" : "rectangle")
-                                            .font(.system(size: 10))
-                                            .foregroundStyle(Palette.mint.opacity(0.85))
-                                        Text(size.label)
-                                            .font(.system(size: 12, weight: .medium, design: .monospaced))
-                                    }
-                                }
-                                .buttonStyle(OutlineButton())
-                                .disabled(model.creating || !model.canCreateDisplay)
-                            }
-                        }
-                    }
-
-                    VStack(spacing: 8) {
-                        Text(ui("Displays created from the CLI or MCP appear here automatically."))
-                            .font(.system(size: 12))
-                            .foregroundStyle(Palette.dim.opacity(0.85))
-
-                        permissionReadinessBar
-                    }
-                    .padding(.top, 4)
+                    Image(systemName: "macwindow.on.rectangle")
+                        .font(.system(size: 20, weight: .light))
+                        .foregroundStyle(palette.accentInk.color)
                 }
-                .padding(20)
-                .frame(maxWidth: .infinity, minHeight: geo.size.height)
+                .frame(width: 104, height: 66)
+                .offset(x: 16, y: 11)
             }
+            .frame(width: 152, height: 96)
+            .accessibilityHidden(true)
+
+            VStack(spacing: 6) {
+                Text(ui("No virtual displays", language: language))
+                    .font(StudioTypography.emptyHeadline)
+                    .tracking(-0.3)
+                    .foregroundStyle(palette.inkPrimary.color)
+                Text(ui("Create a virtual display to see its live screen right here — without disturbing your main desktop.", language: language))
+                    .font(StudioTypography.body)
+                    .foregroundStyle(palette.inkSecondary.color)
+                    .multilineTextAlignment(.center)
+                    .frame(maxWidth: 460)
+            }
+
+            // 1-Click Quick Start Preset Cards
+            VStack(spacing: StudioSpacing.sm) {
+                HStack(spacing: 6) {
+                    Text(ui("Quick create", language: language).uppercased())
+                        .font(StudioTypography.microLabel)
+                        .tracking(0.8)
+                        .foregroundStyle(palette.inkTertiary.color)
+                    if model.creating {
+                        ProgressView().controlSize(.mini)
+                    }
+                }
+
+                HStack(spacing: StudioSpacing.sm) {
+                    ForEach(Self.quickPresets, id: \.size) { preset in
+                        EmptyQuickPresetCard(
+                            title: preset.title == "Portrait" ? ui("Portrait", language: language) : preset.title,
+                            size: preset.size,
+                            isFeatured: preset.title == "1080p",
+                            disabled: model.creating || !model.canCreateDisplay
+                        ) {
+                            Task { await model.quickCreate(size: preset.size) }
+                        }
+                    }
+
+                    EmptyCustomPresetCard(
+                        title: ui("Custom…", language: language),
+                        disabled: model.creating || !model.canCreateDisplay
+                    ) {
+                        model.newDisplay = true
+                    }
+                }
+            }
+
+            VStack(spacing: StudioSpacing.xs) {
+                Text(ui("Displays created from the CLI or MCP appear here automatically.", language: language))
+                    .font(StudioTypography.captionRegular)
+                    .foregroundStyle(palette.inkTertiary.color)
+
+                permissionReadinessBar(palette: palette)
+            }
+            .padding(.top, 2)
         }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .padding(StudioSpacing.xl)
+
+        if animationsEnabled {
+            GeometryReader { geo in
+                ScrollView(.vertical) {
+                    content
+                        .frame(maxWidth: .infinity, minHeight: geo.size.height)
+                }
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+        } else {
+            content
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+        }
     }
 
-    private var permissionReadinessBar: some View {
+    private func permissionReadinessBar(palette: StudioPalette) -> some View {
         HStack(spacing: 10) {
             permissionPill(
-                title: ui("Screen Recording"),
+                palette: palette,
+                title: ui("Screen Recording", language: language),
                 granted: model.localScreenRecordingGranted,
                 needsServiceRestart: model.hasDaemonRecordingMismatch,
-                onGrant: {
-                    SystemPermissions.requestScreenRecording()
-                    model.refreshLocalPermissions()
-                },
-                onOpenSettings: {
-                    SystemPermissions.openScreenRecordingSettings()
-                }
+                onGrant: { model.requestScreenRecordingPermission() },
+                onOpenSettings: { SystemPermissions.openScreenRecordingSettings() }
             )
 
             permissionPill(
-                title: ui("Accessibility"),
+                palette: palette,
+                title: ui("Accessibility", language: language),
                 granted: model.localAccessibilityGranted,
                 needsServiceRestart: model.hasDaemonAccessibilityMismatch,
-                onGrant: {
-                    SystemPermissions.requestAccessibilityPrompt()
-                    model.refreshLocalPermissions()
-                },
-                onOpenSettings: {
-                    SystemPermissions.openAccessibilitySettings()
-                }
+                onGrant: { model.requestAccessibilityPermission() },
+                onOpenSettings: { SystemPermissions.openAccessibilitySettings() }
             )
         }
     }
 
     private func permissionPill(
+        palette: StudioPalette,
         title: String,
         granted: Bool,
         needsServiceRestart: Bool,
@@ -625,49 +761,160 @@ private struct StudioEmptyState: View {
         onOpenSettings: @escaping () -> Void
     ) -> some View {
         HStack(spacing: 6) {
-            Circle()
-                .fill(granted && !needsServiceRestart ? Palette.mint : Palette.warning)
-                .frame(width: 6, height: 6)
-                .accessibilityHidden(true)
-            Text(title)
-                .font(.system(size: 11, weight: .medium))
-                .foregroundStyle(Palette.text)
+            LiveSignalDot(tone: (granted && !needsServiceRestart) ? .live : .warning, pulsing: false, size: 5.5)
+            Text(verbatim: title)
+                .font(StudioTypography.caption)
+                .foregroundStyle(palette.inkPrimary.color)
 
             if granted && !needsServiceRestart {
-                Text(ui("Ready"))
-                    .font(.system(size: 11))
-                    .foregroundStyle(Palette.dim)
+                Text(ui("Ready", language: language))
+                    .font(StudioTypography.captionRegular)
+                    .foregroundStyle(palette.inkSecondary.color)
             } else if needsServiceRestart {
-                Button(ui("Restart service")) {
+                Button(ui("Restart service", language: language)) {
                     run { try await model.restartDaemonIfIdle() }
                 }
                 .buttonStyle(.plain)
-                .font(.system(size: 11, weight: .semibold))
-                .foregroundStyle(Palette.warning)
+                .font(StudioTypography.caption)
+                .foregroundStyle(palette.statusWarning.color)
             } else {
-                Button(ui("Grant")) {
-                    onGrant()
-                }
-                .buttonStyle(.plain)
-                .font(.system(size: 11, weight: .semibold))
-                .foregroundStyle(Palette.mint)
+                Button(ui("Grant", language: language), action: onGrant)
+                    .buttonStyle(.plain)
+                    .font(StudioTypography.caption)
+                    .foregroundStyle(palette.accentInk.color)
 
-                Button {
-                    onOpenSettings()
-                } label: {
+                Button(action: onOpenSettings) {
                     Image(systemName: "arrow.up.right.square")
                         .font(.system(size: 10))
-                        .foregroundStyle(Palette.dim)
+                        .foregroundStyle(palette.inkSecondary.color)
                 }
                 .buttonStyle(.plain)
-                .help(ui("Open System Settings"))
-                .accessibilityLabel(ui("Open System Settings"))
+                .help(ui("Open System Settings", language: language))
+                .accessibilityLabel(ui("Open System Settings", language: language))
             }
         }
         .padding(.horizontal, 10)
         .padding(.vertical, 5)
-        .background(Palette.panel, in: Capsule())
-        .overlay(Capsule().strokeBorder(Palette.line, lineWidth: 1))
+        .background(palette.surfaceElevated.color, in: Capsule(style: .continuous))
+        .overlay(Capsule(style: .continuous).strokeBorder(palette.borderHairline.color, lineWidth: 1))
+    }
+}
+
+private struct EmptyQuickPresetCard: View {
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.agentScreenAnimationsEnabled) private var animationsEnabled
+
+    let title: String
+    let size: PixelSize
+    let isFeatured: Bool
+    let disabled: Bool
+    let action: () -> Void
+
+    @State private var hovered = false
+
+    var body: some View {
+        let palette = StudioPalette.resolved(for: colorScheme)
+
+        Button(action: action) {
+            VStack(spacing: StudioSpacing.xs) {
+                DisplayStageGlyph(
+                    size: size,
+                    maxWidth: 48,
+                    maxHeight: 32,
+                    isHovered: hovered,
+                    isActive: false,
+                    isOffline: false
+                )
+                .frame(height: 38)
+
+                VStack(spacing: 2) {
+                    Text(verbatim: title)
+                        .font(StudioTypography.bodySemibold)
+                        .foregroundStyle(isFeatured && hovered ? palette.accentInk.color : palette.inkPrimary.color)
+                        .lineLimit(1)
+                    Text(verbatim: size.label)
+                        .studioMicroMetricStyle()
+                        .foregroundStyle(palette.inkSecondary.color)
+                        .lineLimit(1)
+                }
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 10)
+            .frame(width: 112)
+            .studioCardSurface(isHovered: hovered, isHighlighted: isFeatured && hovered, cornerRadius: StudioRadius.hud)
+            .opacity(disabled ? 0.55 : 1)
+        }
+        .buttonStyle(.plain)
+        .disabled(disabled)
+        .onHover { isOver in
+            withAnimation(MotionTokens.resolve(.snappy, reduceMotion: reduceMotion, animationsEnabled: animationsEnabled)) {
+                hovered = isOver
+            }
+        }
+    }
+}
+
+private struct EmptyCustomPresetCard: View {
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.agentScreenAnimationsEnabled) private var animationsEnabled
+
+    let title: String
+    let disabled: Bool
+    let action: () -> Void
+
+    @State private var hovered = false
+
+    var body: some View {
+        let palette = StudioPalette.resolved(for: colorScheme)
+
+        Button(action: action) {
+            VStack(spacing: StudioSpacing.xs) {
+                ZStack {
+                    RoundedRectangle(cornerRadius: 7, style: .continuous)
+                        .strokeBorder(
+                            hovered ? palette.accentBorder.color : palette.borderStrong.color,
+                            style: StrokeStyle(lineWidth: 1.2, dash: [4, 3])
+                        )
+                        .frame(width: 42, height: 30)
+                    Image(systemName: "slider.horizontal.3")
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(hovered ? palette.accentInk.color : palette.inkSecondary.color)
+                }
+                .frame(height: 38)
+
+                VStack(spacing: 2) {
+                    Text(verbatim: title)
+                        .font(StudioTypography.bodySemibold)
+                        .foregroundStyle(hovered ? palette.accentInk.color : palette.inkPrimary.color)
+                        .lineLimit(1)
+                    Text(verbatim: "640–3840")
+                        .studioMicroMetricStyle()
+                        .foregroundStyle(palette.inkTertiary.color)
+                        .lineLimit(1)
+                }
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 10)
+            .frame(width: 106)
+            .background(
+                RoundedRectangle(cornerRadius: StudioRadius.hud, style: .continuous)
+                    .fill(hovered ? palette.surfaceElevated.color : palette.surfaceStage.color.opacity(0.65))
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: StudioRadius.hud, style: .continuous)
+                    .strokeBorder(hovered ? palette.borderStrong.color : palette.borderHairline.color, lineWidth: 1)
+            )
+            .opacity(disabled ? 0.55 : 1)
+        }
+        .buttonStyle(.plain)
+        .disabled(disabled)
+        .onHover { isOver in
+            withAnimation(MotionTokens.resolve(.snappy, reduceMotion: reduceMotion, animationsEnabled: animationsEnabled)) {
+                hovered = isOver
+            }
+        }
     }
 }
 
@@ -675,62 +922,68 @@ private struct StudioEmptyState: View {
 
 private struct DisplaySidebar: View {
     @ObservedObject var model: Dashboard
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.agentScreenLanguage) private var language
+    @Environment(\.agentScreenAnimationsEnabled) private var animationsEnabled
+
     let sessions: [DisplaySession]
     let selectedID: UUID
+    let onTriggerShutter: () -> Void
     let run: (@escaping @MainActor () async throws -> Void) -> Void
 
     @State private var addButtonHovered = false
 
     var body: some View {
+        let palette = StudioPalette.resolved(for: colorScheme)
+
+        let tiles = VStack(spacing: 10) {
+            ForEach(Array(sessions.enumerated()), id: \.element.id) { index, session in
+                SidebarDisplayTile(
+                    session: session,
+                    index: index,
+                    isSelected: session.id == selectedID,
+                    isPoppedOut: model.popoutSessionIDs.contains(session.id),
+                    isSavingScreenshot: model.savingScreenshots.contains(session.id),
+                    screenRecordingGranted: model.localScreenRecordingGranted,
+                    stream: model.streamHub.stream(for: session),
+                    onSelect: { model.selectedSessionID = session.id },
+                    onPopOut: {
+                        model.selectedSessionID = session.id
+                        model.showPreview(session)
+                    },
+                    onSaveScreenshot: {
+                        onTriggerShutter()
+                        run { try await model.screenshot(session) }
+                    },
+                    onCopyScreenshot: {
+                        onTriggerShutter()
+                        run { try await model.copyScreenshot(session) }
+                    },
+                    onMoveWindow: { model.openMoveWindowPopover(for: session.id) },
+                    onExtendLease: { run { try await model.renew(session, adding: 1800) } },
+                    onCopyID: { model.copySessionID(session) },
+                    onClose: { model.pendingCloseSession = session }
+                )
+            }
+        }
+        .padding(10)
+
         VStack(spacing: 0) {
-            ScrollView(.vertical) {
-                VStack(spacing: 10) {
-                    ForEach(Array(sessions.enumerated()), id: \.element.id) { index, session in
-                        SidebarDisplayTile(
-                            session: session,
-                            index: index,
-                            isSelected: session.id == selectedID,
-                            isPoppedOut: model.popoutSessionIDs.contains(session.id),
-                            isSavingScreenshot: model.savingScreenshots.contains(session.id),
-                            screenRecordingGranted: model.localScreenRecordingGranted,
-                            stream: model.streamHub.stream(for: session),
-                            onSelect: {
-                                model.selectedSessionID = session.id
-                            },
-                            onPopOut: {
-                                model.selectedSessionID = session.id
-                                model.showPreview(session)
-                            },
-                            onSaveScreenshot: {
-                                run { try await model.screenshot(session) }
-                            },
-                            onCopyScreenshot: {
-                                run { try await model.copyScreenshot(session) }
-                            },
-                            onMoveWindow: {
-                                model.openMoveWindowPopover(for: session.id)
-                            },
-                            onExtendLease: {
-                                run { try await model.renew(session, adding: 1800) }
-                            },
-                            onCopyID: {
-                                model.copySessionID(session)
-                            },
-                            onClose: {
-                                model.pendingCloseSession = session
-                            }
-                        )
-                    }
+            if animationsEnabled {
+                ScrollView(.vertical) { tiles }
+            } else {
+                VStack(spacing: 0) {
+                    tiles
+                    Spacer(minLength: 0)
                 }
-                .padding(10)
             }
 
-            Rectangle().fill(Palette.line.opacity(0.70)).frame(height: 1)
+            Rectangle().fill(palette.borderHairline.color).frame(height: 1)
 
             HStack(spacing: 6) {
-                Text(uiFormat("%@ / %@ displays", String(sessions.count), String(DisplayRegistry.maximumDisplays)))
-                    .font(.system(size: 11, design: .monospaced))
-                    .foregroundStyle(Palette.dim)
+                Text(uiFormat("%@ / %@ displays", language: language, String(sessions.count), String(DisplayRegistry.maximumDisplays)))
+                    .studioMicroMetricStyle()
+                    .foregroundStyle(palette.inkSecondary.color)
                 Spacer()
                 Button {
                     model.newDisplay = true
@@ -738,37 +991,40 @@ private struct DisplaySidebar: View {
                     Image(systemName: "plus")
                         .font(.system(size: 11, weight: .semibold))
                         .frame(width: 22, height: 22)
-                        .foregroundStyle(model.canCreateDisplay ? Palette.text : Palette.dim.opacity(0.5))
+                        .foregroundStyle(model.canCreateDisplay ? palette.inkPrimary.color : palette.inkTertiary.color.opacity(0.5))
                         .background(
-                            (model.canCreateDisplay && addButtonHovered) ? Palette.line : Palette.elevated,
-                            in: RoundedRectangle(cornerRadius: 5)
+                            (model.canCreateDisplay && addButtonHovered) ? palette.surfaceSubtle.color : palette.surfaceCanvas.color,
+                            in: RoundedRectangle(cornerRadius: 5, style: .continuous)
                         )
                         .overlay(
-                            RoundedRectangle(cornerRadius: 5)
+                            RoundedRectangle(cornerRadius: 5, style: .continuous)
                                 .strokeBorder(
-                                    (model.canCreateDisplay && addButtonHovered) ? Palette.dim.opacity(0.55) : Palette.line,
+                                    (model.canCreateDisplay && addButtonHovered) ? palette.borderStrong.color : palette.borderHairline.color,
                                     lineWidth: 1
                                 )
                         )
                 }
                 .buttonStyle(.plain)
                 .disabled(!model.canCreateDisplay)
-                .onHover { hovering in
-                    addButtonHovered = hovering
-                }
-                .help(ui("New display"))
-                .accessibilityLabel(ui("New display"))
+                .onHover { addButtonHovered = $0 }
+                .help(ui("New display", language: language))
+                .accessibilityLabel(ui("New display", language: language))
             }
             .padding(.horizontal, 12)
-            .frame(height: 34)
-            .background(Palette.panel)
+            .frame(height: 36)
+            .background(palette.surfaceElevated.color)
         }
-        .frame(width: 216)
-        .background(Palette.panel.opacity(0.65))
+        .frame(width: 220)
+        .background(palette.surfaceElevated.color.opacity(0.75))
     }
 }
 
 private struct SidebarDisplayTile: View {
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.agentScreenLanguage) private var language
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.agentScreenAnimationsEnabled) private var animationsEnabled
+
     let session: DisplaySession
     let index: Int
     let isSelected: Bool
@@ -794,43 +1050,47 @@ private struct SidebarDisplayTile: View {
     )
 
     var body: some View {
+        let palette = StudioPalette.resolved(for: colorScheme)
+
         VStack(alignment: .leading, spacing: 7) {
             ZStack {
-                RoundedRectangle(cornerRadius: 7)
-                    .fill(Palette.stage)
+                RoundedRectangle(cornerRadius: 7, style: .continuous)
+                    .fill(palette.surfaceStage.color)
 
                 if session.online && screenRecordingGranted {
-                    DisplayDiagram(size: session.size)
-                        .scaleEffect(0.75)
-                        .opacity(stream.hasFrame ? 0 : 0.7)
+                    if !stream.hasFrame {
+                        DisplayStageGlyph(size: session.size, maxWidth: 84, maxHeight: 50, isHovered: hovered)
+                            .opacity(0.7)
+                    }
                     LiveDisplaySurfaceView(stream: stream, config: Self.thumbnailConfig)
                         .allowsHitTesting(false)
-                        .accessibilityLabel(ui("Live virtual display"))
+                        .accessibilityLabel(ui("Live virtual display", language: language))
                 } else {
-                    DisplayDiagram(size: session.size)
-                        .scaleEffect(0.75)
-                        .opacity(session.online ? 0.8 : 0.45)
+                    DisplayStageGlyph(
+                        size: session.size,
+                        maxWidth: 84,
+                        maxHeight: 50,
+                        isOffline: !session.online
+                    )
+                    .opacity(session.online ? 0.85 : 0.55)
                 }
 
                 VStack {
                     HStack(spacing: 4) {
-                        Circle()
-                            .fill(statusDotColor)
-                            .frame(width: 6, height: 6)
-                            .accessibilityHidden(true)
+                        LiveSignalDot(tone: statusTone, pulsing: false, size: 5.5)
                         if isPoppedOut {
                             Image(systemName: "pip.enter")
                                 .font(.system(size: 9, weight: .semibold))
-                                .foregroundStyle(Palette.mint)
+                                .foregroundStyle(StudioPalette.dark.accentInk.color)
                         }
                         Spacer()
                         if index < DisplayRegistry.maximumDisplays {
                             Text(verbatim: "⌘\(index + 1)")
                                 .font(.system(size: 9, weight: .semibold, design: .monospaced))
-                                .foregroundStyle(Palette.text.opacity(0.85))
+                                .foregroundStyle(palette.hudInkPrimary.color)
                                 .padding(.horizontal, 5)
                                 .padding(.vertical, 2)
-                                .background(Palette.canvas.opacity(0.74), in: RoundedRectangle(cornerRadius: 4))
+                                .background(palette.hudSurface.color, in: RoundedRectangle(cornerRadius: 4, style: .continuous))
                         }
                     }
                     .padding(6)
@@ -838,53 +1098,43 @@ private struct SidebarDisplayTile: View {
                 }
             }
             .frame(height: 102)
-            .clipShape(RoundedRectangle(cornerRadius: 7))
+            .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
             .overlay(
-                RoundedRectangle(cornerRadius: 7)
-                    .strokeBorder(Palette.line.opacity(0.7), lineWidth: 1)
+                RoundedRectangle(cornerRadius: 7, style: .continuous)
+                    .strokeBorder(palette.borderHairline.color, lineWidth: 1)
                     .allowsHitTesting(false)
             )
 
             VStack(alignment: .leading, spacing: 3) {
-                Text(session.name)
-                    .font(.system(size: 12, weight: .semibold))
+                Text(verbatim: session.name)
+                    .font(StudioTypography.caption)
+                    .foregroundStyle(palette.inkPrimary.color)
                     .lineLimit(1)
                     .truncationMode(.tail)
                 HStack(spacing: 6) {
-                    Text(session.size.label)
-                        .font(.system(size: 11, design: .monospaced))
-                        .foregroundStyle(Palette.dim)
+                    Text(verbatim: session.size.label)
+                        .studioMicroMetricStyle()
+                        .foregroundStyle(palette.inkSecondary.color)
                     Spacer(minLength: 4)
                     if let expires = session.expiresAt {
-                        CompactLeaseBadge(expiresAt: expires)
+                        CompactLeaseBadge(expiresAt: expires, referenceDate: session.createdAt)
                     } else if !session.online {
-                        Text(ui("Offline"))
-                            .font(.system(size: 10, weight: .medium))
-                            .foregroundStyle(Palette.warning)
+                        Text(ui("Offline", language: language))
+                            .font(StudioTypography.microLabel)
+                            .foregroundStyle(palette.statusWarning.color)
                     }
                 }
             }
         }
         .padding(8)
-        .background(
-            RoundedRectangle(cornerRadius: 10)
-                .fill(isSelected ? Palette.elevated : (hovered ? Palette.elevated.opacity(0.65) : Palette.panel))
-        )
-        .overlay(
-            RoundedRectangle(cornerRadius: 10)
-                .strokeBorder(
-                    isSelected ? Palette.mint : (hovered ? Palette.dim.opacity(0.55) : Palette.line),
-                    lineWidth: isSelected ? 1.5 : 1
-                )
-                .allowsHitTesting(false)
-        )
-        .contentShape(RoundedRectangle(cornerRadius: 10))
-        .onHover { hovering in
-            hovered = hovering
+        .studioCardSurface(isHovered: hovered, isHighlighted: isSelected, cornerRadius: StudioRadius.stage)
+        .contentShape(RoundedRectangle(cornerRadius: StudioRadius.stage, style: .continuous))
+        .onHover { isOver in
+            withAnimation(MotionTokens.resolve(.snappy, reduceMotion: reduceMotion, animationsEnabled: animationsEnabled)) {
+                hovered = isOver
+            }
         }
-        .onTapGesture {
-            onSelect()
-        }
+        .onTapGesture { onSelect() }
         .simultaneousGesture(
             TapGesture(count: 2).onEnded {
                 onSelect()
@@ -892,29 +1142,29 @@ private struct SidebarDisplayTile: View {
             }
         )
         .contextMenu {
-            Button(ui("Pop out window")) { onPopOut() }
+            Button(ui("Pop out window", language: language)) { onPopOut() }
                 .disabled(!session.online)
             Divider()
-            Button(ui("Save screenshot…")) { onSaveScreenshot() }
+            Button(ui("Save screenshot…", language: language)) { onSaveScreenshot() }
                 .disabled(!session.online || isSavingScreenshot)
-            Button(ui("Copy screenshot")) { onCopyScreenshot() }
+            Button(ui("Copy screenshot", language: language)) { onCopyScreenshot() }
                 .disabled(!session.online || isSavingScreenshot)
-            Button(ui("Move window here…")) { onMoveWindow() }
+            Button(ui("Move window here…", language: language)) { onMoveWindow() }
                 .disabled(!session.online)
             if session.expiresAt != nil {
-                Button(ui("Extend 30 min")) { onExtendLease() }
+                Button(ui("Extend 30 min", language: language)) { onExtendLease() }
             }
             Divider()
-            Button(ui("Copy session ID")) { onCopyID() }
+            Button(ui("Copy session ID", language: language)) { onCopyID() }
             Divider()
-            Button(ui("Close display"), role: .destructive) { onClose() }
+            Button(ui("Close display", language: language), role: .destructive) { onClose() }
         }
     }
 
-    private var statusDotColor: Color {
-        if !session.online { return Palette.warning }
-        if stream.paused { return Palette.dim }
-        return Palette.mint
+    private var statusTone: StudioStatusTone {
+        if !session.online || session.resolvedState == .expiring { return .warning }
+        if stream.paused { return .neutral }
+        return isSelected ? .accent : .live
     }
 }
 
@@ -922,15 +1172,24 @@ private struct SidebarDisplayTile: View {
 
 private struct LiveStageView: View {
     @ObservedObject var model: Dashboard
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.agentScreenLanguage) private var language
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.agentScreenAnimationsEnabled) private var animationsEnabled
+
     let session: DisplaySession
     @ObservedObject var stream: DisplayStream
     @Binding var dismissedMismatchBanner: Bool
+    let shutterOpacity: Double
+    let onTriggerShutter: () -> Void
     let run: (@escaping @MainActor () async throws -> Void) -> Void
 
     var body: some View {
+        let palette = StudioPalette.resolved(for: colorScheme)
+
         VStack(spacing: 0) {
-            stageCanvas
-            Rectangle().fill(Palette.line.opacity(0.70)).frame(height: 1)
+            stageCanvas(palette: palette)
+            Rectangle().fill(palette.borderHairline.color).frame(height: 1)
             StageStatusStrip(
                 model: model,
                 session: session,
@@ -941,7 +1200,7 @@ private struct LiveStageView: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
-    private var stageCanvas: some View {
+    private func stageCanvas(palette: StudioPalette) -> some View {
         GeometryReader { geo in
             let availW = max(1, geo.size.width - 32)
             let availH = max(1, geo.size.height - 32)
@@ -950,29 +1209,40 @@ private struct LiveStageView: View {
             let fittedH = (availW / availH > aspect) ? availH : availW / aspect
 
             ZStack {
-                Palette.canvas
+                palette.surfaceCanvas.color
 
                 ZStack {
-                    Palette.stage
+                    palette.previewBackdrop.color
 
-                    if session.online {
+                    if session.online && stream.issue == nil {
                         LiveDisplaySurfaceView(stream: stream, config: model.stageSinkConfig)
-                            .accessibilityLabel(ui("Live virtual display"))
-                    } else {
-                        DisplayDiagram(size: session.size)
-                            .opacity(0.35)
+                            .accessibilityLabel(ui("Live virtual display", language: language))
+                    } else if !session.online {
+                        DisplayStageGlyph(size: session.size, maxWidth: 160, maxHeight: 96, isOffline: true)
+                            .opacity(0.45)
                     }
 
-                    stageStateOverlay
+                    if shutterOpacity > 0 {
+                        Color.white
+                            .opacity(shutterOpacity)
+                            .allowsHitTesting(false)
+                    }
+
+                    stageStateOverlay(palette: palette)
                 }
                 .frame(width: max(1, fittedW.rounded()), height: max(1, fittedH.rounded()))
-                .clipShape(RoundedRectangle(cornerRadius: 10))
+                .clipShape(RoundedRectangle(cornerRadius: StudioRadius.stage, style: .continuous))
                 .overlay(
-                    RoundedRectangle(cornerRadius: 10)
-                        .strokeBorder(Palette.line, lineWidth: 1)
+                    RoundedRectangle(cornerRadius: StudioRadius.stage, style: .continuous)
+                        .strokeBorder(palette.borderStrong.color, lineWidth: 1)
                         .allowsHitTesting(false)
                 )
-                .shadow(color: Color.black.opacity(0.38), radius: 16, x: 0, y: 6)
+                .shadow(
+                    color: palette.shadowColor.color.opacity(palette.isDark ? 0.50 : 0.14),
+                    radius: 18,
+                    x: 0,
+                    y: 6
+                )
                 .contextMenu {
                     stageContextMenu
                 }
@@ -984,7 +1254,7 @@ private struct LiveStageView: View {
                     VStack {
                         HStack {
                             Spacer()
-                            mismatchBanner
+                            mismatchBanner(palette: palette)
                         }
                         .padding(14)
                         Spacer()
@@ -994,11 +1264,15 @@ private struct LiveStageView: View {
                 if let toast = model.toast {
                     VStack {
                         Spacer()
-                        ToastPillView(toast: toast)
-                            .padding(.bottom, 12)
+                        StudioToastView(
+                            text: toast.text,
+                            systemImage: toast.systemImage,
+                            isWarning: toast.isWarning
+                        )
+                        .padding(.bottom, 14)
                     }
                     .allowsHitTesting(false)
-                    .transition(.opacity)
+                    .transition(MotionTokens.floatingTransition(reduceMotion: reduceMotion, animationsEnabled: animationsEnabled))
                 }
             }
             .frame(width: geo.size.width, height: geo.size.height)
@@ -1006,212 +1280,220 @@ private struct LiveStageView: View {
     }
 
     @ViewBuilder
-    private var stageStateOverlay: some View {
+    private func stageStateOverlay(palette: StudioPalette) -> some View {
         if !session.online {
-            offlineCard
+            offlineCard(palette: palette)
         } else if let issue = stream.issue {
             if issue.code == .recordingPermission {
-                permissionCard
+                permissionCard(palette: palette)
             } else {
-                errorCard(issue)
+                errorCard(issue, palette: palette)
             }
         } else if stream.paused {
-            pausedCard
+            pausedCard(palette: palette)
         } else if stream.connecting && !stream.hasFrame {
             HStack(spacing: 8) {
-                ProgressView()
-                    .controlSize(.small)
-                Text(ui("Connecting to display…"))
-                    .font(.system(size: 12, weight: .medium))
-                    .foregroundStyle(Palette.dim)
+                ProgressView().controlSize(.small).colorScheme(.dark)
+                Text(ui("Connecting to display…", language: language))
+                    .font(StudioTypography.caption)
+                    .foregroundStyle(palette.hudInkPrimary.color)
             }
             .padding(.horizontal, 14)
             .padding(.vertical, 9)
-            .background(Palette.panel.opacity(0.92), in: Capsule())
-            .overlay(Capsule().strokeBorder(Palette.line, lineWidth: 1))
+            .background(palette.hudSurface.color, in: Capsule(style: .continuous))
+            .overlay(Capsule(style: .continuous).strokeBorder(palette.hudBorder.color, lineWidth: 1))
         }
     }
 
-    private var offlineCard: some View {
+    private func offlineCard(palette: StudioPalette) -> some View {
         VStack(spacing: 12) {
             Image(systemName: "exclamationmark.triangle")
                 .font(.system(size: 24, weight: .light))
-                .foregroundStyle(Palette.warning)
+                .foregroundStyle(StudioPalette.dark.statusWarning.color)
                 .accessibilityHidden(true)
-            Text(ui("This display is offline"))
-                .font(.system(size: 15, weight: .semibold))
-            Text(ui("Recreate it with the same name and resolution, or close it."))
-                .font(.system(size: 12))
-                .foregroundStyle(Palette.dim)
+            Text(ui("This display is offline", language: language))
+                .font(StudioTypography.cardTitle)
+                .foregroundStyle(palette.hudInkPrimary.color)
+            Text(ui("Recreate it with the same name and resolution, or close it.", language: language))
+                .font(StudioTypography.captionRegular)
+                .foregroundStyle(palette.hudInkSecondary.color)
                 .multilineTextAlignment(.center)
             HStack(spacing: 8) {
-                Button(ui("Recreate")) {
+                Button(ui("Recreate", language: language)) {
                     run { try await model.recreate(session) }
                 }
-                .buttonStyle(FilledButton())
+                .buttonStyle(StudioPrimaryButtonStyle(compact: true))
                 .disabled(model.creating)
-                Button(ui("Close display")) {
+                Button(ui("Close display", language: language)) {
                     model.pendingCloseSession = session
                 }
-                .buttonStyle(OutlineButton())
+                .buttonStyle(StageHUDSecondaryButtonStyle())
             }
         }
         .padding(22)
         .frame(maxWidth: 340)
-        .background(RoundedRectangle(cornerRadius: 12).fill(Palette.panel.opacity(0.95)))
-        .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(Palette.line, lineWidth: 1))
+        .background(RoundedRectangle(cornerRadius: StudioRadius.card, style: .continuous).fill(palette.hudSurface.color))
+        .overlay(RoundedRectangle(cornerRadius: StudioRadius.card, style: .continuous).strokeBorder(palette.hudBorder.color, lineWidth: 1))
         .padding(20)
     }
 
-    private var permissionCard: some View {
+    private func permissionCard(palette: StudioPalette) -> some View {
         VStack(spacing: 12) {
-            Image(systemName: "lock.shield")
-                .font(.system(size: 24, weight: .light))
-                .foregroundStyle(Palette.mint)
-                .accessibilityHidden(true)
-            Text(ui("Screen Recording permission required"))
-                .font(.system(size: 15, weight: .semibold))
+            ZStack {
+                Circle()
+                    .fill(StudioPalette.dark.statusWarningSoft.color)
+                    .frame(width: 44, height: 44)
+                Image(systemName: "record.circle")
+                    .font(.system(size: 18, weight: .medium))
+                    .foregroundStyle(StudioPalette.dark.statusWarning.color)
+            }
+            .accessibilityHidden(true)
+
+            Text(ui("Screen Recording permission required", language: language))
+                .font(StudioTypography.cardTitle)
+                .foregroundStyle(palette.hudInkPrimary.color)
                 .multilineTextAlignment(.center)
-            Text(ui("Allow AgentScreen to display live virtual screens right here."))
-                .font(.system(size: 12))
-                .foregroundStyle(Palette.dim)
+            Text(ui("Allow AgentScreen to display live virtual screens right here.", language: language))
+                .font(StudioTypography.captionRegular)
+                .foregroundStyle(palette.hudInkSecondary.color)
                 .multilineTextAlignment(.center)
             HStack(spacing: 8) {
-                Button(ui("Allow screen recording")) {
+                Button(ui("Allow screen recording", language: language)) {
                     stream.requestPermission()
                     model.refreshLocalPermissions()
                 }
-                .buttonStyle(FilledButton())
-                Button(ui("Open System Settings")) {
+                .buttonStyle(StudioPrimaryButtonStyle(compact: true))
+                Button(ui("Open System Settings", language: language)) {
                     stream.openScreenRecordingSettings()
                 }
-                .buttonStyle(OutlineButton())
+                .buttonStyle(StageHUDSecondaryButtonStyle())
             }
-            Button(ui("Check again")) {
+            Button(ui("Check again", language: language)) {
                 model.retryAllStreams()
             }
-            .buttonStyle(OutlineButton())
-            Text(ui("You may need to quit and reopen AgentScreen after enabling access."))
-                .font(.system(size: 11))
-                .foregroundStyle(Palette.dim.opacity(0.85))
+            .buttonStyle(StageHUDSecondaryButtonStyle())
+            Text(ui("You may need to quit and reopen AgentScreen after enabling access.", language: language))
+                .font(StudioTypography.captionRegular)
+                .foregroundStyle(palette.hudInkSecondary.color.opacity(0.8))
                 .multilineTextAlignment(.center)
         }
         .padding(22)
-        .frame(maxWidth: 370)
-        .background(RoundedRectangle(cornerRadius: 12).fill(Palette.panel.opacity(0.95)))
-        .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(Palette.line, lineWidth: 1))
+        .frame(maxWidth: 380)
+        .background(RoundedRectangle(cornerRadius: StudioRadius.card, style: .continuous).fill(palette.hudSurface.color))
+        .overlay(RoundedRectangle(cornerRadius: StudioRadius.card, style: .continuous).strokeBorder(palette.hudBorder.color, lineWidth: 1))
         .padding(20)
     }
 
-    private func errorCard(_ issue: DisplayFailure) -> some View {
+    private func errorCard(_ issue: DisplayFailure, palette: StudioPalette) -> some View {
         VStack(spacing: 12) {
             Image(systemName: "exclamationmark.triangle")
                 .font(.system(size: 22, weight: .light))
-                .foregroundStyle(Palette.warning)
+                .foregroundStyle(StudioPalette.dark.statusWarning.color)
                 .accessibilityHidden(true)
             Text(issue.localizedDescription)
-                .font(.system(size: 13))
-                .foregroundStyle(Palette.dim)
+                .font(StudioTypography.body)
+                .foregroundStyle(palette.hudInkSecondary.color)
                 .multilineTextAlignment(.center)
-            Button(ui("Try again")) {
+            Button(ui("Try again", language: language)) {
                 stream.retry()
             }
-            .buttonStyle(OutlineButton())
+            .buttonStyle(StageHUDSecondaryButtonStyle())
         }
         .padding(20)
         .frame(maxWidth: 340)
-        .background(RoundedRectangle(cornerRadius: 12).fill(Palette.panel.opacity(0.95)))
-        .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(Palette.line, lineWidth: 1))
+        .background(RoundedRectangle(cornerRadius: StudioRadius.card, style: .continuous).fill(palette.hudSurface.color))
+        .overlay(RoundedRectangle(cornerRadius: StudioRadius.card, style: .continuous).strokeBorder(palette.hudBorder.color, lineWidth: 1))
         .padding(20)
     }
 
-    private var pausedCard: some View {
+    private func pausedCard(palette: StudioPalette) -> some View {
         VStack(spacing: 12) {
             Image(systemName: "pause.fill")
                 .font(.system(size: 20, weight: .medium))
-                .foregroundStyle(Palette.dim)
+                .foregroundStyle(palette.hudInkSecondary.color)
                 .accessibilityHidden(true)
-            Text(ui("Paused"))
-                .font(.system(size: 14, weight: .semibold))
-            Button(ui("Resume")) {
+            Text(ui("Paused", language: language))
+                .font(StudioTypography.sectionTitle)
+                .foregroundStyle(palette.hudInkPrimary.color)
+            Button(ui("Resume", language: language)) {
                 model.setPaused(false, for: session)
             }
-            .buttonStyle(FilledButton())
+            .buttonStyle(StudioPrimaryButtonStyle(compact: true))
         }
         .padding(20)
-        .background(RoundedRectangle(cornerRadius: 12).fill(Palette.panel.opacity(0.94)))
-        .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(Palette.line, lineWidth: 1))
+        .background(RoundedRectangle(cornerRadius: StudioRadius.card, style: .continuous).fill(palette.hudSurface.color))
+        .overlay(RoundedRectangle(cornerRadius: StudioRadius.card, style: .continuous).strokeBorder(palette.hudBorder.color, lineWidth: 1))
     }
 
-    private var mismatchBanner: some View {
+    private func mismatchBanner(palette: StudioPalette) -> some View {
         HStack(spacing: 6) {
             Image(systemName: "exclamationmark.triangle.fill")
                 .font(.system(size: 10))
-                .foregroundStyle(Palette.warning)
-            Text(ui("Screenshots need service restart"))
-                .font(.system(size: 11, weight: .medium))
-                .foregroundStyle(Palette.text)
+                .foregroundStyle(StudioPalette.dark.statusWarning.color)
+            Text(ui("Screenshots need service restart", language: language))
+                .font(StudioTypography.caption)
+                .foregroundStyle(palette.hudInkPrimary.color)
             Button {
                 dismissedMismatchBanner = true
             } label: {
                 Image(systemName: "xmark")
                     .font(.system(size: 9, weight: .bold))
-                    .foregroundStyle(Palette.dim)
+                    .foregroundStyle(palette.hudInkSecondary.color)
             }
             .buttonStyle(.plain)
-            .accessibilityLabel(ui("Dismiss"))
+            .accessibilityLabel(ui("Dismiss", language: language))
         }
         .padding(.horizontal, 10)
         .padding(.vertical, 6)
-        .background(Palette.panel.opacity(0.92), in: Capsule())
-        .overlay(Capsule().strokeBorder(Palette.warning.opacity(0.45), lineWidth: 1))
-        .help(ui("The background service started before Screen Recording was granted. Close displays and restart the service if screenshots fail."))
+        .background(palette.hudSurface.color, in: Capsule(style: .continuous))
+        .overlay(Capsule(style: .continuous).strokeBorder(StudioPalette.dark.statusWarning.color.opacity(0.45), lineWidth: 1))
+        .help(ui("The background service started before Screen Recording was granted. Close displays and restart the service if screenshots fail.", language: language))
     }
 
     @ViewBuilder
     private var stageContextMenu: some View {
-        Button(ui("Pop out window")) {
-            model.showPreview(session)
-        }
-        .disabled(!session.online)
+        Button(ui("Pop out window", language: language)) { model.showPreview(session) }
+            .disabled(!session.online)
 
-        Button(stream.paused ? ui("Resume") : ui("Pause")) {
+        Button(ui(stream.paused ? "Resume" : "Pause", language: language)) {
             model.togglePaused(for: session)
         }
         .disabled(!session.online)
 
         Divider()
 
-        Button(ui("Save screenshot…")) {
+        Button(ui("Save screenshot…", language: language)) {
+            onTriggerShutter()
             run { try await model.screenshot(session) }
         }
         .disabled(!session.online || model.savingScreenshots.contains(session.id))
 
-        Button(ui("Copy screenshot")) {
+        Button(ui("Copy screenshot", language: language)) {
+            onTriggerShutter()
             run { try await model.copyScreenshot(session) }
         }
         .disabled(!session.online || model.savingScreenshots.contains(session.id))
 
-        Button(ui("Move window here…")) {
+        Button(ui("Move window here…", language: language)) {
             model.openMoveWindowPopover(for: session.id)
         }
         .disabled(!session.online)
 
         if session.expiresAt != nil {
-            Button(ui("Extend 30 min")) {
+            Button(ui("Extend 30 min", language: language)) {
                 run { try await model.renew(session, adding: 1800) }
             }
         }
 
         Divider()
 
-        Button(ui("Copy session ID")) {
+        Button(ui("Copy session ID", language: language)) {
             model.copySessionID(session)
         }
 
         Divider()
 
-        Button(ui("Close display"), role: .destructive) {
+        Button(ui("Close display", language: language), role: .destructive) {
             model.pendingCloseSession = session
         }
     }
@@ -1219,27 +1501,35 @@ private struct LiveStageView: View {
 
 private struct StageStatusStrip: View {
     @ObservedObject var model: Dashboard
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.agentScreenLanguage) private var language
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.agentScreenAnimationsEnabled) private var animationsEnabled
+
     let session: DisplaySession
     @ObservedObject var stream: DisplayStream
     let run: (@escaping @MainActor () async throws -> Void) -> Void
 
     @State private var showLocalStreamPopover = false
     @State private var pillHovered = false
+    @State private var copiedID = false
 
     var body: some View {
+        let palette = StudioPalette.resolved(for: colorScheme)
+
         HStack(spacing: 10) {
-            leftStatus
+            leftStatus(palette: palette)
             Spacer(minLength: 8)
-            rightActions
+            rightActions(palette: palette)
         }
         .padding(.horizontal, 12)
-        .frame(height: 32)
-        .background(Palette.panel)
+        .frame(height: 34)
+        .background(palette.surfaceElevated.color)
     }
 
-    private var leftStatus: some View {
+    private func leftStatus(palette: StudioPalette) -> some View {
         HStack(spacing: 8) {
-            streamStatusPill
+            streamStatusPill(palette: palette)
                 .popover(isPresented: $showLocalStreamPopover, arrowEdge: .top) {
                     StreamSettingsPopover(
                         model: model,
@@ -1254,11 +1544,11 @@ private struct StageStatusStrip: View {
                 ViewThatFits(in: .horizontal) {
                     HStack(spacing: 8) {
                         Text(verbatim: "·")
-                            .foregroundStyle(Palette.dim.opacity(0.6))
+                            .foregroundStyle(palette.inkTertiary.color)
                             .accessibilityHidden(true)
-                        Text(placementText)
-                            .font(.system(size: 11))
-                            .foregroundStyle(Palette.dim)
+                        Text(verbatim: placementText)
+                            .font(StudioTypography.captionRegular)
+                            .foregroundStyle(palette.inkSecondary.color)
                             .lineLimit(1)
                             .fixedSize(horizontal: true, vertical: false)
                     }
@@ -1268,129 +1558,166 @@ private struct StageStatusStrip: View {
         }
     }
 
-    private var streamStatusPill: some View {
+    private func streamStatusPill(palette: StudioPalette) -> some View {
         Button {
             showLocalStreamPopover.toggle()
         } label: {
             HStack(spacing: 6) {
-                Circle()
-                    .fill(statusColor)
-                    .frame(width: 6, height: 6)
-                    .accessibilityHidden(true)
-                Text(streamSummaryText)
-                    .font(.system(size: 11, weight: .medium))
-                    .foregroundStyle(Palette.text.opacity(0.92))
+                LiveSignalDot(
+                    tone: statusTone,
+                    pulsing: session.online && !stream.paused && stream.issue == nil,
+                    size: 5.5
+                )
+                Text(verbatim: streamSummaryText)
+                    .font(StudioTypography.caption)
+                    .foregroundStyle(palette.inkPrimary.color)
                     .monospacedDigit()
             }
             .padding(.horizontal, 8)
             .padding(.vertical, 3)
             .background(
-                (pillHovered || showLocalStreamPopover) ? Palette.elevated : Palette.stage,
-                in: Capsule()
+                (pillHovered || showLocalStreamPopover) ? palette.surfaceSubtle.color : palette.surfaceStage.color,
+                in: Capsule(style: .continuous)
             )
             .overlay(
-                Capsule().strokeBorder(
-                    (pillHovered || showLocalStreamPopover) ? Palette.dim.opacity(0.55) : Palette.line.opacity(0.8),
+                Capsule(style: .continuous).strokeBorder(
+                    (pillHovered || showLocalStreamPopover) ? palette.borderStrong.color : palette.borderHairline.color,
                     lineWidth: 1
                 )
             )
         }
         .buttonStyle(.plain)
         .fixedSize(horizontal: true, vertical: false)
-        .onHover { hovering in
-            pillHovered = hovering
-        }
-        .help(ui("Stream settings"))
+        .onHover { pillHovered = $0 }
+        .help(ui("Stream settings", language: language))
     }
 
-    private var rightActions: some View {
+    private func rightActions(palette: StudioPalette) -> some View {
         HStack(spacing: 8) {
             if let expires = session.expiresAt {
-                TimelineView(.periodic(from: .now, by: 1)) { context in
-                    let lease = DisplayUXMath.remainingLeaseLabel(expiresAt: expires, now: context.date)
-                    HStack(spacing: 4) {
-                        Image(systemName: "clock")
-                            .font(.system(size: 10))
-                        Text(lease.isExpiring ? ui("Expiring…") : lease.text)
-                            .font(.system(size: 11, weight: .medium, design: .monospaced))
-                    }
-                    .foregroundStyle(lease.isWarning ? Palette.warning : Palette.dim)
-                    .fixedSize(horizontal: true, vertical: false)
-                    .accessibilityLabel(ui("Time remaining"))
-                    .accessibilityValue(lease.isExpiring ? ui("Expiring…") : lease.text)
-                }
+                leaseCountdown(expiresAt: expires, palette: palette)
 
-                Button(ui("+30m")) {
+                Button(ui("+30m", language: language)) {
                     run { try await model.renew(session, adding: 1800) }
                 }
                 .buttonStyle(.plain)
-                .font(.system(size: 10, weight: .semibold, design: .monospaced))
-                .foregroundStyle(Palette.mint)
+                .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
+                .foregroundStyle(palette.accentInk.color)
                 .padding(.horizontal, 7)
-                .padding(.vertical, 2)
-                .background(Palette.mint.opacity(0.12), in: Capsule())
-                .overlay(Capsule().strokeBorder(Palette.mint.opacity(0.4), lineWidth: 1))
+                .padding(.vertical, 2.5)
+                .background(palette.accentSoft.color, in: Capsule(style: .continuous))
+                .overlay(Capsule(style: .continuous).strokeBorder(palette.accentBorder.color, lineWidth: 1))
                 .fixedSize(horizontal: true, vertical: false)
-                .help(ui("Extend 30 min"))
+                .help(ui("Extend 30 min", language: language))
             } else {
-                Text(ui("No limit"))
-                    .font(.system(size: 11))
-                    .foregroundStyle(Palette.dim.opacity(0.8))
+                Text(ui("No limit", language: language))
+                    .font(StudioTypography.captionRegular)
+                    .foregroundStyle(palette.inkTertiary.color)
                     .fixedSize(horizontal: true, vertical: false)
             }
 
             SmallIconActionButton(
-                systemImage: "doc.on.doc",
-                help: ui("Copy session ID")
+                systemImage: copiedID ? "checkmark" : "doc.on.doc",
+                highlighted: copiedID,
+                help: ui("Copy session ID", language: language)
             ) {
                 model.copySessionID(session)
+                copiedID = true
+                if animationsEnabled {
+                    Task {
+                        try? await Task.sleep(for: .milliseconds(1400))
+                        copiedID = false
+                    }
+                }
             }
+            .scaleEffect(
+                copiedID && MotionTokens.allowsSpatialMotion(reduceMotion: reduceMotion, animationsEnabled: animationsEnabled)
+                    ? 1.06
+                    : 1.0
+            )
+            .studioAnimation(.bouncyMicro, value: copiedID)
 
             SmallIconActionButton(
                 systemImage: "trash",
                 destructiveHover: true,
-                help: ui("Close display")
+                help: ui("Close display", language: language)
             ) {
                 model.pendingCloseSession = session
             }
         }
     }
 
-    private var statusColor: Color {
-        if !session.online || stream.issue != nil { return Palette.warning }
-        if stream.paused { return Palette.dim }
-        return Palette.mint
+    @ViewBuilder
+    private func leaseCountdown(expiresAt: Date, palette: StudioPalette) -> some View {
+        if !animationsEnabled {
+            let ref = session.createdAt ?? Date()
+            let lease = DisplayUXMath.remainingLeaseLabel(expiresAt: expiresAt, now: ref)
+            leaseLabelView(lease: lease, palette: palette)
+        } else {
+            TimelineView(.periodic(from: .now, by: 1)) { context in
+                let lease = DisplayUXMath.remainingLeaseLabel(expiresAt: expiresAt, now: context.date)
+                leaseLabelView(lease: lease, palette: palette)
+            }
+        }
+    }
+
+    private func leaseLabelView(
+        lease: (text: String, isExpiring: Bool, isWarning: Bool),
+        palette: StudioPalette
+    ) -> some View {
+        HStack(spacing: 4) {
+            Image(systemName: "clock")
+                .font(.system(size: 10))
+            Text(verbatim: lease.isExpiring ? ui("Expiring…", language: language) : lease.text)
+                .studioMetricStyle()
+        }
+        .foregroundStyle(lease.isWarning ? palette.statusWarning.color : palette.inkSecondary.color)
+        .fixedSize(horizontal: true, vertical: false)
+        .accessibilityLabel(ui("Time remaining", language: language))
+        .accessibilityValue(lease.isExpiring ? ui("Expiring…", language: language) : lease.text)
+    }
+
+    private var statusTone: StudioStatusTone {
+        if !session.online || stream.issue != nil { return .warning }
+        if stream.paused { return .neutral }
+        return .live
     }
 
     private var streamSummaryText: String {
-        if !session.online { return ui("Offline") }
-        if stream.paused { return ui("Paused") }
-        if stream.issue != nil { return ui("Stream unavailable") }
-        let mode = model.stageNativeSize ? ui("Native") : ui("Auto")
-        return "\(ui("Live")) · \(model.stageFPS) FPS · \(mode)"
+        if !session.online { return ui("Offline", language: language) }
+        if stream.paused { return ui("Paused", language: language) }
+        if stream.issue != nil { return ui("Stream unavailable", language: language) }
+        let mode = ui(model.stageNativeSize ? "Native" : "Auto", language: language)
+        return "\(ui("Live", language: language)) · \(model.stageFPS) FPS · \(mode)"
     }
 
     private var relativePlacementLabel: String? {
         guard let bounds = session.bounds else { return nil }
-        let mainRect = CGDisplayBounds(CGMainDisplayID())
-        guard mainRect.width > 0, mainRect.height > 0 else { return nil }
-        let reference = DisplayRect(
-            x: Int(mainRect.minX.rounded()),
-            y: Int(mainRect.minY.rounded()),
-            width: Int(mainRect.width.rounded()),
-            height: Int(mainRect.height.rounded())
-        )
+        let reference: DisplayRect
+        if model.isFixtureMode {
+            reference = DisplayRect(x: 0, y: 0, width: 1440, height: 900)
+        } else {
+            let mainRect = CGDisplayBounds(CGMainDisplayID())
+            guard mainRect.width > 0, mainRect.height > 0 else { return nil }
+            reference = DisplayRect(
+                x: Int(mainRect.minX.rounded()),
+                y: Int(mainRect.minY.rounded()),
+                width: Int(mainRect.width.rounded()),
+                height: Int(mainRect.height.rounded())
+            )
+        }
         switch DisplayUXMath.relativePlacement(of: bounds, relativeTo: reference) {
-        case .right: return ui("Right of main screen")
-        case .left: return ui("Left of main screen")
-        case .above: return ui("Above main screen")
-        case .below: return ui("Below main screen")
-        case .secondary: return ui("Secondary display")
+        case .right: return ui("Right of main screen", language: language)
+        case .left: return ui("Left of main screen", language: language)
+        case .above: return ui("Above main screen", language: language)
+        case .below: return ui("Below main screen", language: language)
+        case .secondary: return ui("Secondary display", language: language)
         }
     }
 }
 
 private struct SmallIconActionButton: View {
+    @Environment(\.colorScheme) private var colorScheme
     let systemImage: String
     var highlighted: Bool = false
     var destructiveHover: Bool = false
@@ -1401,39 +1728,43 @@ private struct SmallIconActionButton: View {
     @State private var hovered = false
 
     var body: some View {
+        let palette = StudioPalette.resolved(for: colorScheme)
+
         Button(action: action) {
             Image(systemName: systemImage)
                 .font(.system(size: 11, weight: .medium))
                 .frame(width: 24, height: 22)
-                .foregroundStyle(foregroundColor)
+                .foregroundStyle(foregroundColor(palette: palette))
                 .background(
-                    (!disabled && hovered) ? Palette.elevated : Color.clear,
-                    in: RoundedRectangle(cornerRadius: 5)
+                    (!disabled && hovered) ? palette.surfaceSubtle.color : .clear,
+                    in: RoundedRectangle(cornerRadius: 5, style: .continuous)
                 )
         }
         .buttonStyle(.plain)
         .disabled(disabled)
-        .onHover { hovering in
-            hovered = hovering
-        }
+        .onHover { hovered = $0 }
         .help(help)
         .accessibilityLabel(help)
     }
 
-    private var foregroundColor: Color {
-        if disabled { return Palette.dim.opacity(0.45) }
-        if hovered && destructiveHover { return Palette.danger }
-        if highlighted { return Palette.mint }
-        if hovered { return Palette.text }
-        return Palette.dim
+    private func foregroundColor(palette: StudioPalette) -> Color {
+        if disabled { return palette.inkTertiary.color.opacity(0.45) }
+        if hovered && destructiveHover { return palette.statusDanger.color }
+        if highlighted { return palette.accentInk.color }
+        if hovered { return palette.inkPrimary.color }
+        return palette.inkSecondary.color
     }
 }
 
-// MARK: - Wall / Multiview Layout
+// MARK: - Wall / Multiview Layout (Eager Grid for Deterministic Snapshots)
 
 private struct DisplayWallView: View {
     @ObservedObject var model: Dashboard
+    @Environment(\.agentScreenAnimationsEnabled) private var animationsEnabled
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
     let sessions: [DisplaySession]
+    let onTriggerShutter: () -> Void
     let run: (@escaping @MainActor () async throws -> Void) -> Void
 
     var body: some View {
@@ -1452,74 +1783,86 @@ private struct DisplayWallView: View {
                     geo.size.height - outerPadding * 2 - CGFloat(rows - 1) * spacing
                 )
                 let tileHeight = max(210, (availableHeight / CGFloat(rows)).rounded(.down))
-                let gridColumns = Array(repeating: GridItem(.flexible(), spacing: spacing), count: columns)
+                let chunked: [[DisplaySession]] = stride(from: 0, to: sessions.count, by: columns).map { start in
+                    Array(sessions[start..<min(start + columns, sessions.count)])
+                }
 
-                ScrollView {
-                    LazyVGrid(columns: gridColumns, spacing: spacing) {
-                        ForEach(sessions) { session in
-                            WallDisplayTile(
-                                session: session,
-                                isSelected: session.id == model.selectedSession?.id,
-                                isPoppedOut: model.popoutSessionIDs.contains(session.id),
-                                isSavingScreenshot: model.savingScreenshots.contains(session.id),
-                                screenRecordingGranted: model.localScreenRecordingGranted,
-                                showsCursor: model.stageShowsCursor,
-                                stream: model.streamHub.stream(for: session),
-                                onSelect: {
-                                    model.selectedSessionID = session.id
-                                },
-                                onFocusStage: {
-                                    model.selectedSessionID = session.id
-                                    model.layoutMode = .stage
-                                },
-                                onPopOut: {
-                                    model.selectedSessionID = session.id
-                                    model.showPreview(session)
-                                },
-                                onSaveScreenshot: {
-                                    run { try await model.screenshot(session) }
-                                },
-                                onCopyScreenshot: {
-                                    run { try await model.copyScreenshot(session) }
-                                },
-                                onMoveWindow: {
-                                    model.openMoveWindowPopover(for: session.id)
-                                },
-                                onExtendLease: {
-                                    run { try await model.renew(session, adding: 1800) }
-                                },
-                                onRecreate: {
-                                    run { try await model.recreate(session) }
-                                },
-                                onRequestPermission: {
-                                    SystemPermissions.requestScreenRecording()
-                                    model.retryAllStreams()
-                                },
-                                onOpenScreenRecordingSettings: {
-                                    SystemPermissions.openScreenRecordingSettings()
-                                },
-                                onResume: {
-                                    model.setPaused(false, for: session)
-                                },
-                                onCopyID: {
-                                    model.copySessionID(session)
-                                },
-                                onClose: {
-                                    model.pendingCloseSession = session
+                let eagerGrid = VStack(spacing: spacing) {
+                    ForEach(Array(chunked.enumerated()), id: \.offset) { _, row in
+                        HStack(spacing: spacing) {
+                            ForEach(row) { session in
+                                WallDisplayTile(
+                                    session: session,
+                                    isSelected: session.id == model.selectedSession?.id,
+                                    isPoppedOut: model.popoutSessionIDs.contains(session.id),
+                                    isSavingScreenshot: model.savingScreenshots.contains(session.id),
+                                    screenRecordingGranted: model.localScreenRecordingGranted,
+                                    showsCursor: model.stageShowsCursor,
+                                    stream: model.streamHub.stream(for: session),
+                                    onSelect: { model.selectedSessionID = session.id },
+                                    onFocusStage: {
+                                        model.selectedSessionID = session.id
+                                        model.layoutMode = .stage
+                                    },
+                                    onPopOut: {
+                                        model.selectedSessionID = session.id
+                                        model.showPreview(session)
+                                    },
+                                    onSaveScreenshot: {
+                                        onTriggerShutter()
+                                        run { try await model.screenshot(session) }
+                                    },
+                                    onCopyScreenshot: {
+                                        onTriggerShutter()
+                                        run { try await model.copyScreenshot(session) }
+                                    },
+                                    onMoveWindow: { model.openMoveWindowPopover(for: session.id) },
+                                    onExtendLease: { run { try await model.renew(session, adding: 1800) } },
+                                    onRecreate: { run { try await model.recreate(session) } },
+                                    onRequestPermission: {
+                                        model.requestScreenRecordingPermission()
+                                        model.retryAllStreams()
+                                    },
+                                    onOpenScreenRecordingSettings: {
+                                        SystemPermissions.openScreenRecordingSettings()
+                                    },
+                                    onResume: { model.setPaused(false, for: session) },
+                                    onCopyID: { model.copySessionID(session) },
+                                    onClose: { model.pendingCloseSession = session }
+                                )
+                                .frame(maxWidth: .infinity)
+                                .frame(height: tileHeight)
+                            }
+                            if row.count < columns {
+                                ForEach(0..<(columns - row.count), id: \.self) { _ in
+                                    Color.clear.frame(maxWidth: .infinity)
                                 }
-                            )
-                            .frame(height: tileHeight)
+                            }
                         }
                     }
-                    .padding(outerPadding)
+                }
+                .padding(outerPadding)
+
+                if animationsEnabled {
+                    ScrollView { eagerGrid }
+                } else {
+                    VStack(spacing: 0) {
+                        eagerGrid
+                        Spacer(minLength: 0)
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
                 }
             }
 
             if let toast = model.toast {
-                ToastPillView(toast: toast)
-                    .padding(.bottom, 14)
-                    .allowsHitTesting(false)
-                    .transition(.opacity)
+                StudioToastView(
+                    text: toast.text,
+                    systemImage: toast.systemImage,
+                    isWarning: toast.isWarning
+                )
+                .padding(.bottom, 14)
+                .allowsHitTesting(false)
+                .transition(MotionTokens.floatingTransition(reduceMotion: reduceMotion, animationsEnabled: animationsEnabled))
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -1527,6 +1870,11 @@ private struct DisplayWallView: View {
 }
 
 private struct WallDisplayTile: View {
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.agentScreenLanguage) private var language
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.agentScreenAnimationsEnabled) private var animationsEnabled
+
     let session: DisplaySession
     let isSelected: Bool
     let isPoppedOut: Bool
@@ -1555,26 +1903,39 @@ private struct WallDisplayTile: View {
     }
 
     var body: some View {
+        let palette = StudioPalette.resolved(for: colorScheme)
+
         VStack(spacing: 0) {
             ZStack {
-                Palette.stage
+                palette.previewBackdrop.color
 
                 if session.online && screenRecordingGranted {
-                    DisplayDiagram(size: session.size)
-                        .opacity(stream.hasFrame ? 0 : 0.55)
-                    LiveDisplaySurfaceView(stream: stream, config: wallConfig)
-                        .allowsHitTesting(false)
-                        .accessibilityLabel(ui("Live virtual display"))
+                    if !stream.hasFrame {
+                        DisplayStageGlyph(size: session.size, maxWidth: 120, maxHeight: 68)
+                            .opacity(0.6)
+                    }
+                    if stream.issue == nil {
+                        LiveDisplaySurfaceView(stream: stream, config: wallConfig)
+                            .allowsHitTesting(false)
+                            .accessibilityLabel(ui("Live virtual display", language: language))
+                    }
 
                     if let issue = stream.issue {
                         wallOverlayPill(
-                            icon: issue.code == .recordingPermission ? "lock.shield" : "exclamationmark.triangle",
-                            text: issue.code == .recordingPermission
-                                ? ui("Screen Recording required")
-                                : ui("Stream unavailable"),
-                            actionTitle: issue.code == .recordingPermission
-                                ? ui("Allow screen recording")
-                                : ui("Try again"),
+                            palette: palette,
+                            icon: issue.code == .recordingPermission ? "record.circle" : "exclamationmark.triangle",
+                            text: ui(
+                                issue.code == .recordingPermission
+                                    ? "Screen Recording required"
+                                    : "Stream unavailable",
+                                language: language
+                            ),
+                            actionTitle: ui(
+                                issue.code == .recordingPermission
+                                    ? "Allow screen recording"
+                                    : "Try again",
+                                language: language
+                            ),
                             action: {
                                 if issue.code == .recordingPermission {
                                     onRequestPermission()
@@ -1582,35 +1943,38 @@ private struct WallDisplayTile: View {
                                     stream.retry()
                                 }
                             },
-                            secondaryTitle: issue.code == .recordingPermission ? ui("Open System Settings") : nil,
+                            secondaryTitle: issue.code == .recordingPermission ? ui("Open System Settings", language: language) : nil,
                             secondaryAction: issue.code == .recordingPermission ? onOpenScreenRecordingSettings : nil
                         )
                     } else if stream.paused {
                         wallOverlayPill(
+                            palette: palette,
                             icon: "pause.fill",
-                            text: ui("Paused"),
-                            actionTitle: ui("Resume"),
+                            text: ui("Paused", language: language),
+                            actionTitle: ui("Resume", language: language),
                             action: onResume
                         )
                     }
                 } else if !session.online {
-                    DisplayDiagram(size: session.size)
-                        .opacity(0.35)
+                    DisplayStageGlyph(size: session.size, maxWidth: 120, maxHeight: 68, isOffline: true)
+                        .opacity(0.45)
                     wallOverlayPill(
+                        palette: palette,
                         icon: "exclamationmark.triangle",
-                        text: ui("Offline"),
-                        actionTitle: ui("Recreate"),
+                        text: ui("Offline", language: language),
+                        actionTitle: ui("Recreate", language: language),
                         action: onRecreate
                     )
                 } else {
-                    DisplayDiagram(size: session.size)
-                        .opacity(0.45)
+                    DisplayStageGlyph(size: session.size, maxWidth: 120, maxHeight: 68)
+                        .opacity(0.5)
                     wallOverlayPill(
-                        icon: "lock.shield",
-                        text: ui("Screen Recording required"),
-                        actionTitle: ui("Allow screen recording"),
+                        palette: palette,
+                        icon: "record.circle",
+                        text: ui("Screen Recording required", language: language),
+                        actionTitle: ui("Allow screen recording", language: language),
                         action: onRequestPermission,
-                        secondaryTitle: ui("Open System Settings"),
+                        secondaryTitle: ui("Open System Settings", language: language),
                         secondaryAction: onOpenScreenRecordingSettings
                     )
                 }
@@ -1618,23 +1982,21 @@ private struct WallDisplayTile: View {
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .clipped()
 
-            Rectangle().fill(Palette.line.opacity(0.65)).frame(height: 1)
+            Rectangle().fill(palette.borderHairline.color).frame(height: 1)
 
             HStack(spacing: 8) {
-                Circle()
-                    .fill(statusDotColor)
-                    .frame(width: 6, height: 6)
-                    .accessibilityHidden(true)
-                Text(session.name)
-                    .font(.system(size: 12, weight: .semibold))
+                LiveSignalDot(tone: statusTone, pulsing: false, size: 5.5)
+                Text(verbatim: session.name)
+                    .font(StudioTypography.caption)
+                    .foregroundStyle(palette.inkPrimary.color)
                     .lineLimit(1)
                     .truncationMode(.tail)
-                Text(session.size.label)
-                    .font(.system(size: 11, design: .monospaced))
-                    .foregroundStyle(Palette.dim)
+                Text(verbatim: session.size.label)
+                    .studioMicroMetricStyle()
+                    .foregroundStyle(palette.inkSecondary.color)
                     .fixedSize()
                 if let expires = session.expiresAt {
-                    CompactLeaseBadge(expiresAt: expires)
+                    CompactLeaseBadge(expiresAt: expires, referenceDate: session.createdAt)
                 }
 
                 Spacer(minLength: 6)
@@ -1642,83 +2004,73 @@ private struct WallDisplayTile: View {
                 HStack(spacing: 4) {
                     SmallIconActionButton(
                         systemImage: "rectangle",
-                        help: ui("Focus in Stage"),
+                        help: ui("Focus in Stage", language: language),
                         action: onFocusStage
                     )
                     SmallIconActionButton(
                         systemImage: "pip.enter",
                         highlighted: isPoppedOut,
                         disabled: !session.online,
-                        help: ui("Pop out window"),
+                        help: ui("Pop out window", language: language),
                         action: onPopOut
                     )
                     SmallIconActionButton(
                         systemImage: "camera",
                         disabled: !session.online || isSavingScreenshot,
-                        help: ui("Save screenshot…"),
+                        help: ui("Save screenshot…", language: language),
                         action: onSaveScreenshot
                     )
                     SmallIconActionButton(
                         systemImage: "trash",
                         destructiveHover: true,
-                        help: ui("Close display"),
+                        help: ui("Close display", language: language),
                         action: onClose
                     )
                 }
             }
             .padding(.horizontal, 10)
             .frame(height: 36)
-            .background(Palette.panel)
+            .background(palette.surfaceElevated.color)
         }
-        .clipShape(RoundedRectangle(cornerRadius: 10))
-        .overlay(
-            RoundedRectangle(cornerRadius: 10)
-                .strokeBorder(
-                    isSelected ? Palette.mint : (hovered ? Palette.dim.opacity(0.55) : Palette.line),
-                    lineWidth: isSelected ? 1.5 : 1
-                )
-                .allowsHitTesting(false)
-        )
-        .contentShape(RoundedRectangle(cornerRadius: 10))
-        .onHover { hovering in
-            hovered = hovering
-        }
-        .onTapGesture {
-            onSelect()
-        }
-        .simultaneousGesture(
-            TapGesture(count: 2).onEnded {
-                onFocusStage()
+        .clipShape(RoundedRectangle(cornerRadius: StudioRadius.hud, style: .continuous))
+        .studioCardSurface(isHovered: hovered, isHighlighted: isSelected, cornerRadius: StudioRadius.hud)
+        .contentShape(RoundedRectangle(cornerRadius: StudioRadius.hud, style: .continuous))
+        .onHover { isOver in
+            withAnimation(MotionTokens.resolve(.snappy, reduceMotion: reduceMotion, animationsEnabled: animationsEnabled)) {
+                hovered = isOver
             }
-        )
+        }
+        .onTapGesture { onSelect() }
+        .simultaneousGesture(TapGesture(count: 2).onEnded { onFocusStage() })
         .contextMenu {
-            Button(ui("Focus in Stage")) { onFocusStage() }
-            Button(ui("Pop out window")) { onPopOut() }
+            Button(ui("Focus in Stage", language: language)) { onFocusStage() }
+            Button(ui("Pop out window", language: language)) { onPopOut() }
                 .disabled(!session.online)
             Divider()
-            Button(ui("Save screenshot…")) { onSaveScreenshot() }
+            Button(ui("Save screenshot…", language: language)) { onSaveScreenshot() }
                 .disabled(!session.online || isSavingScreenshot)
-            Button(ui("Copy screenshot")) { onCopyScreenshot() }
+            Button(ui("Copy screenshot", language: language)) { onCopyScreenshot() }
                 .disabled(!session.online || isSavingScreenshot)
-            Button(ui("Move window here…")) { onMoveWindow() }
+            Button(ui("Move window here…", language: language)) { onMoveWindow() }
                 .disabled(!session.online)
             if session.expiresAt != nil {
-                Button(ui("Extend 30 min")) { onExtendLease() }
+                Button(ui("Extend 30 min", language: language)) { onExtendLease() }
             }
             Divider()
-            Button(ui("Copy session ID")) { onCopyID() }
+            Button(ui("Copy session ID", language: language)) { onCopyID() }
             Divider()
-            Button(ui("Close display"), role: .destructive) { onClose() }
+            Button(ui("Close display", language: language), role: .destructive) { onClose() }
         }
     }
 
-    private var statusDotColor: Color {
-        if !session.online { return Palette.warning }
-        if stream.paused { return Palette.dim }
-        return Palette.mint
+    private var statusTone: StudioStatusTone {
+        if !session.online || session.resolvedState == .expiring { return .warning }
+        if stream.paused { return .neutral }
+        return isSelected ? .accent : .live
     }
 
     private func wallOverlayPill(
+        palette: StudioPalette,
         icon: String,
         text: String,
         actionTitle: String,
@@ -1730,132 +2082,170 @@ private struct WallDisplayTile: View {
             HStack(spacing: 6) {
                 Image(systemName: icon)
                     .font(.system(size: 12))
-                    .foregroundStyle(Palette.warning)
-                Text(text)
-                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(StudioPalette.dark.statusWarning.color)
+                Text(verbatim: text)
+                    .font(StudioTypography.caption)
+                    .foregroundStyle(palette.hudInkPrimary.color)
             }
             HStack(spacing: 6) {
                 Button(actionTitle, action: action)
-                    .buttonStyle(OutlineButton())
+                    .buttonStyle(StageHUDSecondaryButtonStyle())
                 if let secondaryTitle, let secondaryAction {
                     Button(secondaryTitle, action: secondaryAction)
-                        .buttonStyle(OutlineButton())
+                        .buttonStyle(StageHUDSecondaryButtonStyle())
                 }
             }
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 10)
-        .background(RoundedRectangle(cornerRadius: 10).fill(Palette.panel.opacity(0.92)))
-        .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(Palette.line, lineWidth: 1))
+        .background(RoundedRectangle(cornerRadius: StudioRadius.stage, style: .continuous).fill(palette.hudSurface.color))
+        .overlay(RoundedRectangle(cornerRadius: StudioRadius.stage, style: .continuous).strokeBorder(palette.hudBorder.color, lineWidth: 1))
     }
 }
 
-// MARK: - Stream & Display Settings Popover
+// MARK: - Stream Settings Popover
 
 private struct StreamSettingsPopover: View {
     @ObservedObject var model: Dashboard
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.agentScreenLanguage) private var language
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.agentScreenAnimationsEnabled) private var animationsEnabled
+
     let session: DisplaySession
     @ObservedObject var stream: DisplayStream
     @Binding var isPresented: Bool
     let run: (@escaping @MainActor () async throws -> Void) -> Void
 
+    @Namespace private var fpsNamespace
+
     var body: some View {
+        let palette = StudioPalette.resolved(for: colorScheme)
+
         VStack(alignment: .leading, spacing: 12) {
             VStack(alignment: .leading, spacing: 6) {
-                Text(ui("Frame rate"))
-                    .font(.system(size: 11, weight: .medium))
-                    .foregroundStyle(Palette.dim)
-                Picker(ui("Frame rate"), selection: $model.stageFPS) {
-                    Text(verbatim: "15").tag(15)
-                    Text(verbatim: "30").tag(30)
-                    Text(verbatim: "60").tag(60)
+                Text(ui("Frame rate", language: language))
+                    .font(StudioTypography.caption)
+                    .foregroundStyle(palette.inkSecondary.color)
+
+                HStack(spacing: 2) {
+                    ForEach([15, 30, 60], id: \.self) { rate in
+                        let selected = model.stageFPS == rate
+                        Button {
+                            withAnimation(MotionTokens.resolve(.snappy, reduceMotion: reduceMotion, animationsEnabled: animationsEnabled)) {
+                                model.stageFPS = rate
+                            }
+                        } label: {
+                            Text(verbatim: "\(rate)")
+                                .studioMicroMetricStyle()
+                                .foregroundStyle(selected ? palette.inkPrimary.color : palette.inkSecondary.color)
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 5)
+                                .background {
+                                    if selected {
+                                        RoundedRectangle(cornerRadius: StudioRadius.chip, style: .continuous)
+                                            .fill(palette.surfaceElevated.color)
+                                            .matchedGeometryEffect(id: "stage-fps", in: fpsNamespace)
+                                    }
+                                }
+                        }
+                        .buttonStyle(.plain)
+                    }
                 }
-                .labelsHidden()
-                .pickerStyle(.segmented)
-                .accessibilityLabel(ui("Preview frame rate"))
+                .padding(2.5)
+                .background(RoundedRectangle(cornerRadius: StudioRadius.control, style: .continuous).fill(palette.surfaceSubtle.color))
+                .accessibilityLabel(ui("Preview frame rate", language: language))
             }
 
             VStack(alignment: .leading, spacing: 8) {
-                Toggle(ui("Native resolution"), isOn: $model.stageNativeSize)
-                    .toggleStyle(.checkbox)
-                    .font(.system(size: 12))
-                Toggle(ui("Show cursor"), isOn: $model.stageShowsCursor)
-                    .toggleStyle(.checkbox)
-                    .font(.system(size: 12))
+                HStack {
+                    Text(ui("Native resolution", language: language))
+                        .font(StudioTypography.caption)
+                        .foregroundStyle(palette.inkPrimary.color)
+                    Spacer()
+                    StudioSwitch(isOn: $model.stageNativeSize)
+                }
+                HStack {
+                    Text(ui("Show cursor", language: language))
+                        .font(StudioTypography.caption)
+                        .foregroundStyle(palette.inkPrimary.color)
+                    Spacer()
+                    StudioSwitch(isOn: $model.stageShowsCursor)
+                }
             }
 
             Button {
                 model.togglePaused(for: session)
             } label: {
                 Label(
-                    stream.paused ? ui("Resume") : ui("Pause"),
+                    ui(stream.paused ? "Resume" : "Pause", language: language),
                     systemImage: stream.paused ? "play.fill" : "pause.fill"
                 )
                 .frame(maxWidth: .infinity)
             }
-            .buttonStyle(OutlineButton())
+            .buttonStyle(StudioSecondaryButtonStyle(compact: true))
             .disabled(!session.online)
 
-            Divider()
+            Rectangle().fill(palette.borderHairline.color).frame(height: 1)
 
             VStack(alignment: .leading, spacing: 6) {
-                Text(ui("Lease"))
-                    .font(.system(size: 11, weight: .medium))
-                    .foregroundStyle(Palette.dim)
+                Text(ui("Lease", language: language))
+                    .font(StudioTypography.caption)
+                    .foregroundStyle(palette.inkSecondary.color)
                 if session.expiresAt != nil {
                     HStack(spacing: 8) {
                         Button {
                             isPresented = false
                             run { try await model.renew(session, adding: 1800) }
                         } label: {
-                            Text(ui("+30m"))
+                            Text(ui("+30m", language: language))
                                 .frame(maxWidth: .infinity)
                         }
-                        .buttonStyle(OutlineButton())
+                        .buttonStyle(StudioSecondaryButtonStyle(compact: true))
 
                         Button {
                             isPresented = false
                             run { try await model.renew(session, adding: 3600) }
                         } label: {
-                            Text(ui("+1h"))
+                            Text(ui("+1h", language: language))
                                 .frame(maxWidth: .infinity)
                         }
-                        .buttonStyle(OutlineButton())
+                        .buttonStyle(StudioSecondaryButtonStyle(compact: true))
                     }
                 } else {
-                    Text(ui("No limit"))
-                        .font(.system(size: 12))
-                        .foregroundStyle(Palette.dim)
+                    Text(ui("No limit", language: language))
+                        .font(StudioTypography.captionRegular)
+                        .foregroundStyle(palette.inkTertiary.color)
                 }
             }
 
-            Divider()
+            Rectangle().fill(palette.borderHairline.color).frame(height: 1)
 
             VStack(alignment: .leading, spacing: 2) {
-                HoverPopoverActionRow(title: ui("Copy session ID"), systemImage: "doc.on.doc") {
+                HoverPopoverActionRow(title: ui("Copy session ID", language: language), systemImage: "doc.on.doc") {
                     isPresented = false
                     model.copySessionID(session)
                 }
-                HoverPopoverActionRow(title: ui("Copy screenshot command"), systemImage: "terminal") {
+                HoverPopoverActionRow(title: ui("Copy screenshot command", language: language), systemImage: "terminal") {
                     isPresented = false
                     model.copyCLISnippet(
                         "agentscreen screenshot \(session.id.uuidString) --output screenshot.png",
-                        label: ui("screenshot command")
+                        label: ui("screenshot command", language: language)
                     )
                 }
-                HoverPopoverActionRow(title: ui("Copy move command"), systemImage: "terminal") {
+                HoverPopoverActionRow(title: ui("Copy move command", language: language), systemImage: "terminal") {
                     isPresented = false
                     model.copyCLISnippet(
                         "agentscreen move \(session.id.uuidString) --pid <PID>",
-                        label: ui("move command")
+                        label: ui("move command", language: language)
                     )
                 }
             }
 
-            Divider()
+            Rectangle().fill(palette.borderHairline.color).frame(height: 1)
 
             HoverPopoverActionRow(
-                title: ui("Close display"),
+                title: ui("Close display", language: language),
                 systemImage: "trash",
                 destructive: true
             ) {
@@ -1864,14 +2254,13 @@ private struct StreamSettingsPopover: View {
             }
         }
         .padding(14)
-        .frame(width: 248)
-        .background(Palette.panel)
-        .foregroundStyle(Palette.text)
-        .tint(Palette.mint)
+        .frame(width: 252)
+        .background(palette.surfaceElevated.color)
     }
 }
 
 private struct HoverPopoverActionRow: View {
+    @Environment(\.colorScheme) private var colorScheme
     let title: String
     let systemImage: String
     var destructive: Bool = false
@@ -1880,36 +2269,41 @@ private struct HoverPopoverActionRow: View {
     @State private var hovered = false
 
     var body: some View {
+        let palette = StudioPalette.resolved(for: colorScheme)
+
         Button(action: action) {
             HStack(spacing: 7) {
                 Image(systemName: systemImage)
                     .font(.system(size: 11))
-                    .foregroundStyle(destructive ? Palette.danger : Palette.dim)
+                    .foregroundStyle(destructive ? palette.statusDanger.color : palette.inkSecondary.color)
                     .frame(width: 14)
-                Text(title)
-                    .font(.system(size: 12, weight: destructive ? .medium : .regular))
-                    .foregroundStyle(destructive ? Palette.danger : Palette.text)
+                Text(verbatim: title)
+                    .font(StudioTypography.caption)
+                    .foregroundStyle(destructive ? palette.statusDanger.color : palette.inkPrimary.color)
                 Spacer()
             }
             .padding(.horizontal, 6)
             .padding(.vertical, 5)
             .background(
-                hovered ? (destructive ? Palette.danger.opacity(0.14) : Palette.elevated) : Color.clear,
-                in: RoundedRectangle(cornerRadius: 6)
+                hovered
+                    ? (destructive ? palette.statusDangerSoft.color : palette.surfaceSubtle.color)
+                    : .clear,
+                in: RoundedRectangle(cornerRadius: StudioRadius.chip, style: .continuous)
             )
-            .contentShape(RoundedRectangle(cornerRadius: 6))
+            .contentShape(RoundedRectangle(cornerRadius: StudioRadius.chip, style: .continuous))
         }
         .buttonStyle(.plain)
-        .onHover { hovering in
-            hovered = hovering
-        }
+        .onHover { hovered = $0 }
     }
 }
 
-// MARK: - Move Window Popover
+// MARK: - Move Window Popover (Preserving 100% of WindowInventory Workflow)
 
 private struct MoveWindowPopover: View {
     @ObservedObject var model: Dashboard
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.agentScreenLanguage) private var language
+
     let session: DisplaySession
     let run: (@escaping @MainActor () async throws -> Void) -> Void
 
@@ -1930,22 +2324,25 @@ private struct MoveWindowPopover: View {
     }
 
     var body: some View {
+        let palette = StudioPalette.resolved(for: colorScheme)
+
         VStack(alignment: .leading, spacing: 10) {
             HStack {
-                Text(ui("Move window here"))
-                    .font(.system(size: 13, weight: .semibold))
+                Text(ui("Move window here", language: language))
+                    .font(StudioTypography.bodySemibold)
+                    .foregroundStyle(palette.inkPrimary.color)
                 Spacer()
                 SmallIconActionButton(
                     systemImage: "arrow.clockwise",
                     disabled: loading,
-                    help: ui("Refresh")
+                    help: ui("Refresh", language: language)
                 ) {
                     Task { await reloadWindows() }
                 }
             }
 
             if !model.localAccessibilityGranted || model.doctor?.accessibilityGranted == false {
-                accessibilityBanner
+                accessibilityBanner(palette: palette)
             }
 
             if loading {
@@ -1956,18 +2353,18 @@ private struct MoveWindowPopover: View {
                 }
                 .frame(height: 120)
             } else if allWindows.isEmpty {
-                Text(ui("No open app windows found."))
-                    .font(.system(size: 12))
-                    .foregroundStyle(Palette.dim)
+                Text(ui("No open app windows found.", language: language))
+                    .font(StudioTypography.captionRegular)
+                    .foregroundStyle(palette.inkSecondary.color)
                     .frame(maxWidth: .infinity, minHeight: 80)
             } else {
                 ScrollView(.vertical) {
                     VStack(alignment: .leading, spacing: 10) {
                         if !windowsOnDisplay.isEmpty {
                             VStack(alignment: .leading, spacing: 4) {
-                                Text(ui("On this display"))
-                                    .font(.system(size: 11, weight: .medium))
-                                    .foregroundStyle(Palette.dim)
+                                Text(ui("On this display", language: language))
+                                    .font(StudioTypography.caption)
+                                    .foregroundStyle(palette.inkSecondary.color)
                                 ForEach(windowsOnDisplay) { win in
                                     windowRow(win, alreadyHere: true)
                                 }
@@ -1976,9 +2373,9 @@ private struct MoveWindowPopover: View {
 
                         if !otherWindows.isEmpty {
                             VStack(alignment: .leading, spacing: 4) {
-                                Text(ui("Other windows"))
-                                    .font(.system(size: 11, weight: .medium))
-                                    .foregroundStyle(Palette.dim)
+                                Text(ui("Other windows", language: language))
+                                    .font(StudioTypography.caption)
+                                    .foregroundStyle(palette.inkSecondary.color)
                                 ForEach(otherWindows) { win in
                                     windowRow(win, alreadyHere: false)
                                 }
@@ -1989,117 +2386,118 @@ private struct MoveWindowPopover: View {
                 .frame(maxHeight: 260)
             }
 
-            Divider()
+            Rectangle().fill(palette.borderHairline.color).frame(height: 1)
 
             VStack(alignment: .leading, spacing: 6) {
-                Text(ui("You can also drag windows past the edge of your main screen."))
-                    .font(.system(size: 10))
-                    .foregroundStyle(Palette.dim.opacity(0.85))
+                Text(ui("You can also drag windows past the edge of your main screen.", language: language))
+                    .font(StudioTypography.captionRegular)
+                    .foregroundStyle(palette.inkTertiary.color)
                     .fixedSize(horizontal: false, vertical: true)
 
                 HStack(spacing: 8) {
                     Text(verbatim: "agentscreen move \(session.id.uuidString.prefix(8))… --pid <PID>")
-                        .font(.system(size: 10, design: .monospaced))
-                        .foregroundStyle(Palette.dim)
+                        .studioMicroMetricStyle()
+                        .foregroundStyle(palette.inkSecondary.color)
                         .lineLimit(1)
                     Spacer()
                     SmallIconActionButton(
                         systemImage: "doc.on.doc",
-                        help: ui("Copy move command")
+                        help: ui("Copy move command", language: language)
                     ) {
                         model.copyCLISnippet(
                             "agentscreen move \(session.id.uuidString) --pid <PID>",
-                            label: ui("move command")
+                            label: ui("move command", language: language)
                         )
                     }
                 }
             }
         }
         .padding(14)
-        .frame(width: 340)
-        .background(Palette.panel)
-        .foregroundStyle(Palette.text)
-        .tint(Palette.mint)
+        .frame(width: 344)
+        .background(palette.surfaceElevated.color)
         .task {
             await reloadWindows()
         }
     }
 
-    private var accessibilityBanner: some View {
+    private func accessibilityBanner(palette: StudioPalette) -> some View {
         VStack(alignment: .leading, spacing: 8) {
             if model.hasDaemonAccessibilityMismatch {
                 HStack(alignment: .top, spacing: 7) {
                     Image(systemName: "exclamationmark.triangle")
                         .font(.system(size: 12))
-                        .foregroundStyle(Palette.warning)
+                        .foregroundStyle(palette.statusWarning.color)
                         .padding(.top, 1)
-                    Text(ui("The background service needs a restart to use Accessibility permission."))
-                        .font(.system(size: 11))
-                        .foregroundStyle(Palette.dim)
+                    Text(ui("The background service needs a restart to use Accessibility permission.", language: language))
+                        .font(StudioTypography.captionRegular)
+                        .foregroundStyle(palette.inkSecondary.color)
                         .fixedSize(horizontal: false, vertical: true)
                 }
                 if (model.sessions ?? []).isEmpty {
                     HStack(spacing: 6) {
-                        Button(ui("Restart service")) {
+                        Button(ui("Restart service", language: language)) {
                             run {
                                 try await model.restartDaemonIfIdle()
                                 await reloadWindows()
                             }
                         }
-                        .buttonStyle(FilledButton(compact: true))
+                        .buttonStyle(StudioPrimaryButtonStyle(compact: true))
 
-                        Button(ui("Check again")) {
+                        Button(ui("Check again", language: language)) {
                             Task { await reloadWindows() }
                         }
-                        .buttonStyle(OutlineButton())
+                        .buttonStyle(StudioSecondaryButtonStyle(compact: true))
                     }
                 } else {
-                    Text(ui("Close active displays, then restart the service."))
-                        .font(.system(size: 10))
-                        .foregroundStyle(Palette.dim.opacity(0.85))
+                    Text(ui("Close active displays, then restart the service.", language: language))
+                        .font(StudioTypography.captionRegular)
+                        .foregroundStyle(palette.inkTertiary.color)
                         .fixedSize(horizontal: false, vertical: true)
 
-                    Button(ui("Check again")) {
+                    Button(ui("Check again", language: language)) {
                         Task { await reloadWindows() }
                     }
-                    .buttonStyle(OutlineButton())
+                    .buttonStyle(StudioSecondaryButtonStyle(compact: true))
                 }
             } else {
                 HStack(alignment: .top, spacing: 7) {
-                    Image(systemName: "lock.shield")
+                    Image(systemName: "accessibility")
                         .font(.system(size: 12))
-                        .foregroundStyle(Palette.warning)
+                        .foregroundStyle(palette.statusWarning.color)
                         .padding(.top, 1)
-                    Text(ui("Accessibility permission is required to move app windows."))
-                        .font(.system(size: 11))
-                        .foregroundStyle(Palette.dim)
+                    Text(ui("Accessibility permission is required to move app windows.", language: language))
+                        .font(StudioTypography.captionRegular)
+                        .foregroundStyle(palette.inkSecondary.color)
                         .fixedSize(horizontal: false, vertical: true)
                 }
                 VStack(alignment: .leading, spacing: 6) {
                     HStack(spacing: 6) {
-                        Button(ui("Grant Accessibility")) {
-                            SystemPermissions.requestAccessibilityPrompt()
+                        Button(ui("Grant Accessibility", language: language)) {
+                            model.requestAccessibilityPermission()
                             Task { await reloadWindows() }
                         }
-                        .buttonStyle(FilledButton(compact: true))
+                        .buttonStyle(StudioPrimaryButtonStyle(compact: true))
 
-                        Button(ui("Check again")) {
+                        Button(ui("Check again", language: language)) {
                             Task { await reloadWindows() }
                         }
-                        .buttonStyle(OutlineButton())
+                        .buttonStyle(StudioSecondaryButtonStyle(compact: true))
                     }
 
-                    Button(ui("Open System Settings")) {
+                    Button(ui("Open System Settings", language: language)) {
                         SystemPermissions.openAccessibilitySettings()
                     }
-                    .buttonStyle(OutlineButton())
+                    .buttonStyle(StudioSecondaryButtonStyle(compact: true))
                 }
             }
         }
         .padding(10)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(RoundedRectangle(cornerRadius: 8).fill(Palette.stage))
-        .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Palette.warning.opacity(0.45), lineWidth: 1))
+        .background(RoundedRectangle(cornerRadius: StudioRadius.control, style: .continuous).fill(palette.surfaceStage.color))
+        .overlay(
+            RoundedRectangle(cornerRadius: StudioRadius.control, style: .continuous)
+                .strokeBorder(palette.statusWarning.color.opacity(0.45), lineWidth: 1)
+        )
     }
 
     private func windowRow(_ win: MovableWindow, alreadyHere: Bool) -> some View {
@@ -2140,6 +2538,9 @@ private struct MoveWindowPopover: View {
 }
 
 private struct MoveWindowRow: View {
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.agentScreenLanguage) private var language
+
     let window: MovableWindow
     let alreadyHere: Bool
     let fits: Bool
@@ -2149,6 +2550,7 @@ private struct MoveWindowRow: View {
     @State private var hovered = false
 
     var body: some View {
+        let palette = StudioPalette.resolved(for: colorScheme)
         let appIcon = NSRunningApplication(processIdentifier: window.pid)?.icon
 
         Button(action: onTap) {
@@ -2161,19 +2563,20 @@ private struct MoveWindowRow: View {
                 } else {
                     Image(systemName: "macwindow")
                         .font(.system(size: 14))
-                        .foregroundStyle(Palette.dim)
+                        .foregroundStyle(palette.inkSecondary.color)
                         .frame(width: 20, height: 20)
                 }
 
                 VStack(alignment: .leading, spacing: 2) {
                     HStack(spacing: 6) {
-                        Text(window.appName)
-                            .font(.system(size: 12, weight: .medium))
+                        Text(verbatim: window.appName)
+                            .font(StudioTypography.caption)
+                            .foregroundStyle(palette.inkPrimary.color)
                             .lineLimit(1)
                         if let title = window.title, !title.isEmpty {
-                            Text(title)
-                                .font(.system(size: 11))
-                                .foregroundStyle(Palette.dim)
+                            Text(verbatim: title)
+                                .font(StudioTypography.captionRegular)
+                                .foregroundStyle(palette.inkSecondary.color)
                                 .lineLimit(1)
                                 .truncationMode(.tail)
                         }
@@ -2181,12 +2584,12 @@ private struct MoveWindowRow: View {
 
                     HStack(spacing: 6) {
                         Text(verbatim: "\(window.bounds.width) × \(window.bounds.height)")
-                            .font(.system(size: 10, design: .monospaced))
-                            .foregroundStyle(Palette.dim)
+                            .studioMicroMetricStyle()
+                            .foregroundStyle(palette.inkSecondary.color)
                         if !alreadyHere && !fits {
-                            Text(ui("Too large for this display"))
-                                .font(.system(size: 10, weight: .medium))
-                                .foregroundStyle(Palette.warning)
+                            Text(ui("Too large for this display", language: language))
+                                .font(StudioTypography.microLabel)
+                                .foregroundStyle(palette.statusWarning.color)
                         }
                     }
                 }
@@ -2196,128 +2599,84 @@ private struct MoveWindowRow: View {
                 if alreadyHere {
                     Image(systemName: "checkmark")
                         .font(.system(size: 10, weight: .semibold))
-                        .foregroundStyle(Palette.mint)
+                        .foregroundStyle(palette.statusLive.color)
                 }
             }
             .padding(.horizontal, 8)
             .padding(.vertical, 6)
             .background(
-                RoundedRectangle(cornerRadius: 7)
+                RoundedRectangle(cornerRadius: StudioRadius.chip + 1, style: .continuous)
                     .fill(
                         alreadyHere
-                            ? Palette.stage.opacity(0.6)
-                            : ((canMove && hovered) ? Palette.elevated : Palette.elevated.opacity(0.65))
+                            ? palette.surfaceStage.color.opacity(0.7)
+                            : ((canMove && hovered) ? palette.surfaceSubtle.color : palette.surfaceCanvas.color)
                     )
             )
             .overlay(
-                RoundedRectangle(cornerRadius: 7)
+                RoundedRectangle(cornerRadius: StudioRadius.chip + 1, style: .continuous)
                     .strokeBorder(
-                        (canMove && hovered) ? Palette.mint.opacity(0.6) : Palette.line.opacity(0.75),
+                        (canMove && hovered) ? palette.accentBorder.color : palette.borderHairline.color,
                         lineWidth: 1
                     )
             )
             .opacity(alreadyHere || fits ? 1.0 : 0.65)
-            .contentShape(RoundedRectangle(cornerRadius: 7))
+            .contentShape(RoundedRectangle(cornerRadius: StudioRadius.chip + 1, style: .continuous))
         }
         .buttonStyle(.plain)
         .disabled(!canMove)
-        .onHover { hovering in
-            hovered = hovering
-        }
+        .onHover { hovered = $0 }
     }
 }
 
-// MARK: - Shared Badges & Reusable Styles
+// MARK: - Shared Helpers
 
 private struct CompactLeaseBadge: View {
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.agentScreenLanguage) private var language
+    @Environment(\.agentScreenAnimationsEnabled) private var animationsEnabled
+
     let expiresAt: Date
+    let referenceDate: Date?
 
     var body: some View {
-        TimelineView(.periodic(from: .now, by: 1)) { context in
-            let lease = DisplayUXMath.remainingLeaseLabel(expiresAt: expiresAt, now: context.date)
-            Text(lease.isExpiring ? ui("Expiring…") : lease.text)
-                .font(.system(size: 10, weight: .medium, design: .monospaced))
-                .foregroundStyle(lease.isWarning ? Palette.warning : Palette.dim)
-                .accessibilityLabel(ui("Time remaining"))
-                .accessibilityValue(lease.isExpiring ? ui("Expiring…") : lease.text)
+        let palette = StudioPalette.resolved(for: colorScheme)
+        if !animationsEnabled {
+            let lease = DisplayUXMath.remainingLeaseLabel(expiresAt: expiresAt, now: referenceDate ?? Date())
+            badgeText(lease: lease, palette: palette)
+        } else {
+            TimelineView(.periodic(from: .now, by: 1)) { context in
+                let lease = DisplayUXMath.remainingLeaseLabel(expiresAt: expiresAt, now: context.date)
+                badgeText(lease: lease, palette: palette)
+            }
         }
+    }
+
+    private func badgeText(
+        lease: (text: String, isExpiring: Bool, isWarning: Bool),
+        palette: StudioPalette
+    ) -> some View {
+        Text(verbatim: lease.isExpiring ? ui("Expiring…", language: language) : lease.text)
+            .studioMicroMetricStyle()
+            .foregroundStyle(lease.isWarning ? palette.statusWarning.color : palette.inkSecondary.color)
+            .accessibilityLabel(ui("Time remaining", language: language))
+            .accessibilityValue(lease.isExpiring ? ui("Expiring…", language: language) : lease.text)
     }
 }
 
-private struct ToastPillView: View {
-    let toast: ToastMessage
-
-    var body: some View {
-        HStack(spacing: 6) {
-            Image(systemName: toast.systemImage)
-                .font(.system(size: 11))
-                .foregroundStyle(toast.isWarning ? Palette.warning : Palette.mint)
-            Text(toast.text)
-                .font(.system(size: 11, weight: .medium))
-                .foregroundStyle(Palette.text)
-                .lineLimit(1)
-        }
-        .padding(.horizontal, 10)
-        .padding(.vertical, 5)
-        .background(Palette.elevated.opacity(0.96), in: Capsule())
-        .overlay(
-            Capsule()
-                .strokeBorder(
-                    (toast.isWarning ? Palette.warning : Palette.mint).opacity(0.5),
-                    lineWidth: 1
-                )
-        )
-        .shadow(color: Color.black.opacity(0.32), radius: 8, x: 0, y: 3)
-    }
-}
-
-struct DisplayDiagram: View {
-    let size: PixelSize
-
-    var body: some View {
-        let ratio = Double(size.width) / Double(size.height)
-        let width = min(110.0, 62.0 * ratio)
-        let height = width / ratio
-        VStack(spacing: 5) {
-            RoundedRectangle(cornerRadius: 6).fill(
-                LinearGradient(colors: [Palette.line.opacity(0.8), Palette.panel],
-                               startPoint: .topLeading, endPoint: .bottomTrailing)
-            )
-            .strokeBorder(Palette.dim.opacity(0.28), lineWidth: 1)
-            .frame(width: width, height: height)
-            Capsule().fill(Palette.dim.opacity(0.28)).frame(width: 23, height: 2)
-        }
-        .accessibilityHidden(true)
-    }
-}
-
-struct FilledButton: ButtonStyle {
-    var compact: Bool = false
-    @Environment(\.isEnabled) private var enabled
-
+private struct StageHUDSecondaryButtonStyle: ButtonStyle {
     func makeBody(configuration: Configuration) -> some View {
         configuration.label
-            .font(.system(size: compact ? 12 : 13, weight: .semibold))
-            .padding(.horizontal, compact ? 10 : 12)
-            .padding(.vertical, compact ? 5 : 8)
+            .font(StudioTypography.caption)
+            .foregroundStyle(StudioPalette.dark.hudInkPrimary.color)
+            .padding(.horizontal, 10)
+            .padding(.vertical, 5.5)
             .background(
-                Palette.mint.opacity(enabled ? (configuration.isPressed ? 0.72 : 1) : 0.42),
-                in: RoundedRectangle(cornerRadius: compact ? 6 : 8)
+                RoundedRectangle(cornerRadius: StudioRadius.control, style: .continuous)
+                    .fill(Color.white.opacity(configuration.isPressed ? 0.22 : 0.12))
             )
-            .foregroundStyle(Palette.canvas)
-    }
-}
-
-struct OutlineButton: ButtonStyle {
-    @Environment(\.isEnabled) private var enabled
-
-    func makeBody(configuration: Configuration) -> some View {
-        configuration.label
-            .font(.system(size: 12, weight: .medium))
-            .padding(.horizontal, 9)
-            .padding(.vertical, 6)
-            .background(configuration.isPressed ? Palette.line : .clear, in: RoundedRectangle(cornerRadius: 6))
-            .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(Palette.line, lineWidth: 1))
-            .foregroundStyle(enabled ? Palette.text : Palette.dim)
+            .overlay(
+                RoundedRectangle(cornerRadius: StudioRadius.control, style: .continuous)
+                    .strokeBorder(StudioPalette.dark.hudBorder.color, lineWidth: 1)
+            )
     }
 }

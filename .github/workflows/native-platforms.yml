@@ -9,14 +9,13 @@ on:
       - Tests/**
       - Package.swift
       - brand/**
-      - scripts/package-macos.sh
-      - scripts/verify-linux.sh
-      - scripts/verify-windows.ps1
-      - scripts/verify-windows-hosted-driver.ps1
-      - scripts/*.mjs
+      - skills/**
+      - site/app.js
+      - scripts/**
       - package.json
       - package-lock.json
       - .github/workflows/native-platforms.yml
+      - .github/workflows/release.yml
   pull_request:
     paths:
       - platforms/**
@@ -24,14 +23,14 @@ on:
       - Tests/**
       - Package.swift
       - brand/**
-      - scripts/package-macos.sh
-      - scripts/verify-linux.sh
-      - scripts/verify-windows.ps1
-      - scripts/verify-windows-hosted-driver.ps1
-      - scripts/*.mjs
+      - skills/**
+      - site/app.js
+      - scripts/**
       - package.json
       - package-lock.json
       - .github/workflows/native-platforms.yml
+      - .github/workflows/release.yml
+  workflow_call:
   workflow_dispatch:
     inputs:
       verify_driver:
@@ -45,7 +44,7 @@ on:
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
   contents: read
@@ -66,7 +65,7 @@ jobs:
           - arch: arm64
             runner: ubuntu-24.04-arm
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 12
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -76,28 +75,56 @@ jobs:
           go-version-file: platforms/go.mod
           cache: true
           cache-dependency-path: platforms/go.sum
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: '22'
       - name: Install Xvfb and X11 test utilities (no ImageMagick required)
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends xvfb x11-utils x11-xserver-utils python3
-      - name: Vet, test with race detector, and build static binary
+      - name: Format, vet, test with race detector, and build static binary
         working-directory: platforms
         env:
           AGENTSCREEN_EXPECTED_GOARCH: ${{ matrix.arch }}
         run: |
           test "$(go env GOOS)/$(go env GOARCH)" = "linux/$AGENTSCREEN_EXPECTED_GOARCH"
           mkdir -p ../qa
+          unformatted=$(gofmt -l .)
+          if [[ -n "$unformatted" ]]; then
+            echo "Unformatted Go files:" >&2
+            printf '%s\n' "$unformatted" >&2
+            exit 1
+          fi
           go vet ./... 2>&1 | tee ../qa/go-vet.log
           go test -race -coverprofile=../qa/go-coverage.out ./... 2>&1 | tee ../qa/go-test.log
           CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o ../qa/agentscreen-linux ./cmd/agentscreen
           CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o ../qa/pngcheck ./cmd/pngcheck
-      - name: Verify real headless X11 sessions
-        run: sh scripts/verify-linux.sh "$PWD/qa/agentscreen-linux" "$PWD/qa/display.png" "$PWD/qa/pngcheck" 2>&1 | tee qa/xvfb.log
-      - name: Verify skill sync and syntax-check JS scripts
+      - name: Verify real headless X11 sessions and presets
+        run: |
+          "$PWD/qa/agentscreen-linux" run --size 720p --ttl 15 -- sh -eu -c 'xdpyinfo | grep -E "dimensions: +1280x720 pixels"'
+          sh scripts/verify-linux.sh "$PWD/qa/agentscreen-linux" "$PWD/qa/display.png" "$PWD/qa/pngcheck" 2>&1 | tee qa/xvfb.log
+      - name: Verify skill sync, scripts, Info.plist, and cross-platform safety checks
         run: |
           cmp -s skills/agentscreen/SKILL.md platforms/internal/mcp/SKILL.md
           node --check site/app.js
-          for script in scripts/*.mjs; do node --check "$script"; done
+          npm run lint:scripts
+          sh -n scripts/agentscreen
+          sh -n scripts/verify-linux.sh
+          bash -n scripts/package-macos.sh
+          bash -n scripts/run-all-tests.sh
+          python3 -m py_compile brand/build-icns.py
+          python3 - <<'PY'
+          import plistlib
+          with open('brand/Info.plist', 'rb') as f:
+              plist = plistlib.load(f)
+          for key in ('CFBundleIdentifier', 'CFBundleExecutable', 'CFBundleShortVersionString',
+                      'LSMinimumSystemVersion', 'NSScreenCaptureUsageDescription'):
+              assert plist.get(key), f'Missing required Info.plist key: {key}'
+          assert plist['CFBundleIdentifier'] == 'dev.agentscreen.app'
+          assert set(plist.get('CFBundleLocalizations', [])) >= {'en', 'zh-Hans'}
+          print('Info.plist validated:', plist['CFBundleIdentifier'], plist['CFBundleShortVersionString'])
+          PY
+          npm run test:safety
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: always()
         with:
@@ -108,7 +135,7 @@ jobs:
             qa/*.png
 
   macos:
-    name: macOS Swift build & unit tests
+    name: macOS Swift, Mock E2E & Packaging
     if: github.event_name != 'workflow_dispatch' || !inputs.verify_hosted_driver
     runs-on: macos-15
     timeout-minutes: 45
@@ -116,18 +143,95 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
-      - name: Run Swift unit tests and build CLI
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: '22'
+      - name: Toolchain info
         run: |
-          mkdir -p qa
-          swift test --enable-code-coverage 2>&1 | tee qa/swift-test.log
+          sw_vers
+          swift --version
+          node --version
+      - name: Build Swift package and verify CLI basics
+        run: |
+          mkdir -p qa/snapshots
           swift build 2>&1 | tee qa/swift-build.log
           .build/debug/agentscreen --help
           .build/debug/agentscreen --version
+      - name: Run Swift Testing suite with coverage and UI snapshots
+        env:
+          AGENTSCREEN_SNAPSHOT_DIR: ${{ github.workspace }}/qa/snapshots
+          AGENTSCREEN_BACKEND: mock
+          AGENTSCREEN_ALLOW_REAL_DISPLAY: '0'
+        run: |
+          swift test --enable-swift-testing --disable-xctest --enable-code-coverage 2>&1 | tee qa/swift-test.log
+      - name: Generate Swift code coverage summary
+        run: |
+          codecov_json=$(swift test --enable-swift-testing --disable-xctest --show-codecov-path)
+          cp "$codecov_json" qa/swift-coverage.json
+          python3 - "$codecov_json" <<'PY' | tee qa/swift-coverage.md >> "$GITHUB_STEP_SUMMARY"
+          import json, sys
+          data = json.load(open(sys.argv[1]))
+          totals = data["data"][0]["totals"]
+          lines = totals["lines"]
+          funcs = totals["functions"]
+          print("### macOS Swift Code Coverage")
+          print(f"- **Lines**: {lines['covered']}/{lines['count']} ({lines['percent']:.1f}%)")
+          print(f"- **Functions**: {funcs['covered']}/{funcs['count']} ({funcs['percent']:.1f}%)")
+          PY
+      - name: Verify UI snapshot sanity
+        run: |
+          count=$(find qa/snapshots -name '*.png' -size +1k | wc -l | tr -d ' ')
+          echo "Generated $count non-empty UI snapshot PNGs"
+          if [[ "$count" -eq 0 ]]; then
+            echo "Error: no non-empty UI snapshot PNGs emitted under qa/snapshots" >&2
+            exit 1
+          fi
+      - name: Run release performance benchmarks
+        env:
+          AGENTSCREEN_BACKEND: mock
+          AGENTSCREEN_ALLOW_REAL_DISPLAY: '0'
+        run: |
+          swift run -c release AgentScreenBenchmarks --json 2>&1 | tee qa/benchmarks.log
+      - name: Run safe simulated local E2E, CLI, and safety checks
+        env:
+          AGENTSCREEN_BACKEND: mock
+          AGENTSCREEN_ALLOW_REAL_DISPLAY: '0'
+        run: |
+          npm run lint:scripts
+          npm run test:safety
+          npm run test:cli
+          npm run test:local
+      - name: Package macOS universal app smoke check (.zip + .dmg)
+        env:
+          AGENTSCREEN_SKIP_TESTS: '1'
+        run: |
+          mkdir -p qa/dist qa/bundle-extract
+          bash scripts/package-macos.sh qa/dist --dmg
+          shopt -s nullglob
+          zips=(qa/dist/AgentScreen-*-macOS-universal.zip)
+          dmgs=(qa/dist/AgentScreen-*-macOS-universal.dmg)
+          test "${#zips[@]}" -eq 1
+          test "${#dmgs[@]}" -eq 1
+          ditto -x -k "${zips[0]}" qa/bundle-extract
+          node scripts/verify-bundle.mjs qa/bundle-evidence qa/bundle-extract/AgentScreen/AgentScreen.app --static
+          mount_point=$(mktemp -d "${TMPDIR:-/tmp}/agentscreen-dmg.XXXXXX")
+          hdiutil attach -nobrowse -readonly -mountpoint "$mount_point" "${dmgs[0]}"
+          trap 'hdiutil detach "$mount_point" -quiet || true; rmdir "$mount_point" || true' EXIT
+          test -d "$mount_point/AgentScreen.app"
+          test -L "$mount_point/Applications"
+          hdiutil detach "$mount_point" -quiet
+          rmdir "$mount_point"
+          trap - EXIT
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: always()
         with:
           name: macos-swift-qa
-          path: qa/*.log
+          path: |
+            qa/*.log
+            qa/*.md
+            qa/*.json
+            qa/snapshots/*.png
+            qa/bundle-evidence/**
 
   windows:
     name: Windows CLI and ABI (${{ matrix.arch }})
@@ -141,7 +245,7 @@ jobs:
           - arch: arm64
             runner: windows-11-arm
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 10
+    timeout-minutes: 12
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -163,13 +267,15 @@ jobs:
           $null = New-Item -ItemType Directory -Force ../qa
           go vet ./... 2>&1 | Tee-Object -FilePath ../qa/go-vet.log
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          go test ./... 2>&1 | Tee-Object -FilePath ../qa/go-test.log
+          go test -v ./... 2>&1 | Tee-Object -FilePath ../qa/go-test.log
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           go build -trimpath -o ../qa/agentscreen.exe ./cmd/agentscreen
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-      - name: Verify the CLI and desktop inventory when available
+      - name: Verify the CLI, version, and desktop inventory when available
         shell: pwsh
         run: |
+          $ver = (& ./qa/agentscreen.exe --version | Out-String).Trim()
+          if ($LASTEXITCODE -ne 0 -or -not $ver) { throw 'agentscreen --version failed.' }
           & ./scripts/verify-windows.ps1 -AgentScreen ./qa/agentscreen.exe -AllowNoDesktop |
             Tee-Object -FilePath qa/cli.json
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4

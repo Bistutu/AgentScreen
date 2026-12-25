@@ -21,10 +21,14 @@ enum MacRegression {
     }
 
     private static func verify(output: URL) async throws {
+        try HardwareSafety.assertHardwareAllowed()
         try FileManager.default.createDirectory(at: output, withIntermediateDirectories: true)
         fputs("Native QA: starting the UI stage\n", stderr)
         let focusedBefore = NSWorkspace.shared.frontmostApplication?.processIdentifier
-        let stage = try await MacDisplayBackend(serialOffset: 100).connect(name: "AgentScreen UI stage", size: PixelSize(width: 1440, height: 900))
+        let stage = try await MacDisplayBackend(serialOffset: 100).connect(
+            name: "AgentScreen UI stage",
+            size: PixelSize(width: 1440, height: 900)
+        )
         defer { stage.disconnect() }
         fputs("Native QA: stage display connected\n", stderr)
         let stageScreen = try await screen(stage.displayID)
@@ -80,12 +84,9 @@ enum MacRegression {
             position(fixture, on: testScreen)
             fixture.orderFrontRegardless()
             defer { fixture.close() }
-            var progress = 0
             let pulse = Timer.scheduledTimer(withTimeInterval: 1 / 60, repeats: true) { _ in
-                MainActor.assumeIsolated {
-                    progress = (progress + 2) % 100
-                    animation.progress = Double(progress) / 100
-                    animation.needsDisplay = true
+                Task { @MainActor [weak animation] in
+                    animation?.advance()
                 }
             }
             defer { pulse.invalidate() }
@@ -191,7 +192,7 @@ enum MacRegression {
             }
 
             fputs("Native QA: starting preview\n", stderr)
-            let controller = PreviewController(session: session) { }
+            let controller = PreviewController(session: session) {}
             controller.fps = 15
             controller.nativeSize = ProcessInfo.processInfo.environment["AGENTSCREEN_QA_NATIVE_PREVIEW"] == "1"
             controller.open(in: stageScreen, activate: false)
@@ -348,7 +349,14 @@ enum MacRegression {
 }
 
 private final class FixtureView: NSView {
+    private var step = 0
     var progress = 0.0
+
+    func advance() {
+        step = (step + 2) % 100
+        progress = Double(step) / 100.0
+        needsDisplay = true
+    }
 
     override func draw(_ dirtyRect: NSRect) {
         NSColor(srgbRed: 0.055, green: 0.11, blue: 0.15, alpha: 1).setFill()

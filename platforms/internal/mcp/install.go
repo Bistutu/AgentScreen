@@ -34,7 +34,9 @@ func SupportedClients() []ClientSpec {
 		{Name: "opencode", Format: "json", Key: "mcp", Path: func(h string) string { return filepath.Join(h, ".config", "opencode", "opencode.json") }},
 		{Name: "vscode", Format: "json", Key: "servers", Path: func(h string) string { return filepath.Join(h, ".vscode", "mcp.json") }},
 		{Name: "zed", Format: "json", Key: "context_servers", Path: func(h string) string { return filepath.Join(h, ".config", "zed", "settings.json") }},
-		{Name: "cline", Format: "json", Key: "mcpServers", Path: func(h string) string { return filepath.Join(h, ".cline", "data", "settings", "cline_mcp_settings.json") }},
+		{Name: "cline", Format: "json", Key: "mcpServers", Path: func(h string) string {
+			return filepath.Join(h, ".cline", "data", "settings", "cline_mcp_settings.json")
+		}},
 		{Name: "goose", Format: "json", Key: "mcpServers", Path: func(h string) string { return filepath.Join(h, ".config", "goose", "mcp.json") }},
 		{Name: "kiro", Format: "json", Key: "mcpServers", Path: func(h string) string { return filepath.Join(h, ".kiro", "settings", "mcp.json") }},
 		{Name: "lm-studio", Format: "json", Key: "mcpServers", Path: func(h string) string { return filepath.Join(h, ".lmstudio", "mcp.json") }},

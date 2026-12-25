@@ -12,7 +12,10 @@ import (
 	"github.com/Bistutu/AgentScreen/platforms/internal/winmonitor"
 )
 
-var version = "0.2.0"
+var (
+	version      = "0.2.0"
+	listMonitors = winmonitor.List
+)
 
 func main() {
 	winmonitor.EnableDesktopPixels()
@@ -23,6 +26,7 @@ func run(args []string) int {
 	if len(args) == 0 || args[0] == "help" || args[0] == "--help" || args[0] == "-h" {
 		fmt.Println(`AgentScreen for Windows (experimental x64 driver-dependent preview)
 
+agentscreen doctor [--json]
 agentscreen list [--json]
 agentscreen screenshot --display <device> --output <file.png>
 agentscreen move --display <device> --pid <pid> [--window <index>]
@@ -37,13 +41,56 @@ Connect a non-primary Virtual Display Driver output before capture or move.`)
 		return 0
 	}
 	flags := flag.NewFlagSet(args[0], flag.ContinueOnError)
-	flags.Bool("json", false, "Emit JSON metadata")
+	wantJSON := flags.Bool("json", false, "Emit JSON metadata")
 	switch args[0] {
+	case "doctor":
+		if flags.Parse(args[1:]) != nil || flags.NArg() != 0 {
+			return 2
+		}
+		list, err := listMonitors()
+		desktopOK := err == nil && len(list) > 0
+		virtualCount := 0
+		for _, m := range list {
+			if m.RecognizedVirtual && !m.Primary {
+				virtualCount++
+			}
+		}
+		if *wantJSON {
+			reply := map[string]any{
+				"ok":                  desktopOK,
+				"backend":             "windows-byo-vdd",
+				"experimental":        true,
+				"version":             version,
+				"desktopAvailable":    desktopOK,
+				"displayCount":        len(list),
+				"virtualDisplayCount": virtualCount,
+				"sessions":            list,
+			}
+			if err != nil {
+				reply["error"] = err.Error()
+			}
+			_ = json.NewEncoder(os.Stdout).Encode(reply)
+		} else {
+			status := "unavailable"
+			if desktopOK {
+				status = "available"
+			}
+			fmt.Printf("Desktop session  %s\n", status)
+			fmt.Printf("Displays         %d total (%d non-primary virtual)\n", len(list), virtualCount)
+			fmt.Printf("Version          %s\n", version)
+			if err != nil {
+				fmt.Fprintf(os.Stderr, "agentscreen: %v\n", err)
+			}
+		}
+		if !desktopOK {
+			return 1
+		}
+		return 0
 	case "list":
 		if flags.Parse(args[1:]) != nil || flags.NArg() != 0 {
 			return 2
 		}
-		list, err := winmonitor.List()
+		list, err := listMonitors()
 		if err != nil {
 			return fail(err)
 		}
@@ -89,10 +136,10 @@ Connect a non-primary Virtual Display Driver output before capture or move.`)
 					return nil, err
 				}
 				return map[string]any{
-					"backend":        "windows-byo-vdd",
-					"experimental":   true,
-					"displayCount":   len(list),
-					"version":        version,
+					"backend":         "windows-byo-vdd",
+					"experimental":    true,
+					"displayCount":    len(list),
+					"version":         version,
 					"knownLimitation": "ARM64 capture returns black frames under GDI BitBlt; x64 BYO Virtual Display Driver recommended",
 				}, nil
 			},

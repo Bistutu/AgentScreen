@@ -1,6 +1,7 @@
 package winmonitor
 
 import (
+	"errors"
 	"fmt"
 	"strings"
 	"sync"
@@ -126,7 +127,7 @@ func Virtual(device string) (Monitor, error) {
 func verifyMonitorUnchanged(monitor Monitor, checkWorkArea bool) error {
 	if monitorFromRect.Find() != nil {
 		current, err := Virtual(monitor.Device)
-		if err != nil || current.Bounds != monitor.Bounds || (checkWorkArea && current.WorkArea != monitor.WorkArea) {
+		if err != nil || current.Bounds != monitor.Bounds || (checkWorkArea && current.EffectiveWorkArea() != monitor.EffectiveWorkArea()) {
 			return fmt.Errorf("virtual display changed")
 		}
 		return nil
@@ -141,10 +142,14 @@ func verifyMonitorUnchanged(monitor Monitor, checkWorkArea bool) error {
 	if ok == 0 {
 		return fmt.Errorf("virtual display metadata unavailable")
 	}
+	liveArea := info.WorkArea
+	if !liveArea.valid() {
+		liveArea = info.Bounds
+	}
 	if !strings.EqualFold(syscall.UTF16ToString(info.Device[:]), monitor.Device) ||
 		info.Flags&1 != 0 ||
 		info.Bounds != monitor.Bounds ||
-		(checkWorkArea && info.WorkArea != monitor.WorkArea) {
+		(checkWorkArea && liveArea != monitor.EffectiveWorkArea()) {
 		return fmt.Errorf("virtual display changed")
 	}
 	return nil
@@ -191,10 +196,14 @@ func Move(monitor Monitor, pid uint32, index int) error {
 	enumWindowsMu.Lock()
 	enumWindowsPID = pid
 	enumWindowsResult = nil
-	enumWindows.Call(enumWindowsCallback, 0)
+	enumOK, _, enumErr := enumWindows.Call(enumWindowsCallback, 0)
 	windows := enumWindowsResult
 	enumWindowsResult = nil
 	enumWindowsMu.Unlock()
+
+	if enumOK == 0 {
+		return fmt.Errorf("enumerate desktop windows: %w", enumErr)
+	}
 
 	if index == -1 && len(windows) == 1 {
 		index = 0
@@ -212,7 +221,7 @@ func Move(monitor Monitor, pid uint32, index int) error {
 	// Align using DWM extended frame bounds so invisible Windows 10/11 resize borders don't reject or skew centering.
 	visible := visibleFrameBounds(window, original)
 	width, height := visible.Width(), visible.Height()
-	area := monitor.WorkArea
+	area := monitor.EffectiveWorkArea()
 	if width <= 0 || height <= 0 || width > area.Width() || height > area.Height() {
 		return fmt.Errorf("resize the window to fit the selected display")
 	}
@@ -226,6 +235,9 @@ func Move(monitor Monitor, pid uint32, index int) error {
 	const flags = 0x1 | 0x4 | 0x10 // NOSIZE | NOZORDER | NOACTIVATE
 	ok, _, err = setWindowPos.Call(window, 0, uintptr(uint32(x)), uintptr(uint32(y)), 0, 0, flags)
 	if ok == 0 {
+		if errors.Is(err, syscall.ERROR_ACCESS_DENIED) {
+			return fmt.Errorf("move window: access denied (target process may be elevated)")
+		}
 		return fmt.Errorf("move window: %w", err)
 	}
 	var movedOuter Rect

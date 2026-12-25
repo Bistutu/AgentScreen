@@ -1,878 +1,27 @@
 import AppKit
-import CoreGraphics
-import CoreMedia
-import CoreVideo
-import Dispatch
 import DisplayCore
-import Foundation
-import QuartzCore
-import ScreenCaptureKit
 import SwiftUI
 
-struct DisplayStreamSinkConfig: Equatable, Sendable {
-    let maxEdge: Int?
-    let fps: Int
-    let showsCursor: Bool
-
-    init(maxEdge: Int?, fps: Int, showsCursor: Bool = false) {
-        self.maxEdge = maxEdge
-        self.fps = max(1, fps)
-        self.showsCursor = showsCursor
-    }
-}
-
+/// Manages pop-out live preview `NSWindow`s backed by AgentScreen's shared `DisplayStreamHub`,
+/// keeping appearance (`System | Light | Dark`), floating pin state, and display lifecycle in sync.
 @MainActor
-final class DisplayStream: ObservableObject {
-    private(set) var session: DisplaySession
-    @Published private(set) var issue: DisplayFailure?
-    @Published private(set) var connecting = false
-    @Published private(set) var hasFrame = false
-    @Published var paused = false {
-        didSet {
-            if paused != oldValue {
-                configure()
-                onPausedChanged?()
-            }
-        }
-    }
-    var onPausedChanged: (() -> Void)?
-
-    private let frameQueue: DispatchQueue
-    private var stream: SCStream?
-    private var frames: PreviewFrames?
-    private var appliedProfile: CaptureProfile?
-    private var job: Task<Void, Never>?
-    private var latestBuffer: CVPixelBuffer?
-    private var sinks: [UUID: SinkEntry] = [:]
-    private var lastScheduledState: DesiredState?
-
-    private struct SinkEntry {
-        weak var surface: PreviewSurface?
-        var visible: Bool
-        var config: DisplayStreamSinkConfig
-    }
-
-    private struct DesiredState: Equatable {
-        let active: Bool
-        let displayID: CGDirectDisplayID
-        let size: PixelSize
-        let maxEdge: Int?
-        let fps: Int
-        let showsCursor: Bool
-    }
-
-    init(session: DisplaySession) {
-        self.session = session
-        self.frameQueue = DispatchQueue(
-            label: "app.agentscreen.preview.frames.\(session.displayID)",
-            qos: .userInteractive
-        )
-    }
-
-    func updateSession(_ updated: DisplaySession) {
-        let previous = session
-        session = updated
-        let displayChanged = previous.displayID != updated.displayID
-        let sizeChanged = previous.size != updated.size
-        let onlineChanged = previous.online != updated.online
-        if displayChanged {
-            ScreenCapture.invalidateDisplay(previous.displayID)
-            ScreenCapture.invalidateDisplay(updated.displayID)
-        }
-        if displayChanged || sizeChanged || onlineChanged {
-            configure(forceRestart: displayChanged)
-        }
-    }
-
-    func registerSink(id: UUID, surface: PreviewSurface, visible: Bool, config: DisplayStreamSinkConfig) {
-        pruneDeadSinks()
-        sinks[id] = SinkEntry(surface: surface, visible: visible, config: config)
-        if visible, !paused, session.online, let latestBuffer {
-            surface.show(latestBuffer)
-        } else if !visible {
-            surface.clear()
-        }
-        configure()
-    }
-
-    func updateSink(id: UUID, visible: Bool, config: DisplayStreamSinkConfig) {
-        pruneDeadSinks()
-        guard var entry = sinks[id] else { return }
-        let becameVisible = !entry.visible && visible
-        let changed = entry.visible != visible || entry.config != config
-        entry.visible = visible
-        entry.config = config
-        sinks[id] = entry
-        if !visible {
-            entry.surface?.clear()
-        } else if becameVisible, !paused, session.online, let latestBuffer {
-            entry.surface?.show(latestBuffer)
-        }
-        if changed {
-            configure()
-        }
-    }
-
-    func unregisterSink(id: UUID) {
-        if let removed = sinks.removeValue(forKey: id) {
-            removed.surface?.clear()
-        }
-        pruneDeadSinks()
-        configure()
-    }
-
-    func requestPermission() {
-        if !CGPreflightScreenCaptureAccess() {
-            SystemPermissions.requestScreenRecording()
-        }
-        retry()
-    }
-
-    func openScreenRecordingSettings() {
-        SystemPermissions.openScreenRecordingSettings()
-    }
-
-    func retry() {
-        ScreenCapture.invalidateDisplay(session.displayID)
-        configure(forceRestart: true)
-    }
-
-    func stopImmediately() {
-        lastScheduledState = nil
-        let previous = job
-        previous?.cancel()
-        discardFrames()
-        clearAllBuffers()
-        job = Task {
-            if hasFrame { hasFrame = false }
-            if connecting { connecting = false }
-            if issue != nil { issue = nil }
-            await previous?.value
-            await stop()
-        }
-    }
-
-    #if DEBUG
-    var hasStream: Bool { stream != nil }
-    private(set) var streamStarts = 0
-    private var streamPhase = "idle"
-    var appliedRate: Int? { appliedProfile?.fps }
-    var coalescedFrames: Int { frames?.coalescedCount ?? 0 }
-    private(set) var presentedCount = 0
-    private var samplingTimes: [UInt64]?
-
-    func beginCadenceSample() {
-        samplingTimes = []
-    }
-
-    func endCadenceSample() -> [UInt64] {
-        let times = samplingTimes ?? []
-        samplingTimes = nil
-        return times
-    }
-
-    var presentedSize: PixelSize? {
-        latestBuffer.map { PixelSize(width: CVPixelBufferGetWidth($0), height: CVPixelBufferGetHeight($0)) }
-    }
-
-    var stateDescription: String {
-        let visibleCount = sinks.values.filter { $0.visible && $0.surface != nil }.count
-        return "sinks=\(sinks.count) visibleSinks=\(visibleCount) paused=\(paused) " +
-            "active=\(hasStream) starting=\(connecting) hasFrame=\(hasFrame) " +
-            "issue=\(issue?.message ?? "-") phase=\(streamPhase) " +
-            "received=\(frames?.receivedCount ?? 0) presented=\(presentedCount)"
-    }
-    #endif
-
-    private func pruneDeadSinks() {
-        sinks = sinks.filter { $0.value.surface != nil }
-    }
-
-    private func computeDesiredState() -> DesiredState {
-        let visibleSinks = sinks.values.filter { $0.visible && $0.surface != nil }
-        guard session.online, !paused, !visibleSinks.isEmpty else {
-            return DesiredState(
-                active: false,
-                displayID: session.displayID,
-                size: session.size,
-                maxEdge: nil,
-                fps: 0,
-                showsCursor: false
-            )
-        }
-        let effectiveFPS = visibleSinks.map(\.config.fps).max() ?? 30
-        let effectiveShowsCursor = visibleSinks.contains(where: { $0.config.showsCursor })
-        let effectiveMaxEdge: Int? = visibleSinks.contains(where: { $0.config.maxEdge == nil })
-            ? nil
-            : visibleSinks.compactMap(\.config.maxEdge).max()
-        return DesiredState(
-            active: true,
-            displayID: session.displayID,
-            size: session.size,
-            maxEdge: effectiveMaxEdge,
-            fps: effectiveFPS,
-            showsCursor: effectiveShowsCursor
-        )
-    }
-
-    private func configure(forceRestart: Bool = false) {
-        pruneDeadSinks()
-        let desired = computeDesiredState()
-        if !forceRestart, desired == lastScheduledState {
-            if desired.active || (stream == nil && latestBuffer == nil && !hasFrame && !connecting) {
-                return
-            }
-        }
-        lastScheduledState = desired
-        let previous = job
-        previous?.cancel()
-
-        if !desired.active {
-            discardFrames()
-            clearAllBuffers()
-            job = Task {
-                if hasFrame { hasFrame = false }
-                if connecting { connecting = false }
-                if !session.online, issue != nil { issue = nil }
-                await previous?.value
-                guard !Task.isCancelled else { return }
-                await stop()
-            }
-            return
-        }
-
-        let needFrame = latestBuffer == nil
-        job = Task {
-            if !Task.isCancelled {
-                if issue != nil { issue = nil }
-                if needFrame && !hasFrame && !connecting { connecting = true }
-            }
-            await previous?.value
-            guard !Task.isCancelled else { return }
-            do {
-                try await applyCaptureProfile(for: desired, forceRestart: forceRestart)
-            } catch is CancellationError {
-                return
-            } catch {
-                guard !Task.isCancelled else { return }
-                await stop()
-                guard !Task.isCancelled else { return }
-                clearAllBuffers()
-                if hasFrame { hasFrame = false }
-                if connecting { connecting = false }
-                issue = error as? DisplayFailure ?? DisplayFailure(.captureFailed, error.localizedDescription)
-            }
-        }
-    }
-
-    private func applyCaptureProfile(for desired: DesiredState, forceRestart: Bool) async throws {
-        let displayID = desired.displayID
-        let width = CGDisplayPixelsWide(displayID)
-        let height = CGDisplayPixelsHigh(displayID)
-        guard CGDisplayIsActive(displayID) == 1, width > 0, height > 0 else {
-            throw DisplayFailure(.offline, "This virtual display went offline.")
-        }
-        let profile = CaptureProfile(
-            sourceWidth: width,
-            sourceHeight: height,
-            maxEdge: desired.maxEdge,
-            fps: desired.fps,
-            showsCursor: desired.showsCursor
-        )
-        if !forceRestart, let stream, let frames {
-            guard appliedProfile != profile else { return }
-            do {
-                try await stream.updateConfiguration(profile.configuration())
-                if self.frames === frames {
-                    appliedProfile = profile
-                    return
-                }
-            } catch {
-                try Task.checkCancellation()
-                // Some OS versions can reject a live update while the display reconfigures.
-                // Keep the last frame while replacing the stream.
-            }
-        }
-        await stop()
-        try Task.checkCancellation()
-        try await start(profile, displayID: displayID)
-    }
-
-    private func clearAllBuffers() {
-        latestBuffer = nil
-        for entry in sinks.values {
-            entry.surface?.clear()
-        }
-    }
-
-    private func discardFrames() {
-        frames?.invalidate()
-        frames?.onFrame = nil
-        frames?.onFailure = nil
-        frames = nil
-    }
-
-    private func stop() async {
-        discardFrames()
-        appliedProfile = nil
-        if let stream {
-            #if DEBUG
-            streamPhase = "stopping"
-            #endif
-            try? await stream.stopCapture()
-            self.stream = nil
-        }
-        #if DEBUG
-        streamPhase = "idle"
-        #endif
-    }
-
-    private func start(_ profile: CaptureProfile, displayID: CGDirectDisplayID) async throws {
-        #if DEBUG
-        streamPhase = "querying-display"
-        #endif
-        let source = try await ScreenCapture.source(for: displayID)
-        try Task.checkCancellation()
-        let filter = SCContentFilter(display: source, excludingWindows: [])
-        let output = PreviewFrames()
-        output.onFrame = { [weak self, weak output] pixels in
-            guard let self, let output, self.frames === output else { return }
-            self.deliver(pixels)
-        }
-        output.onFailure = { [weak self, weak output] failure in
-            guard let self, let output, self.frames === output else { return }
-            ScreenCapture.invalidateDisplay(self.session.displayID)
-            self.discardFrames()
-            self.appliedProfile = nil
-            self.stream = nil
-            self.clearAllBuffers()
-            if self.hasFrame { self.hasFrame = false }
-            if self.connecting { self.connecting = false }
-            self.issue = failure
-        }
-        let stream = SCStream(filter: filter, configuration: profile.configuration(), delegate: output)
-        try stream.addStreamOutput(output, type: .screen, sampleHandlerQueue: frameQueue)
-        self.frames = output
-        #if DEBUG
-        streamPhase = "starting"
-        #endif
-        do {
-            try await stream.startCapture()
-        } catch {
-            output.invalidate()
-            output.onFrame = nil
-            output.onFailure = nil
-            if self.frames === output { self.frames = nil }
-            ScreenCapture.invalidateDisplay(displayID)
-            throw error
-        }
-        if Task.isCancelled {
-            output.invalidate()
-            output.onFrame = nil
-            output.onFailure = nil
-            if self.frames === output { self.frames = nil }
-            try? await stream.stopCapture()
-            throw CancellationError()
-        }
-        self.stream = stream
-        appliedProfile = profile
-        #if DEBUG
-        streamPhase = "running"
-        streamStarts += 1
-        #endif
-    }
-
-    private func deliver(_ pixels: CVPixelBuffer) {
-        latestBuffer = pixels
-        for entry in sinks.values where entry.visible {
-            entry.surface?.show(pixels)
-        }
-        if !hasFrame { hasFrame = true }
-        if connecting { connecting = false }
-        #if DEBUG
-        presentedCount += 1
-        samplingTimes?.append(DispatchTime.now().uptimeNanoseconds)
-        #endif
-    }
-}
-
-@MainActor
-final class DisplayStreamHub {
-    private var streams: [UUID: DisplayStream] = [:]
-    var onPausedChanged: (() -> Void)? {
-        didSet {
-            for stream in streams.values {
-                stream.onPausedChanged = onPausedChanged
-            }
-        }
-    }
-
-    func stream(for session: DisplaySession) -> DisplayStream {
-        if let existing = streams[session.id] {
-            existing.updateSession(session)
-            return existing
-        }
-        let created = DisplayStream(session: session)
-        created.onPausedChanged = onPausedChanged
-        streams[session.id] = created
-        return created
-    }
-
-    func existingStream(for id: UUID) -> DisplayStream? {
-        streams[id]
-    }
-
-    func reconcile(with sessions: [DisplaySession]) {
-        let byID = Dictionary(uniqueKeysWithValues: sessions.map { ($0.id, $0) })
-        for (id, stream) in Array(streams) {
-            if let updated = byID[id] {
-                stream.updateSession(updated)
-            } else {
-                stream.stopImmediately()
-                streams.removeValue(forKey: id)
-            }
-        }
-    }
-
-    func retryAll() {
-        for stream in streams.values where stream.issue != nil {
-            stream.retry()
-        }
-    }
-
-    func stopAll() {
-        for stream in streams.values {
-            stream.stopImmediately()
-        }
-        streams.removeAll()
-    }
-
-    #if DEBUG
-    var hasAnyActiveStream: Bool {
-        streams.values.contains { $0.hasStream }
-    }
-
-    var activeStreamCount: Int {
-        streams.values.filter { $0.hasStream }.count
-    }
-    #endif
-}
-
-struct LiveDisplaySurfaceView: NSViewRepresentable {
-    let stream: DisplayStream
-    let config: DisplayStreamSinkConfig
-    fileprivate var onAttach: ((PreviewSurface?) -> Void)?
-
-    init(stream: DisplayStream, config: DisplayStreamSinkConfig) {
-        self.stream = stream
-        self.config = config
-        self.onAttach = nil
-    }
-
-    fileprivate init(
-        stream: DisplayStream,
-        config: DisplayStreamSinkConfig,
-        onAttach: @escaping (PreviewSurface?) -> Void
-    ) {
-        self.stream = stream
-        self.config = config
-        self.onAttach = onAttach
-    }
-
-    func makeNSView(context: Context) -> PreviewSurface {
-        let surface = PreviewSurface()
-        surface.bind(stream: stream, config: config)
-        onAttach?(surface)
-        return surface
-    }
-
-    func updateNSView(_ nsView: PreviewSurface, context: Context) {
-        nsView.bind(stream: stream, config: config)
-        onAttach?(nsView)
-    }
-
-    static func dismantleNSView(_ nsView: PreviewSurface, coordinator: ()) {
-        nsView.teardown()
-    }
-}
-
-@MainActor
-class VisibilityTrackingView: NSView {
-    private weak var observedWindow: NSWindow?
-    private var globalObserversRegistered = false
-    private var miniaturizing = false
-    private var closing = false
-    private var systemSleeping = false
-    private(set) var isTornDown = false
-
-    var isEffectivelyVisible: Bool {
-        guard !isTornDown, let window else { return false }
-        return !closing
-            && !miniaturizing
-            && !systemSleeping
-            && !isHiddenOrHasHiddenAncestor
-            && window.isVisible
-            && !window.isMiniaturized
-            && !NSApp.isHidden
-            && window.occlusionState.contains(.visible)
-    }
-
-    override init(frame frameRect: NSRect) {
-        super.init(frame: frameRect)
-        registerGlobalObservers()
-    }
-
-    required init?(coder: NSCoder) { nil }
-
-    deinit {
-        NotificationCenter.default.removeObserver(self)
-        NSWorkspace.shared.notificationCenter.removeObserver(self)
-    }
-
-    func visibilityDidChange(_ visible: Bool) { }
-
-    func ensureObserving() {
-        isTornDown = false
-        registerGlobalObservers()
-        if let window, observedWindow !== window {
-            attachWindowObservers(to: window)
-        }
-    }
-
-    func markMiniaturizing(_ value: Bool) {
-        guard !isTornDown else { return }
-        miniaturizing = value
-        refreshVisibility()
-    }
-
-    func refreshVisibility() {
-        guard !isTornDown else { return }
-        if let window, observedWindow !== window {
-            attachWindowObservers(to: window)
-        }
-        visibilityDidChange(isEffectivelyVisible)
-    }
-
-    func teardown() {
-        guard !isTornDown else { return }
-        isTornDown = true
-        detachWindowObservers()
-        unregisterGlobalObservers()
-    }
-
-    override func viewWillMove(toWindow newWindow: NSWindow?) {
-        super.viewWillMove(toWindow: newWindow)
-        if observedWindow !== newWindow {
-            detachWindowObservers()
-        }
-        if newWindow == nil {
-            miniaturizing = false
-            closing = false
-            visibilityDidChange(false)
-        }
-    }
-
-    override func viewDidMoveToWindow() {
-        super.viewDidMoveToWindow()
-        guard !isTornDown else { return }
-        if let window {
-            miniaturizing = false
-            closing = false
-            attachWindowObservers(to: window)
-        }
-        refreshVisibility()
-    }
-
-    override func viewDidHide() {
-        super.viewDidHide()
-        refreshVisibility()
-    }
-
-    override func viewDidUnhide() {
-        super.viewDidUnhide()
-        refreshVisibility()
-    }
-
-    override func layout() {
-        super.layout()
-        refreshVisibility()
-    }
-
-    private func registerGlobalObservers() {
-        guard !globalObserversRegistered else { return }
-        globalObserversRegistered = true
-        let center = NotificationCenter.default
-        center.addObserver(self, selector: #selector(handleVisibilityChange(_:)), name: NSApplication.didHideNotification, object: nil)
-        center.addObserver(self, selector: #selector(handleVisibilityChange(_:)), name: NSApplication.didUnhideNotification, object: nil)
-
-        let workspace = NSWorkspace.shared.notificationCenter
-        workspace.addObserver(self, selector: #selector(handleWorkspaceWillSleep(_:)), name: NSWorkspace.willSleepNotification, object: nil)
-        workspace.addObserver(self, selector: #selector(handleWorkspaceWillSleep(_:)), name: NSWorkspace.screensDidSleepNotification, object: nil)
-        workspace.addObserver(self, selector: #selector(handleWorkspaceDidWake(_:)), name: NSWorkspace.didWakeNotification, object: nil)
-        workspace.addObserver(self, selector: #selector(handleWorkspaceDidWake(_:)), name: NSWorkspace.screensDidWakeNotification, object: nil)
-    }
-
-    private func unregisterGlobalObservers() {
-        guard globalObserversRegistered else { return }
-        globalObserversRegistered = false
-        let center = NotificationCenter.default
-        center.removeObserver(self, name: NSApplication.didHideNotification, object: nil)
-        center.removeObserver(self, name: NSApplication.didUnhideNotification, object: nil)
-        NSWorkspace.shared.notificationCenter.removeObserver(self)
-    }
-
-    private func attachWindowObservers(to window: NSWindow) {
-        detachWindowObservers()
-        observedWindow = window
-        let center = NotificationCenter.default
-        center.addObserver(self, selector: #selector(handleVisibilityChange(_:)), name: NSWindow.didChangeOcclusionStateNotification, object: window)
-        center.addObserver(self, selector: #selector(handleWindowWillMiniaturize(_:)), name: NSWindow.willMiniaturizeNotification, object: window)
-        center.addObserver(self, selector: #selector(handleWindowDidMiniaturize(_:)), name: NSWindow.didMiniaturizeNotification, object: window)
-        center.addObserver(self, selector: #selector(handleWindowDidDeminiaturize(_:)), name: NSWindow.didDeminiaturizeNotification, object: window)
-        center.addObserver(self, selector: #selector(handleWindowWillClose(_:)), name: NSWindow.willCloseNotification, object: window)
-        center.addObserver(self, selector: #selector(handleWindowBecameActive(_:)), name: NSWindow.didBecomeKeyNotification, object: window)
-        center.addObserver(self, selector: #selector(handleWindowBecameActive(_:)), name: NSWindow.didBecomeMainNotification, object: window)
-    }
-
-    private func detachWindowObservers() {
-        guard let window = observedWindow else { return }
-        observedWindow = nil
-        let center = NotificationCenter.default
-        center.removeObserver(self, name: NSWindow.didChangeOcclusionStateNotification, object: window)
-        center.removeObserver(self, name: NSWindow.willMiniaturizeNotification, object: window)
-        center.removeObserver(self, name: NSWindow.didMiniaturizeNotification, object: window)
-        center.removeObserver(self, name: NSWindow.didDeminiaturizeNotification, object: window)
-        center.removeObserver(self, name: NSWindow.willCloseNotification, object: window)
-        center.removeObserver(self, name: NSWindow.didBecomeKeyNotification, object: window)
-        center.removeObserver(self, name: NSWindow.didBecomeMainNotification, object: window)
-    }
-
-    @objc private func handleVisibilityChange(_ notification: Notification) {
-        refreshVisibility()
-    }
-
-    @objc private func handleWindowBecameActive(_ notification: Notification) {
-        if window?.isMiniaturized == false {
-            miniaturizing = false
-        }
-        refreshVisibility()
-    }
-
-    @objc private func handleWindowWillMiniaturize(_ notification: Notification) {
-        miniaturizing = true
-        refreshVisibility()
-    }
-
-    @objc private func handleWindowDidMiniaturize(_ notification: Notification) {
-        miniaturizing = false
-        refreshVisibility()
-    }
-
-    @objc private func handleWindowDidDeminiaturize(_ notification: Notification) {
-        miniaturizing = false
-        refreshVisibility()
-    }
-
-    @objc private func handleWindowWillClose(_ notification: Notification) {
-        closing = true
-        refreshVisibility()
-        DispatchQueue.main.async { [weak self] in
-            MainActor.assumeIsolated {
-                guard let self, !self.isTornDown else { return }
-                self.closing = false
-                self.refreshVisibility()
-            }
-        }
-    }
-
-    @objc nonisolated private func handleWorkspaceWillSleep(_ notification: Notification) {
-        Task { @MainActor [weak self] in
-            guard let self, !self.isTornDown else { return }
-            self.systemSleeping = true
-            self.refreshVisibility()
-        }
-    }
-
-    @objc nonisolated private func handleWorkspaceDidWake(_ notification: Notification) {
-        Task { @MainActor [weak self] in
-            guard let self, !self.isTornDown else { return }
-            self.systemSleeping = false
-            self.refreshVisibility()
-        }
-    }
-}
-
-@MainActor
-final class PreviewSurface: VisibilityTrackingView {
-    private let sinkID = UUID()
-    private weak var boundStream: DisplayStream?
-    private var config: DisplayStreamSinkConfig?
-    private var shownBuffer: CVPixelBuffer?
-    private var lastReportedVisible = false
-
-    var hasFrame: Bool { shownBuffer != nil }
-
-    init() {
-        super.init(frame: .zero)
-        wantsLayer = true
-        layer?.contentsGravity = .resizeAspect
-    }
-
-    required init?(coder: NSCoder) { nil }
-
-    override func hitTest(_ point: NSPoint) -> NSView? { nil }
-
-    override func makeBackingLayer() -> CALayer {
-        let layer = super.makeBackingLayer()
-        layer.contentsGravity = .resizeAspect
-        return layer
-    }
-
-    func bind(stream: DisplayStream, config: DisplayStreamSinkConfig) {
-        ensureObserving()
-        let visible = isEffectivelyVisible
-        if boundStream !== stream {
-            if let old = boundStream {
-                old.unregisterSink(id: sinkID)
-            }
-            clear()
-            boundStream = stream
-            self.config = config
-            lastReportedVisible = visible
-            stream.registerSink(id: sinkID, surface: self, visible: visible, config: config)
-        } else if self.config != config || lastReportedVisible != visible {
-            self.config = config
-            lastReportedVisible = visible
-            stream.updateSink(id: sinkID, visible: visible, config: config)
-        }
-    }
-
-    func updateConfig(_ config: DisplayStreamSinkConfig) {
-        guard !isTornDown else { return }
-        let visible = isEffectivelyVisible
-        guard self.config != config || lastReportedVisible != visible else { return }
-        self.config = config
-        lastReportedVisible = visible
-        boundStream?.updateSink(id: sinkID, visible: visible, config: config)
-    }
-
-    override func teardown() {
-        guard !isTornDown else { return }
-        super.teardown()
-        if let stream = boundStream {
-            boundStream = nil
-            stream.unregisterSink(id: sinkID)
-        }
-        config = nil
-        lastReportedVisible = false
-        clear()
-    }
-
-    override func visibilityDidChange(_ visible: Bool) {
-        guard visible != lastReportedVisible else { return }
-        lastReportedVisible = visible
-        guard let stream = boundStream, let config else {
-            if !visible { clear() }
-            return
-        }
-        stream.updateSink(id: sinkID, visible: visible, config: config)
-    }
-
-    func show(_ pixels: CVPixelBuffer) {
-        guard let surface = CVPixelBufferGetIOSurface(pixels)?.takeUnretainedValue() else { return }
-        CATransaction.begin()
-        CATransaction.setDisableActions(true)
-        layer?.contentsGravity = .resizeAspect
-        layer?.contents = surface as AnyObject
-        CATransaction.commit()
-        shownBuffer = pixels
-    }
-
-    func clear() {
-        CATransaction.begin()
-        CATransaction.setDisableActions(true)
-        layer?.contents = nil
-        CATransaction.commit()
-        shownBuffer = nil
-    }
-}
-
-struct WindowVisibilityObserver: NSViewRepresentable {
-    let onVisibilityChange: @MainActor (Bool) -> Void
-
-    func makeNSView(context: Context) -> WindowVisibilityProbeView {
-        let view = WindowVisibilityProbeView()
-        view.onVisibilityChange = onVisibilityChange
-        return view
-    }
-
-    func updateNSView(_ nsView: WindowVisibilityProbeView, context: Context) {
-        nsView.onVisibilityChange = onVisibilityChange
-        nsView.refreshVisibility()
-    }
-
-    static func dismantleNSView(_ nsView: WindowVisibilityProbeView, coordinator: ()) {
-        nsView.teardown()
-    }
-}
-
-@MainActor
-final class WindowVisibilityProbeView: VisibilityTrackingView {
-    var onVisibilityChange: (@MainActor (Bool) -> Void)?
-    private var lastReportedVisible: Bool?
-
-    override var isOpaque: Bool { false }
-
-    override func hitTest(_ point: NSPoint) -> NSView? { nil }
-
-    override func teardown() {
-        guard !isTornDown else { return }
-        let wasVisible = lastReportedVisible == true
-        let callback = onVisibilityChange
-        onVisibilityChange = nil
-        super.teardown()
-        if wasVisible {
-            lastReportedVisible = false
-            DispatchQueue.main.async {
-                MainActor.assumeIsolated {
-                    callback?(false)
-                }
-            }
-        }
-    }
-
-    override func visibilityDidChange(_ visible: Bool) {
-        guard lastReportedVisible != visible else { return }
-        lastReportedVisible = visible
-        let callback = onVisibilityChange
-        DispatchQueue.main.async { [weak self] in
-            MainActor.assumeIsolated {
-                guard let self else {
-                    callback?(visible)
-                    return
-                }
-                guard self.lastReportedVisible == visible else { return }
-                (self.onVisibilityChange ?? callback)?(visible)
-            }
-        }
-    }
-}
-
-@MainActor
-final class PreviewWindows: ObservableObject {
+public final class PreviewWindows: ObservableObject {
     private let hub: DisplayStreamHub
     private var windows: [UUID: PreviewController] = [:]
-    @Published private(set) var openSessionIDs: Set<UUID> = []
+    @Published public private(set) var openSessionIDs: Set<UUID> = []
+    private var currentAppearance: StudioAppearance = .resolved(
+        rawValue: UserDefaults.standard.string(forKey: StudioAppearance.storageKey) ?? ""
+    )
 
-    init(hub: DisplayStreamHub) {
+    public init(hub: DisplayStreamHub) {
         self.hub = hub
     }
 
-    convenience init() {
+    public convenience init() {
         self.init(hub: DisplayStreamHub())
     }
 
-    var hasVisibleWindow: Bool {
+    public var hasVisibleWindow: Bool {
         windows.values.contains { controller in
             guard let window = controller.window else { return false }
             return window.isVisible
@@ -882,14 +31,24 @@ final class PreviewWindows: ObservableObject {
         }
     }
 
-    func open(
+    public func applyAppearance(_ appearance: StudioAppearance) {
+        currentAppearance = appearance
+        for controller in windows.values {
+            controller.applyAppearance(appearance)
+        }
+    }
+
+    public func open(
         _ session: DisplaySession,
+        appearance: StudioAppearance? = nil,
         onScreenshotSave: (() -> Void)? = nil,
         onScreenshotCopy: (() -> Void)? = nil,
         onFocusMain: (() -> Void)? = nil
     ) {
+        let resolvedAppearance = appearance ?? currentAppearance
         if let existing = windows[session.id] {
             existing.updateSession(session)
+            existing.applyAppearance(resolvedAppearance)
             existing.updateActions(
                 onScreenshotSave: onScreenshotSave,
                 onScreenshotCopy: onScreenshotCopy,
@@ -904,6 +63,7 @@ final class PreviewWindows: ObservableObject {
         let controller = PreviewController(
             session: session,
             hub: hub,
+            appearance: resolvedAppearance,
             onScreenshotSave: onScreenshotSave,
             onScreenshotCopy: onScreenshotCopy,
             onFocusMain: onFocusMain
@@ -917,21 +77,21 @@ final class PreviewWindows: ObservableObject {
         controller.open()
     }
 
-    func isOpen(_ id: UUID) -> Bool {
+    public func isOpen(_ id: UUID) -> Bool {
         openSessionIDs.contains(id)
     }
 
-    func close(_ id: UUID) {
+    public func close(_ id: UUID) {
         windows[id]?.window?.close()
     }
 
-    func closeAll() {
+    public func closeAll() {
         for controller in Array(windows.values) {
             controller.window?.close()
         }
     }
 
-    func reconcile(with sessions: [DisplaySession]) {
+    public func reconcile(with sessions: [DisplaySession]) {
         let onlineByID = Dictionary(uniqueKeysWithValues: sessions.filter(\.online).map { ($0.id, $0) })
         for (id, controller) in Array(windows) {
             if let updated = onlineByID[id] {
@@ -944,48 +104,49 @@ final class PreviewWindows: ObservableObject {
 }
 
 @MainActor
-final class PreviewController: NSObject, ObservableObject, NSWindowDelegate {
-    @Published private(set) var session: DisplaySession
-    let stream: DisplayStream
+public final class PreviewController: NSObject, ObservableObject, NSWindowDelegate {
+    @Published public private(set) var session: DisplaySession
+    public let stream: DisplayStream
     private let ownedHub: DisplayStreamHub?
+    private var appearance: StudioAppearance
     private let onClose: () -> Void
     private(set) var onScreenshotSave: (() -> Void)?
     private(set) var onScreenshotCopy: (() -> Void)?
     private(set) var onFocusMain: (() -> Void)?
-    private(set) var window: NSWindow?
+    public private(set) var window: NSWindow?
     private weak var previewSurface: PreviewSurface?
 
-    @Published var fps = 30 {
+    @Published public var fps = 30 {
         didSet {
             if fps != oldValue {
                 syncSinkConfig()
             }
         }
     }
-    @Published var nativeSize = false {
+    @Published public var nativeSize = false {
         didSet {
             if nativeSize != oldValue {
                 syncSinkConfig()
             }
         }
     }
-    @Published var showsCursor = false {
+    @Published public var showsCursor = false {
         didSet {
             if showsCursor != oldValue {
                 syncSinkConfig()
             }
         }
     }
-    @Published var floating = false {
+    @Published public var floating = false {
         didSet {
             window?.level = floating ? .floating : .normal
         }
     }
 
-    var issue: DisplayFailure? { stream.issue }
-    var connecting: Bool { stream.connecting }
+    public var issue: DisplayFailure? { stream.issue }
+    public var connecting: Bool { stream.connecting }
 
-    var sinkConfig: DisplayStreamSinkConfig {
+    public var sinkConfig: DisplayStreamSinkConfig {
         DisplayStreamSinkConfig(
             maxEdge: nativeSize ? nil : 1600,
             fps: fps,
@@ -993,15 +154,17 @@ final class PreviewController: NSObject, ObservableObject, NSWindowDelegate {
         )
     }
 
-    init(
+    public init(
         session: DisplaySession,
         hub: DisplayStreamHub? = nil,
+        appearance: StudioAppearance = .system,
         onScreenshotSave: (() -> Void)? = nil,
         onScreenshotCopy: (() -> Void)? = nil,
         onFocusMain: (() -> Void)? = nil,
-        onClose: @escaping () -> Void
+        onClose: @escaping () -> Void = {}
     ) {
         self.session = session
+        self.appearance = appearance
         if let hub {
             self.ownedHub = nil
             self.stream = hub.stream(for: session)
@@ -1017,7 +180,35 @@ final class PreviewController: NSObject, ObservableObject, NSWindowDelegate {
         super.init()
     }
 
-    func updateSession(_ updated: DisplaySession) {
+    public static func fixture(
+        session: DisplaySession,
+        issue: DisplayFailure? = nil,
+        paused: Bool = false,
+        floating: Bool = false,
+        fps: Int = 60,
+        withSyntheticFrame: Bool = true
+    ) -> PreviewController {
+        let hub = DisplayStreamHub(isMock: true, isFixtureMode: true)
+        let fixtureStream = DisplayStream.fixture(
+            session: session,
+            issue: issue,
+            paused: paused,
+            withSyntheticFrame: withSyntheticFrame
+        )
+        hub.setFixtureStream(fixtureStream, for: session.id)
+        let controller = PreviewController(
+            session: session,
+            hub: hub,
+            onScreenshotSave: {},
+            onScreenshotCopy: {},
+            onFocusMain: {}
+        )
+        controller.fps = fps
+        controller.floating = floating
+        return controller
+    }
+
+    public func updateSession(_ updated: DisplaySession) {
         session = updated
         stream.updateSession(updated)
         if window?.title != updated.name {
@@ -1025,7 +216,12 @@ final class PreviewController: NSObject, ObservableObject, NSWindowDelegate {
         }
     }
 
-    func updateActions(
+    public func applyAppearance(_ next: StudioAppearance) {
+        appearance = next
+        window?.appearance = next.nsAppearance
+    }
+
+    public func updateActions(
         onScreenshotSave: (() -> Void)?,
         onScreenshotCopy: (() -> Void)?,
         onFocusMain: (() -> Void)?
@@ -1035,7 +231,7 @@ final class PreviewController: NSObject, ObservableObject, NSWindowDelegate {
         self.onFocusMain = onFocusMain
     }
 
-    func open(in screen: NSScreen? = nil, activate: Bool = true) {
+    public func open(in screen: NSScreen? = nil, activate: Bool = true) {
         if let window {
             if window.isMiniaturized {
                 window.deminiaturize(nil)
@@ -1052,8 +248,8 @@ final class PreviewController: NSObject, ObservableObject, NSWindowDelegate {
             defer: false
         )
         window.title = session.name
-        window.minSize = NSSize(width: 380, height: 280)
-        window.appearance = NSAppearance(named: .darkAqua)
+        window.minSize = StudioWindowSize.previewMin
+        window.appearance = appearance.nsAppearance
         window.isReleasedWhenClosed = false
         window.level = floating ? .floating : .normal
         window.contentView = NSHostingView(rootView: PreviewView(controller: self, stream: stream))
@@ -1075,23 +271,23 @@ final class PreviewController: NSObject, ObservableObject, NSWindowDelegate {
         }
     }
 
-    func windowDidChangeOcclusionState(_ notification: Notification) {
+    public func windowDidChangeOcclusionState(_ notification: Notification) {
         previewSurface?.refreshVisibility()
     }
 
-    func windowWillMiniaturize(_ notification: Notification) {
+    public func windowWillMiniaturize(_ notification: Notification) {
         previewSurface?.markMiniaturizing(true)
     }
 
-    func windowDidMiniaturize(_ notification: Notification) {
+    public func windowDidMiniaturize(_ notification: Notification) {
         previewSurface?.markMiniaturizing(false)
     }
 
-    func windowDidDeminiaturize(_ notification: Notification) {
+    public func windowDidDeminiaturize(_ notification: Notification) {
         previewSurface?.markMiniaturizing(false)
     }
 
-    func windowWillClose(_ notification: Notification) {
+    public func windowWillClose(_ notification: Notification) {
         let hadSurface = previewSurface != nil
         previewSurface?.teardown()
         previewSurface = nil
@@ -1104,15 +300,15 @@ final class PreviewController: NSObject, ObservableObject, NSWindowDelegate {
         onClose()
     }
 
-    func requestPermission() {
+    public func requestPermission() {
         stream.requestPermission()
     }
 
-    func openScreenRecordingSettings() {
+    public func openScreenRecordingSettings() {
         stream.openScreenRecordingSettings()
     }
 
-    func retry() {
+    public func retry() {
         stream.retry()
     }
 
@@ -1125,152 +321,154 @@ final class PreviewController: NSObject, ObservableObject, NSWindowDelegate {
     }
 
     #if DEBUG
-    var hasStream: Bool { stream.hasStream }
-    var streamStarts: Int { stream.streamStarts }
-    var appliedRate: Int? { stream.appliedRate }
-    var coalescedFrames: Int { stream.coalescedFrames }
-    func beginCadenceSample() { stream.beginCadenceSample() }
-    func endCadenceSample() -> [UInt64] { stream.endCadenceSample() }
-    var stateDescription: String {
+    public var hasStream: Bool { stream.hasStream }
+    public var streamStarts: Int { stream.streamStarts }
+    public var appliedRate: Int? { stream.appliedRate }
+    public var coalescedFrames: Int { stream.coalescedFrames }
+    public func beginCadenceSample() { stream.beginCadenceSample() }
+    public func endCadenceSample() -> [UInt64] { stream.endCadenceSample() }
+    public var stateDescription: String {
         "shown=\(window?.isVisible ?? false) occlusion=\(window?.occlusionState.rawValue ?? 0) " +
             stream.stateDescription
     }
-    var presentedCount: Int { stream.presentedCount }
-    var presentedSize: PixelSize? { stream.presentedSize }
+    public var presentedCount: Int { stream.presentedCount }
+    public var presentedSize: PixelSize? { stream.presentedSize }
     #endif
 }
 
-private struct CaptureProfile: Equatable {
-    let width: Int
-    let height: Int
-    let fps: Int
-    let showsCursor: Bool
+/// Harmonized Pop-out Preview Window content preserving PR #4 controls (`Keep on top`,
+/// Screenshot Save/Copy, Stream Settings, `Show in Studio`) with adaptive Studio Monolith styling,
+/// shutter flash feedback, and clean offscreen snapshot support.
+public struct PreviewView: View {
+    @ObservedObject public var controller: PreviewController
+    @ObservedObject public var stream: DisplayStream
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.agentScreenLanguage) private var language
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.agentScreenAnimationsEnabled) private var animationsEnabled
 
-    init(sourceWidth: Int, sourceHeight: Int, maxEdge: Int?, fps: Int, showsCursor: Bool) {
-        let size = DisplayUXMath.captureDimensions(
-            sourceWidth: sourceWidth,
-            sourceHeight: sourceHeight,
-            maxEdge: maxEdge
-        )
-        self.width = size.width
-        self.height = size.height
-        self.fps = max(1, fps)
-        self.showsCursor = showsCursor
-    }
-
-    func configuration() -> SCStreamConfiguration {
-        let settings = SCStreamConfiguration()
-        settings.width = width
-        settings.height = height
-        settings.pixelFormat = kCVPixelFormatType_32BGRA
-        settings.colorSpaceName = CGColorSpace.sRGB
-        settings.minimumFrameInterval = CMTime(value: 1, timescale: Int32(fps))
-        settings.queueDepth = 4
-        settings.showsCursor = showsCursor
-        return settings
-    }
-}
-
-private struct PreviewView: View {
-    @ObservedObject var controller: PreviewController
-    @ObservedObject var stream: DisplayStream
     @State private var showSettings = false
     @State private var hoveringPin = false
     @State private var hoveringScreenshot = false
     @State private var hoveringSettings = false
     @State private var hoveringStudio = false
+    @State private var shutterOpacity: Double = 0
+    @Namespace private var fpsNamespace
 
-    var body: some View {
+    public init(controller: PreviewController, stream: DisplayStream) {
+        self.controller = controller
+        self.stream = stream
+    }
+
+    public var body: some View {
+        let palette = StudioPalette.resolved(for: colorScheme)
+
         VStack(spacing: 0) {
-            topBar
-            Rectangle().fill(Palette.line.opacity(0.70)).frame(height: 1)
+            topBar(palette: palette)
+            Rectangle().fill(palette.borderHairline.color).frame(height: 1)
+
             ZStack {
-                Palette.canvas
-                LiveDisplaySurfaceView(stream: stream, config: controller.sinkConfig) { surface in
-                    controller.attachSurface(surface)
+                palette.previewBackdrop.color
+
+                if stream.issue == nil {
+                    LiveDisplaySurfaceView(stream: stream, config: controller.sinkConfig) { surface in
+                        controller.attachSurface(surface)
+                    }
+                    .accessibilityLabel(ui("Live virtual display", language: language))
                 }
-                .accessibilityLabel(ui("Live virtual display"))
+
+                if shutterOpacity > 0 {
+                    Color.white
+                        .opacity(shutterOpacity)
+                        .allowsHitTesting(false)
+                }
+
                 if let issue = stream.issue {
-                    issueOverlay(issue)
+                    issueOverlay(issue, palette: palette)
                 } else if stream.paused {
-                    pausedOverlay
+                    pausedOverlay(palette: palette)
                 } else if stream.connecting && !stream.hasFrame {
-                    ProgressView().controlSize(.small)
+                    HStack(spacing: StudioSpacing.xs) {
+                        ProgressView().controlSize(.small).colorScheme(.dark)
+                        Text(ui("Connecting to display…", language: language))
+                            .font(StudioTypography.caption)
+                            .foregroundStyle(palette.hudInkPrimary.color)
+                    }
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 8)
+                    .background(Capsule(style: .continuous).fill(palette.hudSurface.color))
+                    .overlay(Capsule(style: .continuous).strokeBorder(palette.hudBorder.color, lineWidth: 1))
                 }
             }
             .contextMenu {
                 contextMenuContent
             }
         }
-        .foregroundStyle(Palette.text)
-        .tint(Palette.mint)
+        .foregroundStyle(palette.inkPrimary.color)
+        .tint(palette.accentFill.color)
     }
 
-    private var statusDotColor: Color {
-        if !controller.session.online { return Palette.warning }
-        if stream.paused { return Palette.dim }
-        return Palette.mint
+    private var statusTone: StudioStatusTone {
+        if !controller.session.online || stream.issue != nil { return .warning }
+        if stream.paused { return .neutral }
+        return .live
     }
 
-    private var topBar: some View {
+    private func topBar(palette: StudioPalette) -> some View {
         HStack(spacing: 8) {
             HStack(spacing: 7) {
-                Circle()
-                    .fill(statusDotColor)
-                    .frame(width: 7, height: 7)
-                    .accessibilityHidden(true)
-                Text(controller.session.size.label)
-                    .font(.system(size: 12, weight: .medium, design: .monospaced))
-                    .foregroundStyle(Palette.dim)
+                LiveSignalDot(
+                    tone: statusTone,
+                    pulsing: stream.hasFrame && !stream.paused && stream.issue == nil,
+                    size: 6
+                )
+                Text(verbatim: controller.session.size.label)
+                    .studioMetricStyle()
+                    .foregroundStyle(palette.inkSecondary.color)
                     .lineLimit(1)
+
                 if stream.hasFrame && !stream.paused && stream.issue == nil {
-                    Text(ui("Live"))
-                        .font(.system(size: 10, weight: .semibold))
-                        .foregroundStyle(Palette.mint)
-                        .padding(.horizontal, 6)
-                        .padding(.vertical, 2)
-                        .background(Palette.mint.opacity(0.14), in: Capsule())
+                    StudioMonoChip(ui("Live", language: language), tone: .live)
                 } else if stream.paused {
-                    Text(ui("Paused"))
-                        .font(.system(size: 10, weight: .semibold))
-                        .foregroundStyle(Palette.dim)
-                        .padding(.horizontal, 6)
-                        .padding(.vertical, 2)
-                        .background(Palette.line.opacity(0.6), in: Capsule())
+                    StudioMonoChip(ui("Paused", language: language), tone: .neutral)
                 }
             }
 
             Spacer(minLength: 8)
 
             HStack(spacing: 6) {
+                // Keep on top pin
                 Button {
-                    controller.floating.toggle()
+                    withAnimation(MotionTokens.resolve(.snappy, reduceMotion: reduceMotion, animationsEnabled: animationsEnabled)) {
+                        controller.floating.toggle()
+                    }
                 } label: {
                     Image(systemName: controller.floating ? "pin.fill" : "pin")
                         .font(.system(size: 11, weight: .medium))
                         .frame(width: 26, height: 24)
-                        .foregroundStyle(controller.floating ? Palette.canvas : Palette.text)
+                        .foregroundStyle(controller.floating ? palette.inkOnAccent.color : palette.inkPrimary.color)
                         .background(
-                            RoundedRectangle(cornerRadius: 6)
-                                .fill(controller.floating ? Palette.mint : (hoveringPin ? Palette.elevated : Color.clear))
+                            RoundedRectangle(cornerRadius: StudioRadius.chip, style: .continuous)
+                                .fill(controller.floating ? palette.accentFill.color : (hoveringPin ? palette.surfaceSubtle.color : .clear))
                         )
                         .overlay(
-                            RoundedRectangle(cornerRadius: 6)
+                            RoundedRectangle(cornerRadius: StudioRadius.chip, style: .continuous)
                                 .strokeBorder(
                                     controller.floating
-                                        ? Palette.mint
-                                        : (hoveringPin ? Palette.dim.opacity(0.55) : Palette.line),
+                                        ? palette.accentFill.color
+                                        : (hoveringPin ? palette.borderStrong.color : palette.borderHairline.color),
                                     lineWidth: 1
                                 )
                         )
                 }
                 .buttonStyle(.plain)
                 .onHover { hoveringPin = $0 }
-                .help(ui("Keep on top"))
-                .accessibilityLabel(ui("Keep on top"))
+                .help(ui("Keep on top", language: language))
+                .accessibilityLabel(ui("Keep on top", language: language))
 
-                screenshotControl
+                screenshotControl(palette: palette)
 
+                // Stream Settings trigger
                 Button {
                     showSettings.toggle()
                 } label: {
@@ -1278,30 +476,29 @@ private struct PreviewView: View {
                         Image(systemName: "slider.horizontal.3")
                             .font(.system(size: 11, weight: .medium))
                         Text(verbatim: "\(controller.fps) FPS")
-                            .font(.system(size: 11, weight: .medium, design: .monospaced))
+                            .studioMicroMetricStyle()
                     }
+                    .foregroundStyle(palette.inkPrimary.color)
                     .padding(.horizontal, 8)
                     .frame(height: 24)
                     .background(
-                        showSettings
-                            ? Palette.line.opacity(0.6)
-                            : (hoveringSettings ? Palette.elevated : Color.clear),
-                        in: RoundedRectangle(cornerRadius: 6)
+                        (showSettings || hoveringSettings) ? palette.surfaceSubtle.color : .clear,
+                        in: RoundedRectangle(cornerRadius: StudioRadius.chip, style: .continuous)
                     )
                     .overlay(
-                        RoundedRectangle(cornerRadius: 6)
+                        RoundedRectangle(cornerRadius: StudioRadius.chip, style: .continuous)
                             .strokeBorder(
-                                (showSettings || hoveringSettings) ? Palette.dim.opacity(0.55) : Palette.line,
+                                (showSettings || hoveringSettings) ? palette.borderStrong.color : palette.borderHairline.color,
                                 lineWidth: 1
                             )
                     )
                 }
                 .buttonStyle(.plain)
                 .onHover { hoveringSettings = $0 }
-                .help(ui("Stream settings"))
-                .accessibilityLabel(ui("Stream settings"))
+                .help(ui("Stream settings", language: language))
+                .accessibilityLabel(ui("Stream settings", language: language))
                 .popover(isPresented: $showSettings, arrowEdge: .bottom) {
-                    streamSettingsPopover
+                    streamSettingsPopover(palette: palette)
                 }
 
                 if let onFocusMain = controller.onFocusMain {
@@ -1310,134 +507,172 @@ private struct PreviewView: View {
                     } label: {
                         Image(systemName: "pip.exit")
                             .font(.system(size: 11, weight: .medium))
+                            .foregroundStyle(palette.inkPrimary.color)
                             .frame(width: 26, height: 24)
                             .background(
-                                hoveringStudio ? Palette.elevated : Color.clear,
-                                in: RoundedRectangle(cornerRadius: 6)
+                                hoveringStudio ? palette.surfaceSubtle.color : .clear,
+                                in: RoundedRectangle(cornerRadius: StudioRadius.chip, style: .continuous)
                             )
                             .overlay(
-                                RoundedRectangle(cornerRadius: 6)
-                                    .strokeBorder(hoveringStudio ? Palette.dim.opacity(0.55) : Palette.line, lineWidth: 1)
+                                RoundedRectangle(cornerRadius: StudioRadius.chip, style: .continuous)
+                                    .strokeBorder(
+                                        hoveringStudio ? palette.borderStrong.color : palette.borderHairline.color,
+                                        lineWidth: 1
+                                    )
                             )
                     }
                     .buttonStyle(.plain)
                     .onHover { hoveringStudio = $0 }
-                    .help(ui("Show in Studio"))
-                    .accessibilityLabel(ui("Show in Studio"))
+                    .help(ui("Show in Studio", language: language))
+                    .accessibilityLabel(ui("Show in Studio", language: language))
                 }
             }
         }
         .padding(.horizontal, 12)
         .frame(height: 40)
-        .background(Palette.panel)
+        .background(palette.surfaceElevated.color)
     }
 
     @ViewBuilder
-    private var screenshotControl: some View {
-        let iconBackground = hoveringScreenshot && controller.session.online ? Palette.elevated : Color.clear
-        let iconBorder = hoveringScreenshot && controller.session.online ? Palette.dim.opacity(0.55) : Palette.line
-        if controller.onScreenshotSave != nil && controller.onScreenshotCopy != nil {
+    private func screenshotControl(palette: StudioPalette) -> some View {
+        let iconBackground = (hoveringScreenshot && controller.session.online) ? palette.surfaceSubtle.color : Color.clear
+        let iconBorder = (hoveringScreenshot && controller.session.online) ? palette.borderStrong.color : palette.borderHairline.color
+        let iconLabel = Image(systemName: "camera")
+            .font(.system(size: 11, weight: .medium))
+            .foregroundStyle(controller.session.online ? palette.inkPrimary.color : palette.inkTertiary.color)
+            .frame(width: 26, height: 24)
+            .background(iconBackground, in: RoundedRectangle(cornerRadius: StudioRadius.chip, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: StudioRadius.chip, style: .continuous)
+                    .strokeBorder(iconBorder, lineWidth: 1)
+            )
+
+        if !animationsEnabled {
+            iconLabel
+                .accessibilityLabel(ui("Screenshot", language: language))
+        } else if controller.onScreenshotSave != nil && controller.onScreenshotCopy != nil {
             Menu {
                 if let save = controller.onScreenshotSave {
                     Button {
+                        fireShutterFlash()
                         save()
                     } label: {
-                        Label(ui("Save screenshot…"), systemImage: "square.and.arrow.down")
+                        Label(ui("Save screenshot…", language: language), systemImage: "square.and.arrow.down")
                     }
                 }
                 if let copy = controller.onScreenshotCopy {
                     Button {
+                        fireShutterFlash()
                         copy()
                     } label: {
-                        Label(ui("Copy screenshot"), systemImage: "doc.on.clipboard")
+                        Label(ui("Copy screenshot", language: language), systemImage: "doc.on.clipboard")
                     }
                 }
             } label: {
-                Image(systemName: "camera")
-                    .font(.system(size: 11, weight: .medium))
-                    .frame(width: 26, height: 24)
-                    .background(iconBackground, in: RoundedRectangle(cornerRadius: 6))
-                    .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(iconBorder, lineWidth: 1))
+                iconLabel
             }
             .menuStyle(.borderlessButton)
             .menuIndicator(.hidden)
             .fixedSize()
             .onHover { hoveringScreenshot = $0 }
             .disabled(!controller.session.online)
-            .help(ui("Screenshot"))
-            .accessibilityLabel(ui("Screenshot"))
+            .help(ui("Screenshot", language: language))
+            .accessibilityLabel(ui("Screenshot", language: language))
         } else if let save = controller.onScreenshotSave {
             Button {
+                fireShutterFlash()
                 save()
             } label: {
-                Image(systemName: "camera")
-                    .font(.system(size: 11, weight: .medium))
-                    .frame(width: 26, height: 24)
-                    .background(iconBackground, in: RoundedRectangle(cornerRadius: 6))
-                    .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(iconBorder, lineWidth: 1))
+                iconLabel
             }
             .buttonStyle(.plain)
             .onHover { hoveringScreenshot = $0 }
             .disabled(!controller.session.online)
-            .help(ui("Save screenshot…"))
-            .accessibilityLabel(ui("Save screenshot…"))
+            .help(ui("Save screenshot…", language: language))
+            .accessibilityLabel(ui("Save screenshot…", language: language))
         } else if let copy = controller.onScreenshotCopy {
             Button {
+                fireShutterFlash()
                 copy()
             } label: {
-                Image(systemName: "camera")
-                    .font(.system(size: 11, weight: .medium))
-                    .frame(width: 26, height: 24)
-                    .background(iconBackground, in: RoundedRectangle(cornerRadius: 6))
-                    .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(iconBorder, lineWidth: 1))
+                iconLabel
             }
             .buttonStyle(.plain)
             .onHover { hoveringScreenshot = $0 }
             .disabled(!controller.session.online)
-            .help(ui("Copy screenshot"))
-            .accessibilityLabel(ui("Copy screenshot"))
+            .help(ui("Copy screenshot", language: language))
+            .accessibilityLabel(ui("Copy screenshot", language: language))
         }
     }
 
-    private var streamSettingsPopover: some View {
+    private func streamSettingsPopover(palette: StudioPalette) -> some View {
         VStack(alignment: .leading, spacing: 12) {
             VStack(alignment: .leading, spacing: 6) {
-                Text(ui("Frame rate"))
-                    .font(.system(size: 11, weight: .medium))
-                    .foregroundStyle(Palette.dim)
-                Picker(ui("Frame rate"), selection: $controller.fps) {
-                    Text(verbatim: "15").tag(15)
-                    Text(verbatim: "30").tag(30)
-                    Text(verbatim: "60").tag(60)
+                Text(ui("Frame rate", language: language))
+                    .font(StudioTypography.caption)
+                    .foregroundStyle(palette.inkSecondary.color)
+
+                HStack(spacing: 2) {
+                    ForEach([15, 30, 60], id: \.self) { rate in
+                        let selected = controller.fps == rate
+                        Button {
+                            withAnimation(MotionTokens.resolve(.snappy, reduceMotion: reduceMotion, animationsEnabled: animationsEnabled)) {
+                                controller.fps = rate
+                            }
+                        } label: {
+                            Text(verbatim: "\(rate)")
+                                .studioMicroMetricStyle()
+                                .foregroundStyle(selected ? palette.inkPrimary.color : palette.inkSecondary.color)
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 5)
+                                .background {
+                                    if selected {
+                                        RoundedRectangle(cornerRadius: StudioRadius.chip, style: .continuous)
+                                            .fill(palette.surfaceElevated.color)
+                                            .matchedGeometryEffect(id: "preview-fps", in: fpsNamespace)
+                                    }
+                                }
+                        }
+                        .buttonStyle(.plain)
+                    }
                 }
-                .labelsHidden()
-                .pickerStyle(.segmented)
-                .frame(width: 170)
-                .accessibilityLabel(ui("Preview frame rate"))
+                .padding(2.5)
+                .background(RoundedRectangle(cornerRadius: StudioRadius.control, style: .continuous).fill(palette.surfaceSubtle.color))
+                .accessibilityLabel(ui("Preview frame rate", language: language))
             }
-            Toggle(ui("Native resolution"), isOn: $controller.nativeSize)
-                .toggleStyle(.checkbox)
-                .font(.system(size: 12))
-            Toggle(ui("Show cursor"), isOn: $controller.showsCursor)
-                .toggleStyle(.checkbox)
-                .font(.system(size: 12))
-            Divider()
+
+            HStack {
+                Text(ui("Native resolution", language: language))
+                    .font(StudioTypography.caption)
+                    .foregroundStyle(palette.inkPrimary.color)
+                Spacer()
+                StudioSwitch(isOn: $controller.nativeSize)
+            }
+
+            HStack {
+                Text(ui("Show cursor", language: language))
+                    .font(StudioTypography.caption)
+                    .foregroundStyle(palette.inkPrimary.color)
+                Spacer()
+                StudioSwitch(isOn: $controller.showsCursor)
+            }
+
+            Rectangle().fill(palette.borderHairline.color).frame(height: 1)
+
             Button {
                 stream.paused.toggle()
             } label: {
                 Label(
-                    stream.paused ? ui("Resume") : ui("Pause"),
+                    stream.paused ? ui("Resume", language: language) : ui("Pause", language: language),
                     systemImage: stream.paused ? "play.fill" : "pause.fill"
                 )
                 .frame(maxWidth: .infinity)
             }
-            .buttonStyle(OutlineButton())
+            .buttonStyle(StudioSecondaryButtonStyle(compact: true))
         }
         .padding(14)
-        .frame(width: 210)
-        .background(Palette.panel)
-        .foregroundStyle(Palette.text)
-        .tint(Palette.mint)
+        .frame(width: 220)
+        .background(palette.surfaceElevated.color)
     }
 
     @ViewBuilder
@@ -1445,162 +680,136 @@ private struct PreviewView: View {
         Button {
             controller.floating.toggle()
         } label: {
-            Label(ui("Keep on top"), systemImage: controller.floating ? "pin.fill" : "pin")
+            Label(ui("Keep on top", language: language), systemImage: controller.floating ? "pin.fill" : "pin")
         }
         Button {
             stream.paused.toggle()
         } label: {
             Label(
-                stream.paused ? ui("Resume") : ui("Pause"),
+                stream.paused ? ui("Resume", language: language) : ui("Pause", language: language),
                 systemImage: stream.paused ? "play.fill" : "pause.fill"
             )
         }
         Divider()
         if let save = controller.onScreenshotSave {
-            Button(ui("Save screenshot…")) { save() }
-                .disabled(!controller.session.online)
+            Button(ui("Save screenshot…", language: language)) {
+                fireShutterFlash()
+                save()
+            }
+            .disabled(!controller.session.online)
         }
         if let copy = controller.onScreenshotCopy {
-            Button(ui("Copy screenshot")) { copy() }
-                .disabled(!controller.session.online)
+            Button(ui("Copy screenshot", language: language)) {
+                fireShutterFlash()
+                copy()
+            }
+            .disabled(!controller.session.online)
         }
         if let onFocusMain = controller.onFocusMain {
             Divider()
-            Button(ui("Show in Studio")) { onFocusMain() }
+            Button(ui("Show in Studio", language: language)) { onFocusMain() }
         }
     }
 
-    private func issueOverlay(_ issue: DisplayFailure) -> some View {
-        VStack(spacing: 12) {
-            Image(systemName: issue.code == .recordingPermission ? "lock.shield" : "exclamationmark.triangle")
-                .font(.system(size: 22, weight: .light))
-                .foregroundStyle(issue.code == .recordingPermission ? Palette.mint : Palette.warning)
-                .accessibilityHidden(true)
-            Text(issue.localizedDescription)
-                .font(.system(size: 13))
+    private func issueOverlay(_ issue: DisplayFailure, palette: StudioPalette) -> some View {
+        let isPermission = issue.code == .recordingPermission
+        return VStack(spacing: 12) {
+            ZStack {
+                Circle()
+                    .fill(
+                        isPermission
+                            ? StudioPalette.dark.statusWarningSoft.color
+                            : StudioPalette.dark.statusDangerSoft.color
+                    )
+                    .frame(width: 44, height: 44)
+                Image(systemName: isPermission ? "record.circle" : "exclamationmark.triangle")
+                    .font(.system(size: 18, weight: .medium))
+                    .foregroundStyle(
+                        isPermission
+                            ? StudioPalette.dark.statusWarning.color
+                            : StudioPalette.dark.statusDanger.color
+                    )
+            }
+            .accessibilityHidden(true)
+
+            Text(isPermission ? ui("Screen Recording permission required", language: language) : issue.localizedDescription)
+                .font(StudioTypography.cardTitle)
+                .foregroundStyle(palette.hudInkPrimary.color)
                 .multilineTextAlignment(.center)
-                .foregroundStyle(Palette.dim)
-            if issue.code == .recordingPermission {
-                HStack(spacing: 8) {
-                    Button(ui("Allow screen recording")) { controller.requestPermission() }
-                        .buttonStyle(FilledButton())
-                    Button(ui("Open System Settings")) { controller.openScreenRecordingSettings() }
-                        .buttonStyle(OutlineButton())
-                }
-                Button(ui("Try again")) { controller.retry() }
-                    .buttonStyle(OutlineButton())
-                Text(ui("You may need to quit and reopen AgentScreen after enabling access."))
-                    .font(.system(size: 11))
+
+            if isPermission {
+                Text(ui("Allow AgentScreen to display live virtual screens right here.", language: language))
+                    .font(StudioTypography.captionRegular)
+                    .foregroundStyle(palette.hudInkSecondary.color)
                     .multilineTextAlignment(.center)
-                    .foregroundStyle(Palette.dim.opacity(0.85))
+
+                HStack(spacing: 8) {
+                    Button(ui("Allow screen recording", language: language)) { controller.requestPermission() }
+                        .buttonStyle(StudioPrimaryButtonStyle(compact: true))
+                    Button(ui("Open System Settings", language: language)) { controller.openScreenRecordingSettings() }
+                        .buttonStyle(HUDGlassButtonStyle())
+                }
+                Button(ui("Try again", language: language)) { controller.retry() }
+                    .buttonStyle(HUDGlassButtonStyle())
+                Text(ui("You may need to quit and reopen AgentScreen after enabling access.", language: language))
+                    .font(StudioTypography.captionRegular)
+                    .foregroundStyle(palette.hudInkSecondary.color.opacity(0.8))
+                    .multilineTextAlignment(.center)
             } else {
-                Button(ui("Try again")) { controller.retry() }
-                    .buttonStyle(OutlineButton())
+                Button(ui("Try again", language: language)) { controller.retry() }
+                    .buttonStyle(HUDGlassButtonStyle())
             }
         }
-        .padding(20)
-        .frame(maxWidth: 340)
-        .background(RoundedRectangle(cornerRadius: 12).fill(Palette.panel.opacity(0.95)))
-        .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(Palette.line, lineWidth: 1))
+        .padding(22)
+        .frame(maxWidth: 360)
+        .background(RoundedRectangle(cornerRadius: StudioRadius.card, style: .continuous).fill(palette.hudSurface.color))
+        .overlay(RoundedRectangle(cornerRadius: StudioRadius.card, style: .continuous).strokeBorder(palette.hudBorder.color, lineWidth: 1))
+        .shadow(color: Color.black.opacity(0.42), radius: 22, x: 0, y: 10)
         .padding(20)
     }
 
-    private var pausedOverlay: some View {
+    private func pausedOverlay(palette: StudioPalette) -> some View {
         VStack(spacing: 12) {
             Image(systemName: "pause.fill")
                 .font(.system(size: 20, weight: .medium))
-                .foregroundStyle(Palette.dim)
+                .foregroundStyle(palette.hudInkSecondary.color)
                 .accessibilityHidden(true)
-            Text(ui("Paused"))
-                .font(.system(size: 14, weight: .semibold))
-            Button(ui("Resume")) { stream.paused = false }
-                .buttonStyle(FilledButton())
+            Text(ui("Paused", language: language))
+                .font(StudioTypography.sectionTitle)
+                .foregroundStyle(palette.hudInkPrimary.color)
+            Button(ui("Resume", language: language)) { stream.paused = false }
+                .buttonStyle(StudioPrimaryButtonStyle(compact: true))
         }
         .padding(20)
-        .background(RoundedRectangle(cornerRadius: 12).fill(Palette.panel.opacity(0.94)))
-        .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(Palette.line, lineWidth: 1))
+        .background(RoundedRectangle(cornerRadius: StudioRadius.card, style: .continuous).fill(palette.hudSurface.color))
+        .overlay(RoundedRectangle(cornerRadius: StudioRadius.card, style: .continuous).strokeBorder(palette.hudBorder.color, lineWidth: 1))
+    }
+
+    private func fireShutterFlash() {
+        guard MotionTokens.allowsSpatialMotion(reduceMotion: reduceMotion, animationsEnabled: animationsEnabled) else {
+            return
+        }
+        shutterOpacity = 0.50
+        withAnimation(MotionTokens.shutterFlash) {
+            shutterOpacity = 0
+        }
     }
 }
 
-private final class PreviewFrames: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked Sendable {
-    @MainActor var onFrame: ((CVPixelBuffer) -> Void)?
-    @MainActor var onFailure: ((DisplayFailure) -> Void)?
-    private let lock = NSLock()
-    private var active = true
-    private var newest: CVPixelBuffer?
-    private let deliverySource: DispatchSourceUserDataOr
-    #if DEBUG
-    private var received = 0
-    private var coalesced = 0
-    var receivedCount: Int { lock.withLock { received } }
-    var coalescedCount: Int { lock.withLock { coalesced } }
-    #endif
-
-    override init() {
-        let source = DispatchSource.makeUserDataOrSource(queue: .main)
-        self.deliverySource = source
-        super.init()
-        source.setEventHandler { [weak self] in
-            MainActor.assumeIsolated {
-                guard let self else { return }
-                self.deliver()
-            }
-        }
-        source.resume()
-    }
-
-    deinit {
-        if !deliverySource.isCancelled {
-            deliverySource.cancel()
-        }
-    }
-
-    func stream(_ stream: SCStream, didOutputSampleBuffer sampleBuffer: CMSampleBuffer, of type: SCStreamOutputType) {
-        guard type == .screen, let pixels = sampleBuffer.imageBuffer,
-              let attachments = CMSampleBufferGetSampleAttachmentsArray(sampleBuffer, createIfNecessary: false)
-                as? [[SCStreamFrameInfo: Any]],
-              let status = attachments.first?[.status] as? Int, status == SCFrameStatus.complete.rawValue else { return }
-        lock.lock()
-        guard active else { lock.unlock(); return }
-        #if DEBUG
-        received += 1
-        if newest != nil { coalesced += 1 }
-        #endif
-        newest = pixels
-        deliverySource.or(data: 1)
-        lock.unlock()
-    }
-
-    func stream(_ stream: SCStream, didStopWithError error: Error) {
-        let failure = DisplayFailure(.captureFailed, error.localizedDescription)
-        DispatchQueue.main.async { [weak self] in
-            MainActor.assumeIsolated {
-                guard let self else { return }
-                self.onFailure?(failure)
-            }
-        }
-    }
-
-    func invalidate() {
-        lock.lock()
-        let wasActive = active
-        active = false
-        newest = nil
-        lock.unlock()
-        if wasActive {
-            deliverySource.cancel()
-        }
-    }
-
-    @MainActor private func deliver() {
-        lock.lock()
-        guard active, let pixels = newest else {
-            newest = nil
-            lock.unlock()
-            return
-        }
-        newest = nil
-        lock.unlock()
-        onFrame?(pixels)
+private struct HUDGlassButtonStyle: ButtonStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .font(StudioTypography.caption)
+            .foregroundStyle(StudioPalette.dark.hudInkPrimary.color)
+            .padding(.horizontal, 10)
+            .padding(.vertical, 5.5)
+            .background(
+                RoundedRectangle(cornerRadius: StudioRadius.control, style: .continuous)
+                    .fill(Color.white.opacity(configuration.isPressed ? 0.22 : 0.12))
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: StudioRadius.control, style: .continuous)
+                    .strokeBorder(StudioPalette.dark.hudBorder.color, lineWidth: 1)
+            )
     }
 }

@@ -10,12 +10,26 @@ func TestRecognizedAdapter(t *testing.T) {
 		{`Root\MttVDD`, "Indirect display adapter", true},
 		{`Root\MttVDD\0002`, "Indirect display adapter", true},
 		{"", "virtual display driver", true},
+		{"", "Virtual Display Driver (HDR)", true},
+		{"", "Virtual Display Driver by MTT", true},
 		{`ROOT\MTTVDD_OTHER\0000`, "Unknown adapter", false},
 		{`PCI\VEN_10DE`, "Display adapter", false},
+		{`PCI\VEN_8086`, "Virtual Display DriverX", false},
 	} {
 		if got := recognizedAdapter(tc.id, tc.name); got != tc.want {
 			t.Errorf("recognizedAdapter(%q, %q) = %t, want %t", tc.id, tc.name, got, tc.want)
 		}
+	}
+}
+
+func TestEffectiveWorkArea(t *testing.T) {
+	bounds := Rect{Left: 1920, Top: 0, Right: 3840, Bottom: 1080}
+	work := Rect{Left: 1920, Top: 0, Right: 3840, Bottom: 1040}
+	if got := (Monitor{Bounds: bounds, WorkArea: work}).EffectiveWorkArea(); got != work {
+		t.Fatalf("got %+v, want %+v", got, work)
+	}
+	if got := (Monitor{Bounds: bounds}).EffectiveWorkArea(); got != bounds {
+		t.Fatalf("empty WorkArea should fall back to Bounds: got %+v, want %+v", got, bounds)
 	}
 }
 

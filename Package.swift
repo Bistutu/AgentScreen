@@ -5,20 +5,50 @@ let package = Package(
     name: "AgentScreen",
     defaultLocalization: "en",
     platforms: [.macOS(.v14)],
-    products: [.executable(name: "agentscreen", targets: ["AgentScreen"])],
+    products: [
+        .library(name: "DisplayCore", targets: ["DisplayCore"]),
+        .library(name: "AgentScreenKit", targets: ["AgentScreenKit"]),
+        .executable(name: "agentscreen", targets: ["AgentScreenCLI"]),
+    ],
     targets: [
-        .target(name: "DisplayCore"),
+        .target(
+            name: "DisplayCore",
+            swiftSettings: [.swiftLanguageMode(.v6)]
+        ),
         .target(
             name: "VirtualDisplayBridge",
             cSettings: [.unsafeFlags(["-fobjc-arc"])],
             linkerSettings: [.linkedFramework("CoreGraphics")]
         ),
-        .executableTarget(
-            name: "AgentScreen",
+        .target(
+            name: "AgentScreenKit",
             dependencies: ["DisplayCore", "VirtualDisplayBridge"],
-            resources: [.process("Resources")]
+            path: "Sources/AgentScreen",
+            resources: [.process("Resources")],
+            swiftSettings: [.swiftLanguageMode(.v6)]
         ),
-        .testTarget(name: "DisplayCoreTests", dependencies: ["DisplayCore"]),
+        .executableTarget(
+            name: "AgentScreenCLI",
+            dependencies: ["AgentScreenKit"],
+            path: "Sources/AgentScreenCLI",
+            swiftSettings: [.swiftLanguageMode(.v6)]
+        ),
+        .executableTarget(
+            name: "AgentScreenBenchmarks",
+            dependencies: ["DisplayCore", "AgentScreenKit"],
+            path: "Tests/AgentScreenBenchmarks",
+            swiftSettings: [.swiftLanguageMode(.v6)]
+        ),
+        .testTarget(
+            name: "DisplayCoreTests",
+            dependencies: ["DisplayCore"],
+            swiftSettings: [.swiftLanguageMode(.v6)]
+        ),
+        .testTarget(
+            name: "AgentScreenTests",
+            dependencies: ["DisplayCore", "AgentScreenKit"],
+            swiftSettings: [.swiftLanguageMode(.v6)]
+        ),
     ],
-    swiftLanguageModes: [.v5]
+    swiftLanguageModes: [.v6]
 )

@@ -8,6 +8,14 @@
   },
   "type": "module",
   "scripts": {
+    "lint:scripts": "for f in scripts/*.mjs; do node --check \"$f\" || exit 1; done",
+    "test": "npm run test:safety && npm run test:cli && npm run test:local",
+    "test:safety": "node scripts/verify-safety.mjs",
+    "test:cli": "node scripts/verify-cli.mjs",
+    "test:local": "node scripts/verify-local.mjs",
+    "test:all": "bash scripts/run-all-tests.sh",
+    "test:swift": "swift test --enable-swift-testing --disable-xctest --enable-code-coverage",
+    "test:go": "cd platforms && go vet ./... && go test -race -cover ./...",
     "test:macos": "node scripts/verify-macos.mjs",
     "test:playwright": "node scripts/verify-playwright.mjs"
   },
