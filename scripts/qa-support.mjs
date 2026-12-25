@@ -1,6 +1,6 @@
 import { execFileSync, spawn } from 'node:child_process';
 import { once } from 'node:events';
-import { existsSync, mkdirSync, mkdtempSync, openSync, closeSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, openSync, closeSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { resolve, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -41,6 +41,19 @@ export function evidence() {
   return directory;
 }
 
+export function safeEvidence(argIndex = 2) {
+  const explicit = process.argv[argIndex] && !process.argv[argIndex].startsWith('--')
+    ? process.argv[argIndex]
+    : process.env.AGENTSCREEN_EVIDENCE_DIR;
+  if (explicit) {
+    const directory = resolve(explicit);
+    mkdirSync(directory, { recursive: true });
+    return { directory, cleanup: false };
+  }
+  const directory = mkdtempSync(join(tmpdir(), 'as-qa-evidence-'));
+  return { directory, cleanup: true };
+}
+
 export function jsonFile(path, report) {
   writeFileSync(path, JSON.stringify(report, null, 2) + '\n');
 }
@@ -54,6 +67,38 @@ export function command(env, ...args) {
     stdout = error.stdout;
   }
   return JSON.parse(stdout);
+}
+
+export function commandResult(env, args, options = {}) {
+  const binPath = options.bin || binary;
+  try {
+    const stdout = execFileSync(binPath, args, {
+      env,
+      encoding: 'utf8',
+      timeout: options.timeout ?? 22000,
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    let json = null;
+    try { json = JSON.parse(stdout); } catch {}
+    return { status: 0, stdout, stderr: '', json };
+  } catch (error) {
+    const stdout = typeof error.stdout === 'string' ? error.stdout : '';
+    const stderr = typeof error.stderr === 'string' ? error.stderr : '';
+    let json = null;
+    try { json = JSON.parse(stdout); } catch {}
+    return {
+      status: typeof error.status === 'number' ? error.status : 1,
+      stdout,
+      stderr,
+      json,
+      signal: error.signal ?? null,
+    };
+  }
+}
+
+export function isSandboxSocketEperm(result) {
+  const msg = `${result?.json?.error?.message || ''} ${result?.stderr || ''} ${result?.stdout || ''}`;
+  return /Operation not permitted/i.test(msg) && /Connect to AgentScreen|socket|control\.sock/i.test(msg);
 }
 
 export function requireSuccess(reply) {
@@ -73,7 +118,7 @@ export async function eventually(check, description, milliseconds = 5000) {
 export async function withService(directory, operation) {
   if (process.platform !== 'darwin') throw new Error('This regression needs a logged-in macOS session.');
   if (!existsSync(binary)) throw new Error(`Build AgentScreen first or set AGENTSCREEN_BIN: ${binary}`);
-  const runtime = mkdtempSync(join(tmpdir(), 'sf-qa-'));
+  const runtime = mkdtempSync(join(tmpdir(), 'as-qa-'));
   const env = { ...process.env, AGENTSCREEN_RUNTIME_DIR: runtime };
   const log = openSync(join(directory, 'service.log'), 'a');
   const controller = new AbortController();
@@ -96,4 +141,130 @@ export async function withService(directory, operation) {
     await exited;
     rmSync(runtime, { recursive: true, force: true });
   }
+}
+
+/**
+ * Hardware-safe mock service runner. ALWAYS enforces AGENTSCREEN_BACKEND=mock
+ * and AGENTSCREEN_ALLOW_REAL_DISPLAY=0 so CGVirtualDisplay is never touched.
+ */
+export async function withMockService(directory, operation, extraEnv = {}) {
+  if (!existsSync(binary)) throw new Error(`Build AgentScreen first or set AGENTSCREEN_BIN: ${binary}`);
+  const runtime = mkdtempSync('/tmp/as-mock-');
+  const env = {
+    ...process.env,
+    AGENTSCREEN_RUNTIME_DIR: runtime,
+    AGENTSCREEN_BACKEND: 'mock',
+    AGENTSCREEN_ALLOW_REAL_DISPLAY: '0',
+    AGENTSCREEN_MOCK_CONNECT_MS: '0',
+    ...extraEnv,
+  };
+  const logPath = join(directory, 'mock-service.log');
+  const log = openSync(logPath, 'a');
+  const controller = new AbortController();
+  const daemon = spawn(binary, ['serve', '--backend', 'mock'], { env, stdio: ['ignore', log, log] });
+  closeSync(log);
+  const exited = once(daemon, 'close');
+  exited.catch(() => {});
+  const interrupted = () => controller.abort(new Error('Mock verification interrupted'));
+  process.once('SIGINT', interrupted);
+  process.once('SIGTERM', interrupted);
+  try {
+    await eventually(() => existsSync(join(runtime, 'control.sock')) || daemon.exitCode !== null, 'start mock service');
+    if (daemon.exitCode !== null) {
+      const logContent = existsSync(logPath) ? readFileSync(logPath, 'utf8') : '';
+      throw new Error(`AgentScreen mock service exited (${daemon.exitCode}). ${logContent}`);
+    }
+    const call = (...args) => command(env, ...args);
+    const callRaw = (...args) => commandResult(env, args);
+    return await operation({ call, callRaw, env, controller, pid: daemon.pid, runtime, daemon, exited });
+  } finally {
+    process.off('SIGINT', interrupted);
+    process.off('SIGTERM', interrupted);
+    if (daemon.exitCode === null && daemon.signalCode === null) {
+      daemon.kill('SIGTERM');
+    }
+    await exited;
+    rmSync(runtime, { recursive: true, force: true });
+  }
+}
+
+export function inspectPNG(buffer) {
+  if (!Buffer.isBuffer(buffer) || buffer.length < 33) {
+    throw new Error(`Invalid PNG buffer length: ${buffer?.length ?? 0}`);
+  }
+  const magic = buffer.subarray(0, 8).toString('hex');
+  if (magic !== '89504e470d0a1a0a') {
+    throw new Error(`Invalid PNG signature: ${magic}`);
+  }
+  const ihdrType = buffer.subarray(12, 16).toString('ascii');
+  if (ihdrType !== 'IHDR') {
+    throw new Error(`Expected IHDR chunk, got: ${ihdrType}`);
+  }
+  const width = buffer.readUInt32BE(16);
+  const height = buffer.readUInt32BE(20);
+  const bitDepth = buffer.readUInt8(24);
+  const colorType = buffer.readUInt8(25);
+  let hasIDAT = false;
+  let hasIEND = false;
+  let offset = 8;
+  while (offset + 12 <= buffer.length) {
+    const length = buffer.readUInt32BE(offset);
+    const type = buffer.subarray(offset + 4, offset + 8).toString('ascii');
+    if (type === 'IDAT' && length > 0) hasIDAT = true;
+    if (type === 'IEND') { hasIEND = true; break; }
+    offset += 12 + length;
+  }
+  if (!hasIDAT || !hasIEND) {
+    throw new Error(`Incomplete PNG chunks (hasIDAT=${hasIDAT}, hasIEND=${hasIEND})`);
+  }
+  return { width, height, bitDepth, colorType, bytes: buffer.length };
+}
+
+export function parseStringsFile(filePath) {
+  const raw = readFileSync(filePath, 'utf8');
+  const entries = new Map();
+  let i = 0;
+  let cleaned = '';
+  let inString = false;
+  while (i < raw.length) {
+    const ch = raw[i];
+    const next = raw[i + 1];
+    if (inString) {
+      cleaned += ch;
+      if (ch === '\\' && i + 1 < raw.length) {
+        cleaned += next;
+        i += 2;
+        continue;
+      }
+      if (ch === '"') inString = false;
+      i += 1;
+      continue;
+    }
+    if (ch === '"') {
+      inString = true;
+      cleaned += ch;
+      i += 1;
+    } else if (ch === '/' && next === '*') {
+      const end = raw.indexOf('*/', i + 2);
+      i = end === -1 ? raw.length : end + 2;
+    } else if (ch === '/' && next === '/') {
+      const end = raw.indexOf('\n', i + 2);
+      i = end === -1 ? raw.length : end;
+    } else {
+      cleaned += ch;
+      i += 1;
+    }
+  }
+  const regex = /"((?:[^"\\]|\\.)*)"\s*=\s*"((?:[^"\\]|\\.)*)"\s*;/g;
+  let match;
+  while ((match = regex.exec(cleaned)) !== null) {
+    const unescape = s => s.replace(/\\n/g, '\n').replace(/\\"/g, '"').replace(/\\\\/g, '\\');
+    const key = unescape(match[1]);
+    const val = unescape(match[2]);
+    if (entries.has(key)) {
+      throw new Error(`Duplicate localization key "${key}" in ${filePath}`);
+    }
+    entries.set(key, val);
+  }
+  return entries;
 }

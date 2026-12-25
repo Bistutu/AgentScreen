@@ -31,11 +31,21 @@ type Monitor struct {
 	RecognizedVirtual bool   `json:"recognizedVirtual"`
 }
 
+// EffectiveWorkArea returns WorkArea when valid, falling back to Bounds.
+func (m Monitor) EffectiveWorkArea() Rect {
+	if m.WorkArea.valid() {
+		return m.WorkArea
+	}
+	return m.Bounds
+}
+
 func recognizedAdapter(id, description string) bool {
-	upper := strings.ToUpper(id)
-	return upper == "ROOT\\MTTVDD" ||
-		strings.HasPrefix(upper, "ROOT\\MTTVDD\\") ||
-		strings.EqualFold(description, "Virtual Display Driver")
+	upper := strings.ToUpper(strings.TrimSpace(id))
+	if upper == "ROOT\\MTTVDD" || strings.HasPrefix(upper, "ROOT\\MTTVDD\\") {
+		return true
+	}
+	desc := strings.ToLower(strings.TrimSpace(description))
+	return desc == "virtual display driver" || strings.HasPrefix(desc, "virtual display driver ")
 }
 
 func selectVirtual(displays []Monitor, device string) (Monitor, error) {

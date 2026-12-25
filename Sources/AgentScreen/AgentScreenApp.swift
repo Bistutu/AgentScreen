@@ -1,645 +1,29 @@
 import AppKit
-import Combine
 import DisplayCore
 import SwiftUI
 import UniformTypeIdentifiers
 
-private let localizationBundle: Bundle = {
-    if let url = Bundle.main.url(forResource: "AgentScreen_AgentScreen", withExtension: "bundle"),
-       let bundle = Bundle(url: url) { return bundle }
-    return .module
-}()
-
-func ui(_ key: String.LocalizationValue) -> String {
-    String(localized: key, bundle: localizationBundle)
-}
-
-func uiFormat(_ key: String, _ args: CVarArg...) -> String {
-    let format = localizationBundle.localizedString(forKey: key, value: nil, table: nil)
-    return String(format: format, arguments: args)
-}
-
-enum Palette {
-    static let canvas = Color(red: 0.043, green: 0.066, blue: 0.086)
-    static let panel = Color(red: 0.075, green: 0.109, blue: 0.137)
-    static let stage = Color(red: 0.055, green: 0.086, blue: 0.11)
-    static let elevated = Color(red: 0.10, green: 0.145, blue: 0.18)
-    static let line = Color(red: 0.16, green: 0.22, blue: 0.26)
-    static let text = Color(red: 0.92, green: 0.96, blue: 0.96)
-    static let dim = Color(red: 0.62, green: 0.72, blue: 0.75)
-    static let mint = Color(red: 0.58, green: 0.94, blue: 0.76)
-    static let warning = Color(red: 1, green: 0.74, blue: 0.52)
-    static let danger = Color(red: 0.96, green: 0.45, blue: 0.45)
-}
-
-struct AgentScreenMark: View {
-    var size: CGFloat = 34
-
-    var body: some View {
-        let scale = size / 34.0
-        ZStack {
-            RoundedRectangle(cornerRadius: 9 * scale).fill(Palette.mint)
-            RoundedRectangle(cornerRadius: 2.5 * scale)
-                .stroke(Palette.canvas.opacity(0.50), lineWidth: max(1.0, 1.4 * scale))
-                .frame(width: 17 * scale, height: 12 * scale)
-                .offset(x: -3.5 * scale, y: -3 * scale)
-            RoundedRectangle(cornerRadius: 2.5 * scale)
-                .fill(Palette.canvas)
-                .frame(width: 17 * scale, height: 12 * scale)
-                .offset(x: 3.5 * scale, y: 3 * scale)
-        }
-        .frame(width: size, height: size)
-        .accessibilityHidden(true)
-    }
-}
-
-enum DisplayLayoutMode: String, CaseIterable, Equatable {
-    case stage
-    case wall
-}
-
-struct ToastMessage: Identifiable, Equatable {
-    let id = UUID()
-    let text: String
-    let systemImage: String
-    let isWarning: Bool
-}
-
-@MainActor
-final class Dashboard: ObservableObject {
-    @Published private(set) var sessions: [DisplaySession]?
-    @Published private(set) var doctor: DisplayDoctor?
-    @Published private(set) var localScreenRecordingGranted: Bool = SystemPermissions.screenRecordingGranted
-    @Published private(set) var localAccessibilityGranted: Bool = SystemPermissions.accessibilityGranted
-    @Published private(set) var failure: DisplayFailure?
-    @Published private(set) var backgroundFailure: DisplayFailure?
-    @Published private(set) var creating = false
-    @Published private(set) var savingScreenshots: Set<UUID> = []
-    @Published private(set) var movingWindow = false
-    @Published private(set) var toast: ToastMessage?
-    @Published var newDisplay = false
-    @Published var selectedSessionID: UUID?
-    @Published var layoutMode: DisplayLayoutMode = .stage
-    @Published var showSidebar = true
-    @Published var stageFPS = 30
-    @Published var stageNativeSize = false
-    @Published var stageShowsCursor = false
-    @Published var pendingCloseSession: DisplaySession?
-    @Published var showMoveWindowPopover = false
-    @Published var showStreamSettingsPopover = false
-    @Published var actionFailure: String?
-    @Published private(set) var popoutSessionIDs: Set<UUID> = []
-
-    let streamHub = DisplayStreamHub()
-    let previews: PreviewWindows
-
-    private var refreshTicket = 0
-    private var activeRefreshTask: Task<Void, Never>?
-    private var inFlightRefreshCount = 0
-    private var pendingPreferredSelection: UUID?
-    private var dashboardVisible = false
-    private var pollingTask: Task<Void, Never>?
-    private var toastTask: Task<Void, Never>?
-    private var cancellables: Set<AnyCancellable> = []
-
-    init() {
-        self.previews = PreviewWindows(hub: streamHub)
-
-        streamHub.onPausedChanged = { [weak self] in
-            Task { @MainActor [weak self] in
-                self?.objectWillChange.send()
-            }
-        }
-
-        previews.$openSessionIDs
-            .sink { [weak self] _ in
-                Task { @MainActor [weak self] in
-                    guard let self else { return }
-                    let current = self.previews.openSessionIDs
-                    if self.popoutSessionIDs != current {
-                        self.popoutSessionIDs = current
-                    }
-                    self.updatePollingState()
-                }
-            }
-            .store(in: &cancellables)
-
-        NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)
-            .sink { [weak self] _ in
-                Task { @MainActor [weak self] in
-                    guard let self else { return }
-                    self.refreshLocalPermissions()
-                    await self.refresh(startIfNeeded: false, includeDoctor: true)
-                }
-            }
-            .store(in: &cancellables)
-    }
-
-    deinit {
-        pollingTask?.cancel()
-        toastTask?.cancel()
-        activeRefreshTask?.cancel()
-    }
-
-    var selectedSession: DisplaySession? {
-        sessions?.first(where: { $0.id == selectedSessionID }) ?? sessions?.first
-    }
-
-    var canCreateDisplay: Bool {
-        (sessions?.count ?? 0) < DisplayRegistry.maximumDisplays && (sessions != nil || failure == nil)
-    }
-
-    var stageSinkConfig: DisplayStreamSinkConfig {
-        DisplayStreamSinkConfig(
-            maxEdge: stageNativeSize ? nil : 1600,
-            fps: stageFPS,
-            showsCursor: stageShowsCursor
-        )
-    }
-
-    var hasDaemonRecordingMismatch: Bool {
-        localScreenRecordingGranted && doctor?.screenRecordingGranted == false
-    }
-
-    var hasDaemonAccessibilityMismatch: Bool {
-        localAccessibilityGranted && doctor?.accessibilityGranted == false
-    }
-
-    var isSelectedStreamPaused: Bool {
-        selectedSession.flatMap { streamHub.existingStream(for: $0.id)?.paused } ?? false
-    }
-
-    func isSavingScreenshot(_ session: DisplaySession?) -> Bool {
-        guard let id = session?.id else { return false }
-        return savingScreenshots.contains(id)
-    }
-
-    func setDashboardVisible(_ visible: Bool) {
-        let wasVisible = dashboardVisible
-        dashboardVisible = visible
-        updatePollingState()
-        if visible && !wasVisible {
-            refreshLocalPermissions()
-            let needStart = (sessions == nil)
-            Task { [weak self] in
-                await self?.refresh(startIfNeeded: needStart, includeDoctor: true)
-            }
-        }
-    }
-
-    func refreshLocalPermissions() {
-        let recording = SystemPermissions.screenRecordingGranted
-        if localScreenRecordingGranted != recording {
-            localScreenRecordingGranted = recording
-        }
-        let accessibility = SystemPermissions.accessibilityGranted
-        if localAccessibilityGranted != accessibility {
-            localAccessibilityGranted = accessibility
-        }
-    }
-
-    func refresh(
-        startIfNeeded: Bool = true,
-        preferredSelection: UUID? = nil,
-        includeDoctor: Bool = false
-    ) async {
-        if let preferredSelection {
-            pendingPreferredSelection = preferredSelection
-        }
-        refreshTicket += 1
-        let ticket = refreshTicket
-        inFlightRefreshCount += 1
-
-        let task = Task { @MainActor [weak self] in
-            guard let self else { return }
-            defer {
-                self.inFlightRefreshCount = max(0, self.inFlightRefreshCount - 1)
-                if self.refreshTicket == ticket {
-                    self.activeRefreshTask = nil
-                }
-            }
-
-            let previousRecording = self.localScreenRecordingGranted
-            let previousAccessibility = self.localAccessibilityGranted
-            self.refreshLocalPermissions()
-            let permissionsChanged =
-                previousRecording != self.localScreenRecordingGranted ||
-                previousAccessibility != self.localAccessibilityGranted
-            let shouldFetchDoctor = includeDoctor || self.doctor == nil || permissionsChanged
-
-            do {
-                let response = try await Self.call(DisplayRequest(.list), startIfNeeded: startIfNeeded)
-                guard ticket == self.refreshTicket, !Task.isCancelled else { return }
-                let updated = response.sessions ?? []
-
-                if shouldFetchDoctor {
-                    if let doctorReply = try? await Self.call(DisplayRequest(.doctor), startIfNeeded: false),
-                       ticket == self.refreshTicket, !Task.isCancelled {
-                        self.doctor = doctorReply.doctor
-                    }
-                    guard ticket == self.refreshTicket, !Task.isCancelled else { return }
-                }
-
-                let preferred = self.pendingPreferredSelection
-                self.pendingPreferredSelection = nil
-                self.sessions = updated
-                self.selectedSessionID = DisplayUXMath.nextSelectedSessionID(
-                    current: self.selectedSessionID,
-                    sessions: updated,
-                    preferred: preferred
-                )
-                if updated.count < 2 && self.layoutMode == .wall {
-                    self.layoutMode = .stage
-                }
-                self.streamHub.reconcile(with: updated)
-                self.previews.reconcile(with: updated)
-                self.popoutSessionIDs = self.previews.openSessionIDs
-                self.failure = nil
-                self.backgroundFailure = nil
-            } catch {
-                guard ticket == self.refreshTicket, !Task.isCancelled else { return }
-                let displayError = (error as? DisplayFailure) ?? DisplayFailure(.transport, error.localizedDescription)
-                if self.sessions == nil {
-                    self.failure = displayError
-                } else {
-                    self.backgroundFailure = displayError
-                }
-            }
-        }
-        activeRefreshTask = task
-        await task.value
-
-        while ticket != refreshTicket, let newer = activeRefreshTask, !Task.isCancelled {
-            let currentTicket = refreshTicket
-            await newer.value
-            if currentTicket == refreshTicket {
-                break
-            }
-        }
-    }
-
-    @discardableResult
-    func create(name: String, size: PixelSize, ttl: Int? = nil) async throws -> DisplaySession {
-        creating = true
-        defer { creating = false }
-
-        var request = DisplayRequest(.create)
-        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
-        request.name = trimmed.isEmpty ? nil : trimmed
-        request.size = size
-        request.ttl = ttl
-
-        let response = try await Self.call(request)
-        guard let created = response.session else {
-            throw DisplayFailure(.unavailable, "AgentScreen did not return the new display.")
-        }
-        selectedSessionID = created.id
-        layoutMode = .stage
-        await refresh(preferredSelection: created.id)
-        showToast(uiFormat("Created %@", created.name), systemImage: "checkmark.circle.fill")
-        return created
-    }
-
-    func quickCreate(size: PixelSize) async {
-        guard !creating, canCreateDisplay else { return }
-        do {
-            _ = try await create(name: "", size: size, ttl: nil)
-        } catch {
-            actionFailure = error.localizedDescription
-        }
-    }
-
-    func close(_ session: DisplaySession) async throws {
-        var request = DisplayRequest(.close)
-        request.id = session.id
-        do {
-            _ = try await Self.call(request)
-        } catch let error as DisplayFailure where error.code == .notFound {
-            if pendingCloseSession?.id == session.id { pendingCloseSession = nil }
-            await refresh(startIfNeeded: false)
-            return
-        }
-        if pendingCloseSession?.id == session.id {
-            pendingCloseSession = nil
-        }
-        await refresh(startIfNeeded: false)
-        showToast(uiFormat("Closed %@", session.name), systemImage: "xmark.circle.fill")
-    }
-
-    func recreate(_ session: DisplaySession) async throws {
-        creating = true
-        defer { creating = false }
-
-        var closeRequest = DisplayRequest(.close)
-        closeRequest.id = session.id
-        do {
-            _ = try await Self.call(closeRequest)
-        } catch let error as DisplayFailure where error.code == .notFound {
-            // Session already removed; proceed to recreate it.
-        }
-
-        do {
-            var createRequest = DisplayRequest(.create)
-            createRequest.name = session.name
-            createRequest.size = session.size
-            let response = try await Self.call(createRequest)
-            guard let created = response.session else {
-                throw DisplayFailure(.unavailable, "AgentScreen did not return the new display.")
-            }
-            selectedSessionID = created.id
-            layoutMode = .stage
-            await refresh(preferredSelection: created.id)
-            showToast(uiFormat("Recreated %@", created.name), systemImage: "arrow.clockwise.circle.fill")
-        } catch {
-            await refresh(startIfNeeded: false)
-            throw error
-        }
-    }
-
-    func renew(_ session: DisplaySession, adding seconds: Int) async throws {
-        let newTTL = DisplayUXMath.extendedTTL(currentExpiresAt: session.expiresAt, adding: seconds)
-        var request = DisplayRequest(.renew)
-        request.id = session.id
-        request.ttl = newTTL
-        _ = try await Self.call(request)
-        await refresh(startIfNeeded: false, preferredSelection: session.id)
-        let deltaLabel = seconds >= 3600
-            ? uiFormat("+%@h", String(seconds / 3600))
-            : uiFormat("+%@m", String(max(1, seconds / 60)))
-        showToast(uiFormat("Extended lease %@", deltaLabel), systemImage: "clock.badge.checkmark")
-    }
-
-    func showPreview(_ session: DisplaySession) {
-        let sessionID = session.id
-        previews.open(
-            session,
-            onScreenshotSave: { [weak self] in
-                Task { @MainActor [weak self] in
-                    guard let self else { return }
-                    let target = self.sessions?.first(where: { $0.id == sessionID }) ?? session
-                    do {
-                        try await self.screenshot(target)
-                    } catch {
-                        self.actionFailure = error.localizedDescription
-                    }
-                }
-            },
-            onScreenshotCopy: { [weak self] in
-                Task { @MainActor [weak self] in
-                    guard let self else { return }
-                    let target = self.sessions?.first(where: { $0.id == sessionID }) ?? session
-                    do {
-                        try await self.copyScreenshot(target)
-                    } catch {
-                        self.actionFailure = error.localizedDescription
-                    }
-                }
-            },
-            onFocusMain: { [weak self] in
-                Task { @MainActor [weak self] in
-                    self?.focusSessionInStudio(sessionID)
-                }
-            }
-        )
-        popoutSessionIDs = previews.openSessionIDs
-        updatePollingState()
-    }
-
-    func focusSessionInStudio(_ id: UUID) {
-        selectedSessionID = id
-        layoutMode = .stage
-        focusMainWindow()
-    }
-
-    func focusMainWindow() {
-        if let mainWindow = NSApp.windows.first(where: { $0.title == "AgentScreen" }) {
-            if mainWindow.isMiniaturized {
-                mainWindow.deminiaturize(nil)
-            }
-            mainWindow.makeKeyAndOrderFront(nil)
-        }
-        NSApp.activate(ignoringOtherApps: true)
-    }
-
-    func openMoveWindowPopover(for sessionID: UUID? = nil) {
-        if let sessionID {
-            selectedSessionID = sessionID
-        }
-        guard selectedSession?.online == true else { return }
-        if layoutMode != .stage {
-            layoutMode = .stage
-            Task { @MainActor [weak self] in
-                await Task.yield()
-                guard let self, self.selectedSession?.online == true else { return }
-                self.showMoveWindowPopover = true
-            }
-        } else {
-            showMoveWindowPopover = true
-        }
-    }
-
-    func screenshot(_ session: DisplaySession) async throws {
-        guard !savingScreenshots.contains(session.id) else { return }
-        savingScreenshots.insert(session.id)
-        defer { savingScreenshots.remove(session.id) }
-
-        let picker = NSSavePanel()
-        picker.allowedContentTypes = [.png]
-        picker.nameFieldStringValue = "\(DisplayUXMath.sanitizedFilename(session.name)).png"
-        guard await picker.begin() == .OK, let url = picker.url else { return }
-
-        var request = DisplayRequest(.screenshot)
-        request.id = session.id
-        request.outputPath = url.path
-        let result = try await Self.call(request)
-        if let png = result.png {
-            try png.write(to: url, options: .atomic)
-        } else if result.path == nil {
-            throw DisplayFailure(.captureFailed, "The screenshot did not produce a file.")
-        }
-        showToast(uiFormat("Saved %@", url.lastPathComponent), systemImage: "checkmark.circle.fill")
-    }
-
-    func copyScreenshot(_ session: DisplaySession) async throws {
-        guard !savingScreenshots.contains(session.id) else { return }
-        savingScreenshots.insert(session.id)
-        defer { savingScreenshots.remove(session.id) }
-
-        var request = DisplayRequest(.screenshot)
-        request.id = session.id
-        let result = try await Self.call(request)
-        guard let png = result.png, !png.isEmpty else {
-            throw DisplayFailure(.captureFailed, "The screenshot did not return image data.")
-        }
-
-        let item = NSPasteboardItem()
-        item.setData(png, forType: .png)
-        if let image = NSImage(data: png), let tiff = image.tiffRepresentation {
-            item.setData(tiff, forType: .tiff)
-        }
-        let pasteboard = NSPasteboard.general
-        pasteboard.clearContents()
-        pasteboard.writeObjects([item])
-        showToast(ui("Screenshot copied"), systemImage: "doc.on.clipboard")
-    }
-
-    func moveWindow(_ window: MovableWindow, to session: DisplaySession) async throws {
-        guard !movingWindow else { return }
-        movingWindow = true
-        defer { movingWindow = false }
-
-        var request = DisplayRequest(.move)
-        request.id = session.id
-        request.pid = window.pid
-        if let axIndex = window.axIndex {
-            request.window = axIndex
-        } else if let title = window.title, !title.isEmpty {
-            request.name = title
-        }
-        _ = try await Self.call(request)
-        showToast(uiFormat("Moved %@ to %@", window.appName, session.name), systemImage: "macwindow.on.rectangle")
-    }
-
-    func restartDaemonIfIdle() async throws {
-        guard (sessions ?? []).isEmpty else {
-            throw DisplayFailure(.busy, ui("Close active displays before restarting the background service."))
-        }
-        _ = try? await Self.call(DisplayRequest(.stop), startIfNeeded: false)
-        try await Task.sleep(for: .milliseconds(450))
-        await refresh(startIfNeeded: true, includeDoctor: true)
-        showToast(ui("Background service restarted"), systemImage: "arrow.clockwise.circle.fill")
-    }
-
-    func retryAllStreams() {
-        refreshLocalPermissions()
-        streamHub.retryAll()
-        Task { [weak self] in
-            await self?.refresh(startIfNeeded: false, includeDoctor: true)
-        }
-    }
-
-    func selectDisplay(at index: Int) {
-        guard let sessions, sessions.indices.contains(index) else { return }
-        selectedSessionID = sessions[index].id
-        layoutMode = .stage
-    }
-
-    func setPaused(_ paused: Bool, for session: DisplaySession) {
-        guard session.online else { return }
-        let stream = streamHub.stream(for: session)
-        guard stream.paused != paused else { return }
-        objectWillChange.send()
-        stream.paused = paused
-        showToast(
-            paused ? ui("Live view paused") : ui("Live view resumed"),
-            systemImage: paused ? "pause.fill" : "play.fill"
-        )
-    }
-
-    func togglePaused(for session: DisplaySession) {
-        guard session.online else { return }
-        let stream = streamHub.stream(for: session)
-        setPaused(!stream.paused, for: session)
-    }
-
-    func toggleSelectedStreamPaused() {
-        guard let selected = selectedSession, selected.online else { return }
-        togglePaused(for: selected)
-    }
-
-    func showToast(_ text: String, systemImage: String = "checkmark.circle.fill", isWarning: Bool = false) {
-        toastTask?.cancel()
-        let message = ToastMessage(text: text, systemImage: systemImage, isWarning: isWarning)
-        toast = message
-        toastTask = Task { [weak self] in
-            do {
-                try await Task.sleep(for: .milliseconds(2600))
-            } catch {
-                return
-            }
-            guard !Task.isCancelled, let self, self.toast?.id == message.id else { return }
-            self.toast = nil
-        }
-    }
-
-    func copySessionID(_ session: DisplaySession) {
-        NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(session.id.uuidString, forType: .string)
-        showToast(ui("Session ID copied"), systemImage: "doc.on.doc")
-    }
-
-    func copyCLISnippet(_ text: String, label: String) {
-        NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(text, forType: .string)
-        showToast(uiFormat("Copied %@", label), systemImage: "terminal")
-    }
-
-    #if DEBUG
-    var stageHasStream: Bool {
-        selectedSession.flatMap { streamHub.existingStream(for: $0.id)?.hasStream } ?? false
-    }
-
-    var stagePresentedSize: PixelSize? {
-        selectedSession.flatMap { streamHub.existingStream(for: $0.id)?.presentedSize }
-    }
-
-    var hasAnyEmbeddedStream: Bool {
-        streamHub.hasAnyActiveStream
-    }
-
-    var activeStreamCount: Int {
-        streamHub.activeStreamCount
-    }
-    #endif
-
-    private func updatePollingState() {
-        let shouldKeepAlive = dashboardVisible || !previews.openSessionIDs.isEmpty
-        if shouldKeepAlive {
-            guard pollingTask == nil else { return }
-            pollingTask = Task { [weak self] in
-                while !Task.isCancelled {
-                    do {
-                        try await Task.sleep(for: .seconds(2))
-                    } catch {
-                        break
-                    }
-                    guard !Task.isCancelled, let self else { break }
-                    if (self.dashboardVisible || self.previews.hasVisibleWindow)
-                        && self.inFlightRefreshCount == 0
-                        && !self.creating {
-                        await self.refresh(startIfNeeded: false)
-                    } else if !self.dashboardVisible && self.previews.openSessionIDs.isEmpty {
-                        break
-                    }
-                }
-                if let self, !Task.isCancelled {
-                    self.pollingTask = nil
-                }
-            }
-        } else {
-            pollingTask?.cancel()
-            pollingTask = nil
-        }
-    }
-
-    static func call(_ request: DisplayRequest, startIfNeeded: Bool = true) async throws -> DisplayResponse {
-        try await Task.detached(priority: .userInitiated) {
-            let response = try LocalClient.call(request, startIfNeeded: startIfNeeded)
-            if let failure = response.error { throw failure }
-            return response
-        }.value
-    }
-}
-
-struct AgentScreenApp: App {
+/// Main AgentScreen macOS SwiftUI application hosting the adaptive Stage-First Studio window,
+/// restrained Menu Bar companion, persisted `System | Light | Dark` appearance, and all Display shortcuts.
+public struct AgentScreenApp: App {
     @StateObject private var model = Dashboard()
+    @AppStorage(StudioAppearance.storageKey) private var appearanceRaw = StudioAppearance.system.rawValue
 
-    var body: some Scene {
+    public init() {}
+
+    private var appearance: StudioAppearance {
+        StudioAppearance.resolved(rawValue: appearanceRaw)
+    }
+
+    public var body: some Scene {
         Window("AgentScreen", id: "displays") {
             DashboardView(model: model)
-                .preferredColorScheme(.dark)
+                .preferredColorScheme(appearance.colorScheme)
+                .onChange(of: appearanceRaw) { _, newValue in
+                    model.previews.applyAppearance(StudioAppearance.resolved(rawValue: newValue))
+                }
         }
-        .defaultSize(width: 1020, height: 640)
+        .defaultSize(width: StudioWindowSize.studioDefault.width, height: StudioWindowSize.studioDefault.height)
         .windowResizability(.contentMinSize)
         .commands {
             CommandGroup(replacing: .newItem) {
@@ -648,6 +32,13 @@ struct AgentScreenApp: App {
                 }
                 .keyboardShortcut("n", modifiers: .command)
                 .disabled(!model.canCreateDisplay)
+            }
+
+            CommandGroup(replacing: .appSettings) {
+                Button(ui("Permissions & Settings…")) {
+                    model.permissionsSheetPresented = true
+                }
+                .keyboardShortcut(",", modifiers: .command)
             }
 
             CommandMenu(ui("Display")) {
@@ -744,6 +135,14 @@ struct AgentScreenApp: App {
                 .disabled(model.selectedSession == nil || model.newDisplay)
             }
         }
+
+        MenuBarExtra {
+            MenuBarSceneContent(model: model, appearance: appearance)
+                .preferredColorScheme(appearance.colorScheme)
+        } label: {
+            AgentScreenMenuBarGlyph(activeCount: (model.sessions ?? []).filter(\.online).count)
+        }
+        .menuBarExtraStyle(.window)
     }
 
     private func runCommand(_ action: @escaping @MainActor () async throws -> Void) {
@@ -757,6 +156,217 @@ struct AgentScreenApp: App {
                     isWarning: true
                 )
             }
+        }
+    }
+}
+
+private struct MenuBarSceneContent: View {
+    @Environment(\.openWindow) private var openWindow
+    @Environment(\.agentScreenLanguage) private var language
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.agentScreenAnimationsEnabled) private var animationsEnabled
+
+    @ObservedObject var model: Dashboard
+    let appearance: StudioAppearance
+
+    @State private var feedback: MenuBarFeedback?
+    @State private var feedbackTask: Task<Void, Never>?
+
+    private struct MenuBarFeedback: Equatable {
+        let id = UUID()
+        let tone: StudioStatusTone
+        let message: String
+        let revealURL: URL?
+    }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            MenuBarPopoverView(
+                model: model,
+                onOpenStudio: {
+                    openWindow(id: "displays")
+                    model.focusMainWindow()
+                },
+                onFocusSession: { session in
+                    openWindow(id: "displays")
+                    model.focusSessionInStudio(session.id)
+                },
+                onPopOutSession: { session in
+                    model.previews.applyAppearance(appearance)
+                    model.showPreview(session)
+                    NSApp.activate(ignoringOtherApps: true)
+                },
+                onScreenshot: { session in
+                    saveScreenshotFromMenuBar(session)
+                },
+                onQuickCreate: { preset in
+                    quickCreateFromMenuBar(preset)
+                },
+                onCloseSession: { session in
+                    closeFromMenuBar(session)
+                },
+                onOpenPermissions: {
+                    openWindow(id: "displays")
+                    model.permissionsSheetPresented = true
+                    model.focusMainWindow()
+                },
+                onQuit: {
+                    NSApp.terminate(nil)
+                }
+            )
+
+            if let feedback {
+                MenuBarFeedbackStrip(
+                    tone: feedback.tone,
+                    message: feedback.message,
+                    revealURL: feedback.revealURL,
+                    onDismiss: dismissFeedback
+                )
+                .transition(MotionTokens.floatingTransition(reduceMotion: reduceMotion, animationsEnabled: animationsEnabled))
+            }
+        }
+        .studioAnimation(.gentle, value: feedback?.id)
+        .task {
+            model.startSubscription()
+            if model.sessions == nil {
+                await model.refresh(startIfNeeded: true, includeDoctor: true)
+            }
+        }
+        .onDisappear {
+            feedbackTask?.cancel()
+        }
+    }
+
+    private func saveScreenshotFromMenuBar(_ session: DisplaySession) {
+        Task { @MainActor in
+            // Activate AgentScreen BEFORE NSSavePanel so macOS never buries the dialog.
+            NSApp.activate(ignoringOtherApps: true)
+            let picker = NSSavePanel()
+            picker.allowedContentTypes = [.png]
+            picker.nameFieldStringValue = "\(DisplayUXMath.sanitizedFilename(session.name)).png"
+            guard await picker.begin() == .OK, let url = picker.url else { return }
+            do {
+                let png = try await model.screenshotData(for: session)
+                try png.write(to: url, options: .atomic)
+                showFeedback(
+                    tone: .live,
+                    message: uiFormat("Saved %@", language: language, url.lastPathComponent),
+                    revealURL: url
+                )
+            } catch {
+                presentActionErrorAlert(error)
+            }
+        }
+    }
+
+    private func quickCreateFromMenuBar(_ preset: DisplayPreset) {
+        Task { @MainActor in
+            do {
+                let created = try await model.create(name: "", size: preset.size, ttl: nil, hiDPI: false)
+                showFeedback(
+                    tone: .live,
+                    message: uiFormat("Created %@", language: language, created.name),
+                    revealURL: nil
+                )
+            } catch {
+                showFeedback(tone: .danger, message: error.localizedDescription, revealURL: nil)
+            }
+        }
+    }
+
+    private func closeFromMenuBar(_ session: DisplaySession) {
+        Task { @MainActor in
+            do {
+                try await model.close(session)
+                showFeedback(
+                    tone: .neutral,
+                    message: uiFormat("Closed %@", language: language, session.name),
+                    revealURL: nil
+                )
+            } catch {
+                showFeedback(tone: .danger, message: error.localizedDescription, revealURL: nil)
+            }
+        }
+    }
+
+    private func showFeedback(tone: StudioStatusTone, message: String, revealURL: URL?) {
+        feedbackTask?.cancel()
+        let next = MenuBarFeedback(tone: tone, message: message, revealURL: revealURL)
+        feedback = next
+        guard animationsEnabled else { return }
+        feedbackTask = Task {
+            try? await Task.sleep(for: MotionTokens.toastAutoDismissDelay)
+            if !Task.isCancelled && feedback?.id == next.id {
+                feedback = nil
+            }
+        }
+    }
+
+    private func dismissFeedback() {
+        feedbackTask?.cancel()
+        feedback = nil
+    }
+
+    private func presentActionErrorAlert(_ error: Error) {
+        showFeedback(tone: .danger, message: error.localizedDescription, revealURL: nil)
+        NSApp.activate(ignoringOtherApps: true)
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = ui("Action could not finish", language: language)
+        alert.informativeText = error.localizedDescription
+        alert.runModal()
+    }
+}
+
+private struct MenuBarFeedbackStrip: View {
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.agentScreenLanguage) private var language
+
+    let tone: StudioStatusTone
+    let message: String
+    let revealURL: URL?
+    let onDismiss: () -> Void
+
+    var body: some View {
+        let palette = StudioPalette.resolved(for: colorScheme)
+
+        HStack(spacing: 6) {
+            Circle()
+                .fill(tone.foreground(in: palette))
+                .frame(width: 6, height: 6)
+                .accessibilityHidden(true)
+
+            Text(verbatim: message)
+                .font(StudioTypography.caption)
+                .foregroundStyle(palette.inkPrimary.color)
+                .lineLimit(2)
+
+            Spacer(minLength: 4)
+
+            if let revealURL {
+                Button(ui("Reveal", language: language)) {
+                    NSWorkspace.shared.activateFileViewerSelecting([revealURL])
+                }
+                .buttonStyle(.plain)
+                .font(StudioTypography.caption)
+                .foregroundStyle(palette.accentInk.color)
+            }
+
+            Button(action: onDismiss) {
+                Image(systemName: "xmark")
+                    .font(.system(size: 9.5, weight: .semibold))
+                    .foregroundStyle(palette.inkSecondary.color)
+                    .frame(width: 18, height: 18)
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(ui("Dismiss", language: language))
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 8)
+        .frame(width: StudioWindowSize.menuBarWidth)
+        .background(tone.softBackground(in: palette))
+        .overlay(alignment: .top) {
+            Rectangle().fill(palette.borderHairline.color).frame(height: 1)
         }
     }
 }

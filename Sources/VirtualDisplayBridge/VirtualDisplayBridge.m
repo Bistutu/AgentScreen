@@ -1,6 +1,8 @@
 #import "VirtualDisplayBridge.h"
+#import <os/lock.h>
 
 // Private CoreGraphics interface. Keep this translation unit as the only caller.
+// Every private selector is checked at runtime via respondsToSelector: for macOS 14-26+ safety.
 @interface CGVirtualDisplayDescriptor : NSObject
 @property(nonatomic, copy) NSString *name;
 @property(nonatomic) unsigned int vendorID;
@@ -15,6 +17,7 @@
 @property(nonatomic) CGPoint greenPrimary;
 @property(nonatomic) CGPoint bluePrimary;
 @property(nonatomic, strong) dispatch_queue_t queue;
+@property(nonatomic, strong) dispatch_queue_t dispatchQueue;
 @property(nonatomic, copy, nullable) void (^terminationHandler)(id, id);
 @end
 
@@ -39,14 +42,20 @@ static dispatch_queue_t ASVirtualDisplayQueue(void) {
     static dispatch_queue_t queue;
     static dispatch_once_t onceToken;
     dispatch_once(&onceToken, ^{
-        queue = dispatch_queue_create("dev.agentscreen.virtual-displays", DISPATCH_QUEUE_SERIAL);
+        dispatch_queue_attr_t attr = dispatch_queue_attr_make_with_qos_class(
+            DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INITIATED, 0
+        );
+        queue = dispatch_queue_create("dev.agentscreen.virtual-displays", attr);
     });
     return queue;
 }
 
 @implementation SFVirtualDisplay {
-    CGVirtualDisplay *_display;
-    CGVirtualDisplayDescriptor *_descriptor;
+    os_unfair_lock _lock;
+    CGVirtualDisplay *_Nullable _display;
+    CGVirtualDisplayDescriptor *_Nullable _descriptor;
+    CGDirectDisplayID _displayID;
+    BOOL _hiDPI;
 }
 
 + (BOOL)isAvailable {
@@ -62,7 +71,8 @@ static dispatch_queue_t ASVirtualDisplayQueue(void) {
          [descriptor instancesRespondToSelector:@selector(setSerialNumber:)]) &&
         [descriptor instancesRespondToSelector:@selector(setMaxPixelsWide:)] &&
         [descriptor instancesRespondToSelector:@selector(setMaxPixelsHigh:)] &&
-        [descriptor instancesRespondToSelector:@selector(setQueue:)] &&
+        ([descriptor instancesRespondToSelector:@selector(setQueue:)] ||
+         [descriptor instancesRespondToSelector:@selector(setDispatchQueue:)]) &&
         [settings instancesRespondToSelector:@selector(setHiDPI:)] &&
         [settings instancesRespondToSelector:@selector(setModes:)] &&
         [display instancesRespondToSelector:@selector(initWithDescriptor:)] &&
@@ -76,7 +86,13 @@ static dispatch_queue_t ASVirtualDisplayQueue(void) {
                                  height:(uint32_t)height
                                  serial:(uint32_t)serial
                                   error:(NSError **)error {
-    return [self connectWithName:name width:width height:height serial:serial hiDPI:NO error:error];
+    return [self connectWithName:name
+                          width:width
+                         height:height
+                         serial:serial
+                          hiDPI:NO
+             terminationHandler:nil
+                          error:error];
 }
 
 + (nullable instancetype)connectWithName:(NSString *)name
@@ -85,75 +101,202 @@ static dispatch_queue_t ASVirtualDisplayQueue(void) {
                                  serial:(uint32_t)serial
                                   hiDPI:(BOOL)hiDPI
                                   error:(NSError **)error {
-    __block SFVirtualDisplay *result = nil;
-    __block NSString *failure = @"This macOS version does not expose the required virtual-display API.";
+    return [self connectWithName:name
+                          width:width
+                         height:height
+                         serial:serial
+                          hiDPI:hiDPI
+             terminationHandler:nil
+                          error:error];
+}
+
++ (nullable instancetype)connectWithName:(NSString *)name
+                                  width:(uint32_t)width
+                                 height:(uint32_t)height
+                                 serial:(uint32_t)serial
+                                  hiDPI:(BOOL)hiDPI
+                     terminationHandler:(nullable SFVirtualDisplayTerminationHandler)terminationHandler
+                                  error:(NSError **)error {
+    NSString *failure = @"This macOS version does not expose the required virtual-display API.";
+    if (width < 640 || height < 640 || width > 3840 || height > 3840) {
+        if (error) {
+            *error = [NSError errorWithDomain:@"AgentScreen.VirtualDisplay"
+                                         code:2
+                                     userInfo:@{NSLocalizedDescriptionKey: @"Display resolution out of supported bounds."}];
+        }
+        return nil;
+    }
+
     if ([self isAvailable]) {
-        @autoreleasepool {
-            @try {
-                CGVirtualDisplayDescriptor *descriptor = [NSClassFromString(@"CGVirtualDisplayDescriptor") new];
-                descriptor.name = name;
-                descriptor.vendorID = 0x4153;
-                descriptor.productID = 0x0101;
+        @try {
+            @autoreleasepool {
+                Class descriptorClass = NSClassFromString(@"CGVirtualDisplayDescriptor");
+                Class displayClass = NSClassFromString(@"CGVirtualDisplay");
+                Class modeClass = NSClassFromString(@"CGVirtualDisplayMode");
+                Class settingsClass = NSClassFromString(@"CGVirtualDisplaySettings");
+
+                CGVirtualDisplayDescriptor *descriptor = [descriptorClass new];
+                if ([descriptor respondsToSelector:@selector(setName:)]) {
+                    descriptor.name = name;
+                }
+                if ([descriptor respondsToSelector:@selector(setVendorID:)]) {
+                    descriptor.vendorID = 0x4153;
+                }
+                if ([descriptor respondsToSelector:@selector(setProductID:)]) {
+                    descriptor.productID = 0x0101;
+                }
                 if ([descriptor respondsToSelector:@selector(setSerialNum:)]) {
                     descriptor.serialNum = serial;
                 }
                 if ([descriptor respondsToSelector:@selector(setSerialNumber:)]) {
                     descriptor.serialNumber = serial;
                 }
-                NSUInteger scale = hiDPI ? 2 : 1;
-                descriptor.maxPixelsWide = (unsigned int)(width * scale);
-                descriptor.maxPixelsHigh = (unsigned int)(height * scale);
-                descriptor.queue = ASVirtualDisplayQueue();
-                double ppi = hiDPI ? 220.0 : 110.0;
-                descriptor.sizeInMillimeters = CGSizeMake((width * scale) * 25.4 / ppi, (height * scale) * 25.4 / ppi);
-                descriptor.whitePoint = CGPointMake(0.3127, 0.3290);
-                descriptor.redPrimary = CGPointMake(0.64, 0.33);
-                descriptor.greenPrimary = CGPointMake(0.30, 0.60);
-                descriptor.bluePrimary = CGPointMake(0.15, 0.06);
-                if ([descriptor respondsToSelector:@selector(setTerminationHandler:)]) {
-                    descriptor.terminationHandler = nil;
+
+                BOOL effectiveHiDPI = hiDPI && (width * 2 <= 7680) && (height * 2 <= 4320);
+                NSUInteger scale = effectiveHiDPI ? 2 : 1;
+                NSUInteger backingWidth = (NSUInteger)width * scale;
+                NSUInteger backingHeight = (NSUInteger)height * scale;
+                double ppi = effectiveHiDPI ? 220.0 : 110.0;
+
+                if ([descriptor respondsToSelector:@selector(setMaxPixelsWide:)]) {
+                    descriptor.maxPixelsWide = (unsigned int)backingWidth;
+                }
+                if ([descriptor respondsToSelector:@selector(setMaxPixelsHigh:)]) {
+                    descriptor.maxPixelsHigh = (unsigned int)backingHeight;
+                }
+                dispatch_queue_t queue = ASVirtualDisplayQueue();
+                if ([descriptor respondsToSelector:@selector(setQueue:)]) {
+                    descriptor.queue = queue;
+                } else if ([descriptor respondsToSelector:@selector(setDispatchQueue:)]) {
+                    descriptor.dispatchQueue = queue;
+                }
+                if ([descriptor respondsToSelector:@selector(setSizeInMillimeters:)]) {
+                    descriptor.sizeInMillimeters = CGSizeMake(
+                        (double)backingWidth * 25.4 / ppi,
+                        (double)backingHeight * 25.4 / ppi
+                    );
+                }
+                // Standard sRGB/Rec.709 CIE 1931 chromaticity coordinates.
+                if ([descriptor respondsToSelector:@selector(setWhitePoint:)]) {
+                    descriptor.whitePoint = CGPointMake(0.3127, 0.3290);
+                }
+                if ([descriptor respondsToSelector:@selector(setRedPrimary:)]) {
+                    descriptor.redPrimary = CGPointMake(0.64, 0.33);
+                }
+                if ([descriptor respondsToSelector:@selector(setGreenPrimary:)]) {
+                    descriptor.greenPrimary = CGPointMake(0.30, 0.60);
+                }
+                if ([descriptor respondsToSelector:@selector(setBluePrimary:)]) {
+                    descriptor.bluePrimary = CGPointMake(0.15, 0.06);
                 }
 
-                CGVirtualDisplay *display = [[NSClassFromString(@"CGVirtualDisplay") alloc] initWithDescriptor:descriptor];
-                CGVirtualDisplayMode *mode = [[NSClassFromString(@"CGVirtualDisplayMode") alloc]
-                    initWithWidth:(NSUInteger)width height:(NSUInteger)height refreshRate:60.0];
-                if (display && mode && display.displayID != kCGNullDirectDisplay) {
-                    CGVirtualDisplaySettings *settings = [NSClassFromString(@"CGVirtualDisplaySettings") new];
-                    settings.hiDPI = hiDPI ? 1 : 0;
-                    settings.modes = @[mode];
-                    if ([display applySettings:settings]) {
-                        SFVirtualDisplay *created = [SFVirtualDisplay new];
-                        created->_display = display;
-                        created->_descriptor = descriptor;
-                        result = created;
+                SFVirtualDisplay *result = [SFVirtualDisplay new];
+                result->_lock = OS_UNFAIR_LOCK_INIT;
+                result->_hiDPI = effectiveHiDPI;
+
+                if ([descriptor respondsToSelector:@selector(setTerminationHandler:)]) {
+                    if (terminationHandler) {
+                        __weak SFVirtualDisplay *weakResult = result;
+                        descriptor.terminationHandler = ^(id _unusedDisplay, id _unusedError) {
+                            (void)_unusedDisplay;
+                            (void)_unusedError;
+                            SFVirtualDisplay *strongResult = weakResult;
+                            CGDirectDisplayID terminatedID = strongResult ? strongResult.displayID : kCGNullDirectDisplay;
+                            [strongResult disconnect];
+                            if (terminatedID != kCGNullDirectDisplay) {
+                                terminationHandler(terminatedID);
+                            }
+                        };
                     } else {
-                        failure = @"WindowServer rejected the virtual display or its mode.";
+                        descriptor.terminationHandler = nil;
                     }
-                } else {
-                    failure = @"WindowServer rejected the virtual display or its mode.";
                 }
-            } @catch (NSException *exception) {
-                failure = [NSString stringWithFormat:@"Virtual-display API changed (%@).", exception.name];
+
+                CGVirtualDisplay *display = [[displayClass alloc] initWithDescriptor:descriptor];
+                CGVirtualDisplayMode *logicalMode = [[modeClass alloc]
+                    initWithWidth:(NSUInteger)width height:(NSUInteger)height refreshRate:60.0];
+
+                if (display && logicalMode && display.displayID != kCGNullDirectDisplay) {
+                    CGVirtualDisplaySettings *settings = [settingsClass new];
+                    if ([settings respondsToSelector:@selector(setHiDPI:)]) {
+                        settings.hiDPI = effectiveHiDPI ? 1 : 0;
+                    }
+                    NSMutableArray *modes = [NSMutableArray arrayWithObject:logicalMode];
+                    if (effectiveHiDPI) {
+                        CGVirtualDisplayMode *nativeMode = [[modeClass alloc]
+                            initWithWidth:backingWidth height:backingHeight refreshRate:60.0];
+                        if (nativeMode) {
+                            [modes addObject:nativeMode];
+                        }
+                    }
+                    if ([settings respondsToSelector:@selector(setModes:)]) {
+                        settings.modes = modes;
+                    }
+                    if ([display applySettings:settings]) {
+                        os_unfair_lock_lock(&result->_lock);
+                        result->_display = display;
+                        result->_descriptor = descriptor;
+                        result->_displayID = display.displayID;
+                        os_unfair_lock_unlock(&result->_lock);
+                        return result;
+                    }
+                }
+                failure = @"WindowServer rejected the virtual display or its mode.";
             }
+        } @catch (NSException *exception) {
+            failure = [NSString stringWithFormat:@"Virtual-display API changed (%@).", exception.name];
         }
     }
-    if (!result && error) {
-        *error = [NSError errorWithDomain:@"AgentScreen.VirtualDisplay" code:1
-                                userInfo:@{NSLocalizedDescriptionKey: failure}];
+
+    if (error) {
+        *error = [NSError errorWithDomain:@"AgentScreen.VirtualDisplay"
+                                     code:1
+                                 userInfo:@{NSLocalizedDescriptionKey: failure}];
     }
-    return result;
+    return nil;
 }
 
 - (CGDirectDisplayID)displayID {
-    return _display ? _display.displayID : kCGNullDirectDisplay;
+    os_unfair_lock_lock(&_lock);
+    CGDirectDisplayID current = _displayID;
+    os_unfair_lock_unlock(&_lock);
+    return current;
+}
+
+- (BOOL)isConnected {
+    os_unfair_lock_lock(&_lock);
+    BOOL connected = (_display != nil);
+    os_unfair_lock_unlock(&_lock);
+    return connected;
+}
+
+- (BOOL)isHiDPI {
+    return _hiDPI;
 }
 
 - (void)disconnect {
-    if (_descriptor && [_descriptor respondsToSelector:@selector(setTerminationHandler:)]) {
-        _descriptor.terminationHandler = nil;
-    }
+    CGVirtualDisplay *toRelease = nil;
+    CGVirtualDisplayDescriptor *descriptorToClear = nil;
+    os_unfair_lock_lock(&_lock);
+    toRelease = _display;
+    descriptorToClear = _descriptor;
     _display = nil;
     _descriptor = nil;
+    os_unfair_lock_unlock(&_lock);
+
+    if (descriptorToClear && [descriptorToClear respondsToSelector:@selector(setTerminationHandler:)]) {
+        descriptorToClear.terminationHandler = nil;
+    }
+    if (toRelease != nil || descriptorToClear != nil) {
+        @autoreleasepool {
+            toRelease = nil;
+            descriptorToClear = nil;
+        }
+    }
+}
+
+- (void)dealloc {
+    [self disconnect];
 }
 
 @end

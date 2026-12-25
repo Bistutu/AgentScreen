@@ -5,20 +5,38 @@ import Darwin
 import DisplayCore
 import Foundation
 
-struct MovableWindow: Identifiable, Equatable, Sendable {
-    let id: String
-    let pid: Int32
-    let appName: String
-    let bundleIdentifier: String?
-    let title: String?
-    let axIndex: Int?
-    let bounds: DisplayRect
+public struct MovableWindow: Identifiable, Equatable, Sendable {
+    public let id: String
+    public let pid: Int32
+    public let appName: String
+    public let bundleIdentifier: String?
+    public let title: String?
+    public let axIndex: Int?
+    public let bounds: DisplayRect
 
-    func fits(in destination: DisplayRect) -> Bool {
+    public init(
+        id: String,
+        pid: Int32,
+        appName: String,
+        bundleIdentifier: String?,
+        title: String?,
+        axIndex: Int?,
+        bounds: DisplayRect
+    ) {
+        self.id = id
+        self.pid = pid
+        self.appName = appName
+        self.bundleIdentifier = bundleIdentifier
+        self.title = title
+        self.axIndex = axIndex
+        self.bounds = bounds
+    }
+
+    public func fits(in destination: DisplayRect) -> Bool {
         bounds.width <= destination.width && bounds.height <= destination.height
     }
 
-    func isInside(_ displayBounds: DisplayRect) -> Bool {
+    public func isInside(_ displayBounds: DisplayRect) -> Bool {
         guard displayBounds.width > 0, displayBounds.height > 0 else { return false }
         let centerX = Double(bounds.x) + Double(bounds.width) / 2.0
         let centerY = Double(bounds.y) + Double(bounds.height) / 2.0
@@ -30,45 +48,46 @@ struct MovableWindow: Identifiable, Equatable, Sendable {
     }
 }
 
-enum SystemPermissions {
+public enum SystemPermissions {
     @MainActor
-    static func openScreenRecordingSettings() {
-        guard let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture") else {
+    public static func openScreenRecordingSettings() {
+        guard let url = BackendFactory.systemSettingsURL(for: .screenRecording) else {
             return
         }
         NSWorkspace.shared.open(url)
     }
 
     @MainActor
-    static func openAccessibilitySettings() {
-        guard let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility") else {
+    public static func openAccessibilitySettings() {
+        guard let url = BackendFactory.systemSettingsURL(for: .accessibility) else {
             return
         }
         NSWorkspace.shared.open(url)
     }
 
     @MainActor
-    static func requestScreenRecording() {
+    public static func requestScreenRecording() {
         _ = CGRequestScreenCaptureAccess()
     }
 
     @MainActor
-    static func requestAccessibilityPrompt() {
-        let options = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary
+    public static func requestAccessibilityPrompt() {
+        let key = "AXTrustedCheckOptionPrompt" as CFString
+        let options = [key: kCFBooleanTrue as Any] as CFDictionary
         _ = AXIsProcessTrustedWithOptions(options)
     }
 
-    static var screenRecordingGranted: Bool {
+    public static var screenRecordingGranted: Bool {
         CGPreflightScreenCaptureAccess()
     }
 
-    static var accessibilityGranted: Bool {
+    public static var accessibilityGranted: Bool {
         AXIsProcessTrusted()
     }
 }
 
-enum WindowInventory {
-    static func listMovableWindows(excludingPID: Int32 = getpid()) -> [MovableWindow] {
+public enum WindowInventory {
+    public static func listMovableWindows(excludingPID: Int32 = getpid()) -> [MovableWindow] {
         var regularApps: [Int32: AppMeta] = [:]
         for app in NSWorkspace.shared.runningApplications {
             let pid = app.processIdentifier
@@ -179,7 +198,7 @@ enum WindowInventory {
         return result
     }
 
-    static func windows(on session: DisplaySession, from allWindows: [MovableWindow]) -> [MovableWindow] {
+    public static func windows(on session: DisplaySession, from allWindows: [MovableWindow]) -> [MovableWindow] {
         guard let bounds = session.bounds else { return [] }
         return allWindows.filter { $0.isInside(bounds) }
     }
@@ -213,20 +232,47 @@ enum WindowInventory {
             return []
         }
 
+        let attrNames = [
+            kAXMinimizedAttribute as CFString,
+            kAXTitleAttribute as CFString,
+            kAXPositionAttribute as CFString,
+            kAXSizeAttribute as CFString,
+        ] as CFArray
+
         var result: [AXWindowCandidate] = []
         result.reserveCapacity(elements.count)
         for (index, element) in elements.enumerated() {
-            var minimizedRef: CFTypeRef?
-            if AXUIElementCopyAttributeValue(element, kAXMinimizedAttribute as CFString, &minimizedRef) == .success,
-               (minimizedRef as? NSNumber)?.boolValue == true {
+            var valuesRef: CFArray?
+            guard AXUIElementCopyMultipleAttributeValues(
+                element,
+                attrNames,
+                AXCopyMultipleAttributeOptions(rawValue: 0),
+                &valuesRef
+            ) == .success,
+            let arr = valuesRef as? [AnyObject],
+            arr.count == 4 else {
                 continue
             }
-            var titleRef: CFTypeRef?
-            let rawTitle: String? = AXUIElementCopyAttributeValue(element, kAXTitleAttribute as CFString, &titleRef) == .success
-                ? (titleRef as? String)
-                : nil
+
+            if (arr[0] as? NSNumber)?.boolValue == true {
+                continue
+            }
+            let rawTitle = arr[1] as? String
             let title = (rawTitle?.isEmpty == false) ? rawTitle : nil
-            let rect = axFrame(of: element)
+
+            var rect: CGRect? = nil
+            if CFGetTypeID(arr[2]) == AXValueGetTypeID(),
+               CFGetTypeID(arr[3]) == AXValueGetTypeID() {
+                let posVal = unsafeDowncast(arr[2], to: AXValue.self)
+                let sizeVal = unsafeDowncast(arr[3], to: AXValue.self)
+                var origin = CGPoint.zero
+                var size = CGSize.zero
+                if AXValueGetValue(posVal, .cgPoint, &origin),
+                   AXValueGetValue(sizeVal, .cgSize, &size),
+                   size.width > 0, size.height > 0 {
+                    rect = CGRect(origin: origin, size: size)
+                }
+            }
             result.append(AXWindowCandidate(index: index, title: title, rect: rect))
         }
         return result
@@ -288,31 +334,5 @@ enum WindowInventory {
         return cgCandidates.enumerated().map { (idx, candidate) in
             (candidate, assignments[idx])
         }
-    }
-
-    private static func axFrame(of window: AXUIElement) -> CGRect? {
-        guard let posValue = axAttribute(kAXPositionAttribute, of: window),
-              let sizeValue = axAttribute(kAXSizeAttribute, of: window) else {
-            return nil
-        }
-        var origin = CGPoint.zero
-        var size = CGSize.zero
-        guard AXValueGetValue(posValue, .cgPoint, &origin),
-              AXValueGetValue(sizeValue, .cgSize, &size),
-              size.width > 0,
-              size.height > 0 else {
-            return nil
-        }
-        return CGRect(origin: origin, size: size)
-    }
-
-    private static func axAttribute(_ name: String, of window: AXUIElement) -> AXValue? {
-        var value: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(window, name as CFString, &value) == .success,
-              let value,
-              CFGetTypeID(value) == AXValueGetTypeID() else {
-            return nil
-        }
-        return unsafeDowncast(value as AnyObject, to: AXValue.self)
     }
 }

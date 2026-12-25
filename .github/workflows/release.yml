@@ -7,9 +7,17 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: Existing tag to build and upload release assets for (e.g. v0.1.0)
-        required: true
+        description: Existing tag to package (e.g. v0.2.0; defaults to Info.plist version in dry-run)
+        required: false
         type: string
+      dry_run:
+        description: Build and verify all release assets without publishing a GitHub Release
+        default: true
+        type: boolean
+      prerelease:
+        description: Mark the GitHub Release as a prerelease (auto-enabled for -alpha/-beta/-rc tags)
+        default: false
+        type: boolean
 
 permissions:
   contents: read
@@ -19,8 +27,69 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  verify:
+    name: CI Verification Gate
+    uses: ./.github/workflows/native-platforms.yml
+
+  prepare:
+    name: Resolve Release Metadata
+    needs: verify
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      tag: ${{ steps.meta.outputs.tag }}
+      version: ${{ steps.meta.outputs.version }}
+      ref: ${{ steps.meta.outputs.ref }}
+      dry_run: ${{ steps.meta.outputs.dry_run }}
+      prerelease: ${{ steps.meta.outputs.prerelease }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - id: meta
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+          FULL_REF: ${{ github.ref }}
+          INPUT_TAG: ${{ inputs.tag }}
+          INPUT_DRY_RUN: ${{ inputs.dry_run }}
+          INPUT_PRERELEASE: ${{ inputs.prerelease }}
+        run: |
+          if [[ "$EVENT_NAME" == "push" ]]; then
+            tag="$REF_NAME"
+            checkout_ref="$FULL_REF"
+            dry_run="false"
+          else
+            dry_run="${INPUT_DRY_RUN:-true}"
+            tag="${INPUT_TAG:-}"
+            if [[ -z "$tag" ]]; then
+              plist_ver=$(python3 -c 'import plistlib; print(plistlib.load(open("brand/Info.plist","rb"))["CFBundleShortVersionString"])')
+              tag="v${plist_ver}"
+              checkout_ref="$FULL_REF"
+            else
+              checkout_ref="$tag"
+            fi
+          fi
+          version="${tag#v}"
+          if [[ ! "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$ ]]; then
+            echo "Invalid release tag: $tag" >&2
+            exit 1
+          fi
+          prerelease="false"
+          if [[ "$INPUT_PRERELEASE" == "true" || "$version" == *-* ]]; then
+            prerelease="true"
+          fi
+          {
+            echo "tag=$tag"
+            echo "version=$version"
+            echo "ref=$checkout_ref"
+            echo "dry_run=$dry_run"
+            echo "prerelease=$prerelease"
+          } >> "$GITHUB_OUTPUT"
+
   linux:
     name: Build Linux (${{ matrix.arch }})
+    needs: prepare
     strategy:
       fail-fast: false
       matrix:
@@ -37,28 +106,17 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
-          ref: ${{ inputs.tag || github.ref }}
+          ref: ${{ needs.prepare.outputs.ref }}
           persist-credentials: false
       - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
         with:
           go-version-file: platforms/go.mod
           cache: true
           cache-dependency-path: platforms/go.sum
-      - name: Resolve and validate release version
-        env:
-          INPUT_TAG: ${{ inputs.tag }}
-        run: |
-          tag="${INPUT_TAG:-$GITHUB_REF_NAME}"
-          version="${tag#v}"
-          if [[ ! "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$ ]]; then
-            echo "Invalid release tag: $tag" >&2
-            exit 1
-          fi
-          echo "RELEASE_TAG=$tag" >> "$GITHUB_ENV"
-          echo "RELEASE_VERSION=$version" >> "$GITHUB_ENV"
       - name: Build static binary and package tarball
         env:
           AGENTSCREEN_EXPECTED_GOARCH: ${{ matrix.arch }}
+          RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
         run: |
           set -euo pipefail
           test "$(go env GOOS)/$(go env GOARCH)" = "linux/$AGENTSCREEN_EXPECTED_GOARCH"
@@ -87,6 +145,7 @@ jobs:
 
   windows:
     name: Build Windows (${{ matrix.arch }})
+    needs: prepare
     strategy:
       fail-fast: false
       matrix:
@@ -103,27 +162,17 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
-          ref: ${{ inputs.tag || github.ref }}
+          ref: ${{ needs.prepare.outputs.ref }}
           persist-credentials: false
       - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
         with:
           go-version-file: platforms/go.mod
           cache: true
           cache-dependency-path: platforms/go.sum
-      - name: Resolve and validate release version
-        env:
-          INPUT_TAG: ${{ inputs.tag }}
-        run: |
-          $tag = if ($env:INPUT_TAG) { $env:INPUT_TAG } else { $env:GITHUB_REF_NAME }
-          $version = $tag -replace '^v', ''
-          if ($version -notmatch '^[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$') {
-            throw "Invalid release tag: $tag"
-          }
-          "RELEASE_TAG=$tag" >> $env:GITHUB_ENV
-          "RELEASE_VERSION=$version" >> $env:GITHUB_ENV
       - name: Build binary and package zip
         env:
           AGENTSCREEN_EXPECTED_GOARCH: ${{ matrix.arch }}
+          RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
         run: |
           if ((go env GOOS) -ne 'windows' -or (go env GOARCH) -ne $env:AGENTSCREEN_EXPECTED_GOARCH) {
             throw 'Go is targeting a different OS or architecture.'
@@ -155,38 +204,81 @@ jobs:
           if-no-files-found: error
 
   macos:
-    name: Build macOS (universal)
+    name: Build macOS (universal .zip + .dmg)
+    needs: prepare
     runs-on: macos-15
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
-          ref: ${{ inputs.tag || github.ref }}
+          ref: ${{ needs.prepare.outputs.ref }}
           persist-credentials: false
-      - name: Resolve and validate release version
+      - name: Configure optional Apple Developer signing & notarization
         env:
-          INPUT_TAG: ${{ inputs.tag }}
+          CERT_B64: ${{ secrets.MACOS_CERTIFICATE_BASE64 }}
+          CERT_PASS: ${{ secrets.MACOS_CERTIFICATE_PASSWORD }}
+          SIGN_ID: ${{ secrets.MACOS_SIGN_IDENTITY }}
+          NOTARY_KEY_B64: ${{ secrets.APPLE_NOTARY_KEY_BASE64 }}
+          NOTARY_KEY_ID: ${{ secrets.APPLE_NOTARY_KEY_ID }}
+          NOTARY_ISSUER: ${{ secrets.APPLE_NOTARY_ISSUER }}
         run: |
-          tag="${INPUT_TAG:-$GITHUB_REF_NAME}"
-          version="${tag#v}"
-          plist_version=$(/usr/libexec/PlistBuddy -c 'Print CFBundleShortVersionString' brand/Info.plist)
-          if [[ "$plist_version" != "$version" ]]; then
-            echo "Version mismatch: tag=$tag ($version) vs brand/Info.plist ($plist_version)" >&2
-            exit 1
+          if [[ -n "$CERT_B64" && -n "$CERT_PASS" && -n "$SIGN_ID" ]]; then
+            keychain="$RUNNER_TEMP/agentscreen-signing.keychain-db"
+            cert_file="$RUNNER_TEMP/agentscreen-cert.p12"
+            keychain_pass=$(openssl rand -hex 24)
+            printf '%s' "$CERT_B64" | base64 --decode > "$cert_file"
+            security create-keychain -p "$keychain_pass" "$keychain"
+            security set-keychain-settings -lut 21600 "$keychain"
+            security unlock-keychain -p "$keychain_pass" "$keychain"
+            security import "$cert_file" -P "$CERT_PASS" -A -t cert -f pkcs12 -k "$keychain"
+            security list-keychain -d user -s "$keychain" login.keychain-db
+            security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$keychain_pass" "$keychain"
+            rm -f "$cert_file"
+            echo "AGENTSCREEN_SIGN_IDENTITY=$SIGN_ID" >> "$GITHUB_ENV"
+            if [[ -n "$NOTARY_KEY_B64" && -n "$NOTARY_KEY_ID" && -n "$NOTARY_ISSUER" ]]; then
+              key_file="$RUNNER_TEMP/notary-key.p8"
+              printf '%s' "$NOTARY_KEY_B64" | base64 --decode > "$key_file"
+              chmod 600 "$key_file"
+              echo "APPLE_NOTARY_KEY_PATH=$key_file" >> "$GITHUB_ENV"
+              echo "APPLE_NOTARY_KEY_ID=$NOTARY_KEY_ID" >> "$GITHUB_ENV"
+              echo "APPLE_NOTARY_ISSUER=$NOTARY_ISSUER" >> "$GITHUB_ENV"
+            fi
+          else
+            echo "Apple Developer signing secrets not configured; using ad-hoc signing fallback."
           fi
-          echo "RELEASE_TAG=$tag" >> "$GITHUB_ENV"
-          echo "RELEASE_VERSION=$version" >> "$GITHUB_ENV"
-      - name: Test and package universal AgentScreen.app
-        run: bash scripts/package-macos.sh dist
+      - name: Package universal AgentScreen.app (.zip + .dmg)
+        env:
+          RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
+          DRY_RUN: ${{ needs.prepare.outputs.dry_run }}
+          BUILD_NUMBER: ${{ github.run_number }}
+          AGENTSCREEN_SKIP_TESTS: '1'
+        run: |
+          if [[ "$DRY_RUN" != "true" ]]; then
+            plist_version=$(/usr/libexec/PlistBuddy -c 'Print CFBundleShortVersionString' brand/Info.plist)
+            if [[ "$plist_version" != "$RELEASE_VERSION" ]]; then
+              echo "Version mismatch: tag ($RELEASE_VERSION) vs brand/Info.plist ($plist_version)" >&2
+              exit 1
+            fi
+          fi
+          bash scripts/package-macos.sh dist --version "$RELEASE_VERSION" --build-number "$BUILD_NUMBER" --dmg
+      - name: Clean up temporary signing credentials
+        if: always()
+        run: |
+          if [[ -f "$RUNNER_TEMP/agentscreen-signing.keychain-db" ]]; then
+            security delete-keychain "$RUNNER_TEMP/agentscreen-signing.keychain-db" || true
+          fi
+          rm -f "$RUNNER_TEMP/agentscreen-cert.p12" "$RUNNER_TEMP/notary-key.p8"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: release-macos-universal
-          path: dist/AgentScreen-*.zip
+          path: |
+            dist/AgentScreen-*.zip
+            dist/AgentScreen-*.dmg
           if-no-files-found: error
 
   release:
     name: Publish GitHub Release assets
-    needs: [linux, windows, macos]
+    needs: [prepare, linux, windows, macos]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions:
@@ -196,37 +288,63 @@ jobs:
         with:
           path: release-assets
           merge-multiple: true
-      - name: Generate checksums and publish release
+      - name: Verify complete asset set and generate SHA256SUMS.txt
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          INPUT_TAG: ${{ inputs.tag }}
-          REPO: ${{ github.repository }}
+          RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
         run: |
           set -euo pipefail
-          tag="${INPUT_TAG:-$GITHUB_REF_NAME}"
-          version="${tag#v}"
           cd release-assets
           ls -la
           expected=(
-            "agentscreen-${version}-linux-amd64.tar.gz"
-            "agentscreen-${version}-linux-arm64.tar.gz"
-            "agentscreen-${version}-windows-amd64.zip"
-            "agentscreen-${version}-windows-arm64.zip"
-            "AgentScreen-${version}-macOS-universal.zip"
+            "agentscreen-${RELEASE_VERSION}-linux-amd64.tar.gz"
+            "agentscreen-${RELEASE_VERSION}-linux-arm64.tar.gz"
+            "agentscreen-${RELEASE_VERSION}-windows-amd64.zip"
+            "agentscreen-${RELEASE_VERSION}-windows-arm64.zip"
+            "AgentScreen-${RELEASE_VERSION}-macOS-universal.zip"
+            "AgentScreen-${RELEASE_VERSION}-macOS-universal.dmg"
           )
           for f in "${expected[@]}"; do
-            test -f "$f"
+            test -s "$f" || { echo "Missing or empty release asset: $f" >&2; exit 1; }
           done
           sha256sum "${expected[@]}" > SHA256SUMS.txt
           sha256sum -c SHA256SUMS.txt
           cat SHA256SUMS.txt
-          if gh release view "$tag" -R "$REPO" >/dev/null 2>&1; then
-            gh release upload "$tag" -R "$REPO" --clobber "${expected[@]}" SHA256SUMS.txt
+          {
+            echo "### Release Assets (${RELEASE_VERSION})"
+            echo '```'
+            cat SHA256SUMS.txt
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: release-bundle-${{ needs.prepare.outputs.version }}
+          path: release-assets/*
+      - name: Publish GitHub Release
+        if: needs.prepare.outputs.dry_run != 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ needs.prepare.outputs.tag }}
+          RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
+          PRERELEASE: ${{ needs.prepare.outputs.prerelease }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          cd release-assets
+          expected=(
+            "agentscreen-${RELEASE_VERSION}-linux-amd64.tar.gz"
+            "agentscreen-${RELEASE_VERSION}-linux-arm64.tar.gz"
+            "agentscreen-${RELEASE_VERSION}-windows-amd64.zip"
+            "agentscreen-${RELEASE_VERSION}-windows-arm64.zip"
+            "AgentScreen-${RELEASE_VERSION}-macOS-universal.zip"
+            "AgentScreen-${RELEASE_VERSION}-macOS-universal.dmg"
+          )
+          if gh release view "$RELEASE_TAG" -R "$REPO" >/dev/null 2>&1; then
+            gh release upload "$RELEASE_TAG" -R "$REPO" --clobber "${expected[@]}" SHA256SUMS.txt
           else
             flag=(--latest)
-            if [[ "$tag" == *-* ]]; then
+            if [[ "$PRERELEASE" == "true" ]]; then
               flag=(--prerelease)
             fi
-            gh release create "$tag" -R "$REPO" "${expected[@]}" SHA256SUMS.txt \
-              --title "AgentScreen $tag" --generate-notes "${flag[@]}"
+            gh release create "$RELEASE_TAG" -R "$REPO" "${expected[@]}" SHA256SUMS.txt \
+              --title "AgentScreen $RELEASE_TAG" --generate-notes "${flag[@]}"
           fi
