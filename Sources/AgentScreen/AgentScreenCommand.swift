@@ -3,7 +3,7 @@ import DisplayCore
 import Foundation
 
 struct AgentScreenCommand {
-    static let version = "0.1.0"
+    static let version = "0.2.0"
 
     static func run(_ original: [String]) -> Int32 {
         let json = original.contains("--json")

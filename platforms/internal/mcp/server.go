@@ -161,7 +161,7 @@ func isControlMethod(method string) bool {
 // and notifications/cancelled aborts matching in-flight tool contexts immediately.
 func Serve(ctx context.Context, in io.Reader, out io.Writer, h Handler) error {
 	if h.Version == "" {
-		h.Version = "0.1.0"
+		h.Version = "0.2.0"
 	}
 	s := &server{
 		handler:  h,
