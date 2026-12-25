@@ -28,30 +28,60 @@ enum ScreenCapture {
         let height: Int
     }
 
+    static func hasScreenRecordingAccess() -> Bool {
+        CGPreflightScreenCaptureAccess()
+    }
+
     static func invalidateDisplay(_ id: CGDirectDisplayID) {
         DisplayCache.shared.invalidate(id)
     }
 
     static func source(for id: CGDirectDisplayID) async throws -> SCDisplay {
-        guard CGPreflightScreenCaptureAccess() else {
-            DisplayCache.shared.invalidate(id)
-            throw DisplayFailure(.recordingPermission, "Allow AgentScreen in Screen & System Audio Recording and restart it.")
-        }
-        guard CGDisplayIsActive(id) == 1 else {
-            DisplayCache.shared.invalidate(id)
-            throw DisplayFailure(.offline, "This virtual display went offline.")
-        }
         DisplayCache.shared.ensureCallbackRegistered()
-        if let cached = DisplayCache.shared.get(id) {
-            return cached
-        }
-        let sources = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false)
-        guard let source = sources.displays.first(where: { $0.displayID == id }) else {
+        let maxAttempts = 6
+        for attempt in 0..<maxAttempts {
+            try Task.checkCancellation()
+            guard CGPreflightScreenCaptureAccess() else {
+                DisplayCache.shared.invalidate(id)
+                throw DisplayFailure(.recordingPermission, "Allow AgentScreen in Screen & System Audio Recording and restart it.")
+            }
+            guard CGDisplayIsActive(id) == 1 else {
+                DisplayCache.shared.invalidate(id)
+                throw DisplayFailure(.offline, "This virtual display went offline.")
+            }
+            if let cached = DisplayCache.shared.get(id) {
+                return cached
+            }
+            let generation = DisplayCache.shared.currentGeneration()
+            let sources = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false)
+            try Task.checkCancellation()
+            let stored = DisplayCache.shared.populate(sources.displays, expectedGeneration: generation)
+            if let source = sources.displays.first(where: { $0.displayID == id }) {
+                if stored {
+                    return source
+                }
+                guard CGDisplayIsActive(id) == 1 else {
+                    DisplayCache.shared.invalidate(id)
+                    throw DisplayFailure(.offline, "This virtual display went offline.")
+                }
+                if attempt + 1 < maxAttempts {
+                    if let cached = DisplayCache.shared.get(id) {
+                        return cached
+                    }
+                    continue
+                }
+                return source
+            }
             DisplayCache.shared.invalidate(id)
-            throw DisplayFailure(.offline, "ScreenCaptureKit could not see this virtual display.")
+            if attempt + 1 < maxAttempts {
+                guard CGDisplayIsActive(id) == 1 else {
+                    throw DisplayFailure(.offline, "This virtual display went offline.")
+                }
+                try await Task.sleep(for: .milliseconds(150))
+            }
         }
-        DisplayCache.shared.set(source, for: id)
-        return source
+        DisplayCache.shared.invalidate(id)
+        throw DisplayFailure(.offline, "ScreenCaptureKit could not see this virtual display.")
     }
 
     static func captureTempFile(_ session: DisplaySession, outputPath: String) async throws -> TempCapture {
@@ -190,6 +220,7 @@ private final class DisplayCache: @unchecked Sendable {
     static let shared = DisplayCache()
     private let lock = NSLock()
     private var displays: [CGDirectDisplayID: SCDisplay] = [:]
+    private var generation: UInt64 = 0
     private var registered = false
 
     func ensureCallbackRegistered() {
@@ -203,15 +234,31 @@ private final class DisplayCache: @unchecked Sendable {
         }
     }
 
+    func currentGeneration() -> UInt64 {
+        lock.withLock { generation }
+    }
+
     func get(_ id: CGDirectDisplayID) -> SCDisplay? {
         lock.withLock { displays[id] }
     }
 
-    func set(_ display: SCDisplay, for id: CGDirectDisplayID) {
-        lock.withLock { displays[id] = display }
+    func populate(_ allDisplays: [SCDisplay], expectedGeneration: UInt64) -> Bool {
+        lock.withLock {
+            guard generation == expectedGeneration else { return false }
+            var refreshed: [CGDirectDisplayID: SCDisplay] = [:]
+            refreshed.reserveCapacity(allDisplays.count)
+            for display in allDisplays {
+                refreshed[display.displayID] = display
+            }
+            displays = refreshed
+            return true
+        }
     }
 
     func invalidate(_ id: CGDirectDisplayID) {
-        _ = lock.withLock { displays.removeValue(forKey: id) }
+        lock.withLock {
+            generation &+= 1
+            _ = displays.removeValue(forKey: id)
+        }
     }
 }

@@ -6,7 +6,7 @@ import SwiftUI
 struct AgentScreenMain {
     @MainActor static func main() {
         let arguments = Array(CommandLine.arguments.dropFirst())
-        if arguments.isEmpty {
+        if DisplayUXMath.shouldLaunchGUI(arguments: arguments) {
             AgentScreenApp.main()
             return
         }
