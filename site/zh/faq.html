@@ -3,16 +3,23 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <meta name="theme-color" content="#090d11" />
   <title>常见问题与排障（FAQ）— AgentScreen</title>
   <meta name="description" content="AgentScreen 完整问答与排障指南：产品定位、安全与 LawfulRAT、macOS TCC、Linux Xvfb 与 Wayland、Windows ARM64、Chrome 137+ 扩展加载以及 MCP 接入。" />
   <link rel="icon" href="../assets/mark.svg" type="image/svg+xml" />
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&display=swap" media="print" onload="this.media='all'" />
+  <noscript><link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&display=swap" /></noscript>
   <link rel="stylesheet" href="../styles.css" />
 </head>
 <body>
+  <a class="skip-link" href="#main">跳到正文</a>
+
   <header class="site-header">
     <div class="wrap nav">
-      <a class="brand" href="./">
-        <img src="../assets/mark.svg" alt="" width="28" height="28" />
+      <a class="brand" href="./" translate="no">
+        <img src="../assets/mark.svg" alt="" width="28" height="28" fetchpriority="high" />
         <span>AgentScreen</span>
       </a>
       <nav class="nav-links" aria-label="主导航">
@@ -22,13 +29,36 @@
         <a href="./faq.html" aria-current="page">问答 FAQ</a>
       </nav>
       <div class="nav-actions">
-        <a class="lang-switch" href="../faq.html">English</a>
-        <a class="btn btn-secondary" style="height:34px;padding:0 12px;font-size:13px;" href="https://github.com/Bistutu/AgentScreen">GitHub</a>
+        <a class="lang-switch" href="../faq.html" lang="en">English</a>
+        <a class="btn btn-secondary btn-sm btn-has-icon" href="https://github.com/Bistutu/AgentScreen" aria-label="GitHub">
+          <svg viewBox="0 0 16 16" width="15" height="15" fill="currentColor" aria-hidden="true">
+            <path d="M8 .5a7.5 7.5 0 0 0-2.37 14.62c.38.07.52-.16.52-.36v-1.28c-2.1.46-2.54-1.01-2.54-1.01-.34-.88-.84-1.11-.84-1.11-.69-.47.05-.46.05-.46.76.05 1.16.78 1.16.78.68 1.16 1.78.82 2.21.63.07-.49.26-.82.48-1.01-1.68-.19-3.44-.84-3.44-3.74 0-.83.3-1.5.78-2.03-.08-.19-.34-.96.07-2 0 0 .64-.2 2.09.78a7.2 7.2 0 0 1 3.8 0c1.45-.98 2.09-.78 2.09-.78.41 1.04.15 1.81.07 2 .49.53.78 1.2.78 2.03 0 2.91-1.77 3.55-3.45 3.73.27.23.51.69.51 1.39v2.06c0 .2.14.44.52.36A7.5 7.5 0 0 0 8 .5Z" />
+          </svg>
+          <span class="nav-github-label">GitHub</span>
+        </a>
+        <button class="nav-toggle" type="button" aria-expanded="false" aria-controls="mobile-nav" aria-label="打开导航菜单" data-nav-toggle data-open-label="打开导航菜单" data-close-label="关闭导航菜单">
+          <span class="nav-toggle-icons" aria-hidden="true">
+            <svg class="nav-toggle-icon" data-icon="menu" viewBox="0 0 18 18" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round">
+              <path d="M3 5h12M3 9h12M3 13h12" />
+            </svg>
+            <svg class="nav-toggle-icon" data-icon="close" viewBox="0 0 18 18" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round">
+              <path d="M4.5 4.5 13.5 13.5M13.5 4.5 4.5 13.5" />
+            </svg>
+          </span>
+        </button>
       </div>
     </div>
+    <nav class="mobile-nav" id="mobile-nav" aria-label="移动端导航" hidden>
+      <div class="wrap mobile-nav-inner">
+        <a href="./#quickstart">快速开始</a>
+        <a href="./#benchmarks">实测基准</a>
+        <a href="./#platforms">平台矩阵</a>
+        <a href="./faq.html" aria-current="page">问答 FAQ</a>
+      </div>
+    </nav>
   </header>
 
-  <main class="section" style="border-top:none;padding-top:48px;">
+  <main id="main" class="section section-page">
     <div class="wrap" data-faq>
       <div class="section-head">
         <h1>常见问题与排障（FAQ）</h1>
@@ -36,7 +66,19 @@
       </div>
 
       <div class="faq-controls">
-        <input class="faq-search" type="search" placeholder="搜索问题（如 ImageMagick、Wayland、TCC、ARM64、Chrome）…" aria-label="搜索 FAQ" data-faq-search />
+        <div class="search-field">
+          <label class="sr-only" for="faq-search">搜索 FAQ</label>
+          <svg class="search-icon" viewBox="0 0 16 16" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <circle cx="7.25" cy="7.25" r="4.75" />
+            <path d="m10.75 10.75 3 3" />
+          </svg>
+          <input id="faq-search" class="faq-search" type="search" autocomplete="off" placeholder="搜索问题（如 ImageMagick、Wayland、TCC、ARM64、Chrome）…" data-faq-search />
+          <button class="search-clear" type="button" aria-label="清空搜索" data-faq-clear hidden>
+            <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" aria-hidden="true">
+              <path d="M4.5 4.5 11.5 11.5M11.5 4.5 4.5 11.5" />
+            </svg>
+          </button>
+        </div>
         <div class="filter-group" role="group" aria-label="按分类筛选">
           <button class="filter-btn" type="button" aria-pressed="true" data-faq-filter="all">全部</button>
           <button class="filter-btn" type="button" aria-pressed="false" data-faq-filter="product">产品定位</button>
@@ -48,78 +90,137 @@
         </div>
       </div>
 
+      <div class="faq-meta-row">
+        <p class="faq-count" role="status" aria-live="polite" data-faq-count data-template-all="共 {total} 条问答" data-template-filtered="已匹配 {shown} / {total} 条问答">共 17 条问答</p>
+      </div>
+
       <div class="faq-list">
         <details class="faq-item" data-category="product" open>
-          <summary><span><span class="faq-cat">产品定位</span>什么时候真正需要 AgentScreen，而不是无头 Playwright？</span></summary>
-          <div class="faq-answer">普通 DOM/API 测试直接用无头 Playwright。当你需要真实有头屏幕时用 AgentScreen：MV3 扩展的 popup / <code>sidePanel</code> UI、Electron/Tauri/macOS 原生桌面应用、零虚拟机开销的宿主机 GPU/ColorSync/音频，以及不抢焦点的本地人机并行 QA。</div>
+          <summary>
+            <span class="faq-summary-main"><span class="faq-cat">产品定位</span><span class="faq-question">什么时候真正需要 AgentScreen，而不是无头 Playwright？</span></span>
+            <svg class="faq-chevron" viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m4 6 4 4 4-4" /></svg>
+          </summary>
+          <div class="faq-body"><div class="faq-body-inner"><div class="faq-answer">普通 DOM/API 测试直接用无头 Playwright。当你需要真实有头屏幕时用 AgentScreen：MV3 扩展的 popup / <code translate="no">sidePanel</code> UI、Electron/Tauri/macOS 原生桌面应用、零虚拟机开销的宿主机 GPU/ColorSync/音频，以及不抢焦点的本地人机并行 QA。</div></div></div>
         </details>
         <details class="faq-item" data-category="product">
-          <summary><span><span class="faq-cat">产品定位</span>为什么不内置鼠标点击和键盘输入工具？</span></summary>
-          <div class="faq-answer"><code>playwright-cli</code>、<code>chrome-devtools-mcp</code>、<code>cua-driver</code> 和 <code>agent-desktop</code> 在操控层已非常成熟。AgentScreen 聚焦于显示生命周期、焦点保护、HITL <code>input_lease</code> 与 <code>agentscreen.evidence/v1</code> 证据底座。</div>
+          <summary>
+            <span class="faq-summary-main"><span class="faq-cat">产品定位</span><span class="faq-question">为什么不内置鼠标点击和键盘输入工具？</span></span>
+            <svg class="faq-chevron" viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m4 6 4 4 4-4" /></svg>
+          </summary>
+          <div class="faq-body"><div class="faq-body-inner"><div class="faq-answer"><code translate="no">playwright-cli</code>、<code translate="no">chrome-devtools-mcp</code>、<code translate="no">cua-driver</code> 和 <code translate="no">agent-desktop</code> 在操控层已非常成熟。AgentScreen 聚焦于显示生命周期、焦点保护、HITL <code translate="no">input_lease</code> 与 <code translate="no">agentscreen.evidence/v1</code> 证据底座。</div></div></div>
         </details>
         <details class="faq-item" data-category="product">
-          <summary><span><span class="faq-cat">产品定位</span>和 <code>Fanzzzd/agent-screen</code>、<code>carleft/AgentScreen</code> 是什么关系？</span></summary>
-          <div class="faq-answer">彼此独立的开源项目，恰好同名。本仓库 <strong>Bistutu/AgentScreen</strong>（Apache-2.0）专注于跨操作系统统一契约、纯 Go Linux <code>0600</code> <code>MIT-SHM</code> 抓帧、SHA-256 证据清单和精简 10 工具 MCP。</div>
+          <summary>
+            <span class="faq-summary-main"><span class="faq-cat">产品定位</span><span class="faq-question">和 <code translate="no">Fanzzzd/agent-screen</code>、<code translate="no">carleft/AgentScreen</code> 是什么关系？</span></span>
+            <svg class="faq-chevron" viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m4 6 4 4 4-4" /></svg>
+          </summary>
+          <div class="faq-body"><div class="faq-body-inner"><div class="faq-answer">彼此独立的开源项目，恰好同名。本仓库 <strong>Bistutu/AgentScreen</strong>（Apache-2.0）专注于跨操作系统统一契约、纯 Go Linux <code translate="no">0600</code> <code translate="no">MIT-SHM</code> 抓帧、SHA-256 证据清单和精简 10 工具 MCP。</div></div></div>
         </details>
         <details class="faq-item" data-category="product">
-          <summary><span><span class="faq-cat">产品定位</span>能否绕过反爬虫或 CAPTCHA 验证？</span></summary>
-          <div class="faq-answer">不能。在 <code>Xvfb</code> 或 <code>CGVirtualDisplay</code> 里运行浏览器并不能规避风控检测，AgentScreen 也不面向此类用途。</div>
+          <summary>
+            <span class="faq-summary-main"><span class="faq-cat">产品定位</span><span class="faq-question">能否绕过反爬虫或 CAPTCHA 验证？</span></span>
+            <svg class="faq-chevron" viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m4 6 4 4 4-4" /></svg>
+          </summary>
+          <div class="faq-body"><div class="faq-body-inner"><div class="faq-answer">不能。在 <code translate="no">Xvfb</code> 或 <code translate="no">CGVirtualDisplay</code> 里运行浏览器并不能规避风控检测，AgentScreen 也不面向此类用途。</div></div></div>
         </details>
         <details class="faq-item" data-category="security">
-          <summary><span><span class="faq-cat">安全信任</span>虚拟显示器是安全沙箱吗？</span></summary>
-          <div class="faq-answer">不是。进程仍以当前操作系统用户运行，共享文件系统、环境变量、SSH 密钥、钥匙串与剪贴板。运行不可信代码请用 Docker、<code>tart</code> 或 MicroVM。</div>
+          <summary>
+            <span class="faq-summary-main"><span class="faq-cat">安全信任</span><span class="faq-question">虚拟显示器是安全沙箱吗？</span></span>
+            <svg class="faq-chevron" viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m4 6 4 4 4-4" /></svg>
+          </summary>
+          <div class="faq-body"><div class="faq-body-inner"><div class="faq-answer">不是。进程仍以当前操作系统用户运行，共享文件系统、环境变量、SSH 密钥、钥匙串与剪贴板。运行不可信代码请用 Docker、<code translate="no">tart</code> 或 MicroVM。</div></div></div>
         </details>
         <details class="faq-item" data-category="security">
-          <summary><span><span class="faq-cat">安全信任</span>如何应对 LawfulRAT 之后的虚拟显示器信任问题？</span></summary>
-          <div class="faq-answer">2026-12 Malwarebytes 披露 LawfulRAT 滥用 <code>CGVirtualDisplay</code> 后，我们坚持透明设计：Apache-2.0 开源、正式版 Developer ID 签名与公证、每用户私有 <code>0700</code>/<code>0600</code> 运行时目录（不再用共享 <code>/tmp</code>）、<code>0600</code> 共享内存即刻 <code>IPC_RMID</code>，且在缺少人工审批界面时坚决拒绝 <code>input_lease</code>。</div>
+          <summary>
+            <span class="faq-summary-main"><span class="faq-cat">安全信任</span><span class="faq-question">如何应对 LawfulRAT 之后的虚拟显示器信任问题？</span></span>
+            <svg class="faq-chevron" viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m4 6 4 4 4-4" /></svg>
+          </summary>
+          <div class="faq-body"><div class="faq-body-inner"><div class="faq-answer">2026-12 Malwarebytes 披露 LawfulRAT 滥用 <code translate="no">CGVirtualDisplay</code> 后，我们坚持透明设计：Apache-2.0 开源、正式版 Developer ID 签名与公证、每用户私有 <code translate="no">0700</code>/<code translate="no">0600</code> 运行时目录（不再用共享 <code translate="no">/tmp</code>）、<code translate="no">0600</code> 共享内存即刻 <code translate="no">IPC_RMID</code>，且在缺少人工审批界面时坚决拒绝 <code translate="no">input_lease</code>。</div></div></div>
         </details>
         <details class="faq-item" data-category="macos">
-          <summary><span><span class="faq-cat">macOS</span>为什么每次重新编译后录屏/辅助功能权限都失效？</span></summary>
-          <div class="faq-answer">默认构建使用 ad-hoc 临时签名（<code>codesign --sign -</code>），每次编译 CDHash 都会改变并重置 TCC 权限。通过 <code>AGENTSCREEN_SIGN_IDENTITY</code> 配置固定 Developer ID 证书即可保持稳定。</div>
+          <summary>
+            <span class="faq-summary-main"><span class="faq-cat">macOS</span><span class="faq-question">为什么每次重新编译后录屏/辅助功能权限都失效？</span></span>
+            <svg class="faq-chevron" viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m4 6 4 4 4-4" /></svg>
+          </summary>
+          <div class="faq-body"><div class="faq-body-inner"><div class="faq-answer">默认构建使用 ad-hoc 临时签名（<code translate="no">codesign --sign -</code>），每次编译 CDHash 都会改变并重置 TCC 权限。通过 <code translate="no">AGENTSCREEN_SIGN_IDENTITY</code> 配置固定 Developer ID 证书即可保持稳定。</div></div></div>
         </details>
         <details class="faq-item" data-category="macos">
-          <summary><span><span class="faq-cat">macOS</span>为什么预览正常，但 CLI 截图或移动窗口报权限不足？</span></summary>
-          <div class="faq-answer">v0.1 中，最先启动 <code>agentscreen serve</code> 的进程（GUI 或终端）会成为守护进程的 TCC 责任进程。建议先打开 <code>AgentScreen.app</code> 再用 CLI；v2 规划将统一通过 LaunchServices 唤醒宿主 App。</div>
+          <summary>
+            <span class="faq-summary-main"><span class="faq-cat">macOS</span><span class="faq-question">为什么预览正常，但 CLI 截图或移动窗口报权限不足？</span></span>
+            <svg class="faq-chevron" viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m4 6 4 4 4-4" /></svg>
+          </summary>
+          <div class="faq-body"><div class="faq-body-inner"><div class="faq-answer">v0.1 中，最先启动 <code translate="no">agentscreen serve</code> 的进程（GUI 或终端）会成为守护进程的 TCC 责任进程。建议先打开 <code translate="no">AgentScreen.app</code> 再用 CLI；v2 规划将统一通过 LaunchServices 唤醒宿主 App。</div></div></div>
         </details>
         <details class="faq-item" data-category="macos">
-          <summary><span><span class="faq-cat">macOS</span>能上架 Mac App Store 吗？</span></summary>
-          <div class="faq-answer">不能。<code>CGVirtualDisplay</code> 属于未公开的私有 CoreGraphics SPI，不符合 App Store 规则（2.5.1）。</div>
+          <summary>
+            <span class="faq-summary-main"><span class="faq-cat">macOS</span><span class="faq-question">能上架 Mac App Store 吗？</span></span>
+            <svg class="faq-chevron" viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m4 6 4 4 4-4" /></svg>
+          </summary>
+          <div class="faq-body"><div class="faq-body-inner"><div class="faq-answer">不能。<code translate="no">CGVirtualDisplay</code> 属于未公开的私有 CoreGraphics SPI，不符合 App Store 规则（2.5.1）。</div></div></div>
         </details>
         <details class="faq-item" data-category="linux">
-          <summary><span><span class="faq-cat">Linux</span>Linux 上还需要安装 ImageMagick 吗？</span></summary>
-          <div class="faq-answer">不需要。截图已替换为纯 Go <code>jezek/xgb</code> + <code>gen2brain/shm</code>（<code>0600</code> 权限 + 即刻 <code>IPC_RMID</code>），若禁用 <code>MIT-SHM</code> 会自动回退 <code>GetImage</code>，只需安装 <code>Xvfb</code>。</div>
+          <summary>
+            <span class="faq-summary-main"><span class="faq-cat">Linux</span><span class="faq-question">Linux 上还需要安装 ImageMagick 吗？</span></span>
+            <svg class="faq-chevron" viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m4 6 4 4 4-4" /></svg>
+          </summary>
+          <div class="faq-body"><div class="faq-body-inner"><div class="faq-answer">不需要。截图已替换为纯 Go <code translate="no">jezek/xgb</code> + <code translate="no">gen2brain/shm</code>（<code translate="no">0600</code> 权限 + 即刻 <code translate="no">IPC_RMID</code>），若禁用 <code translate="no">MIT-SHM</code> 会自动回退 <code translate="no">GetImage</code>，只需安装 <code translate="no">Xvfb</code>。</div></div></div>
         </details>
         <details class="faq-item" data-category="linux">
-          <summary><span><span class="faq-cat">Linux</span>GNOME 50 / Plasma 6.8 等纯 Wayland 桌面能用吗？</span></summary>
-          <div class="faq-answer">可以，只要安装了 <code>Xvfb</code>。AgentScreen 会启动独立 X11 服务并从租约子进程中彻底清除 <code>WAYLAND_DISPLAY</code> 与 <code>WAYLAND_SOCKET</code>。</div>
+          <summary>
+            <span class="faq-summary-main"><span class="faq-cat">Linux</span><span class="faq-question">GNOME 50 / Plasma 6.8 等纯 Wayland 桌面能用吗？</span></span>
+            <svg class="faq-chevron" viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m4 6 4 4 4-4" /></svg>
+          </summary>
+          <div class="faq-body"><div class="faq-body-inner"><div class="faq-answer">可以，只要安装了 <code translate="no">Xvfb</code>。AgentScreen 会启动独立 X11 服务并从租约子进程中彻底清除 <code translate="no">WAYLAND_DISPLAY</code> 与 <code translate="no">WAYLAND_SOCKET</code>。</div></div></div>
         </details>
         <details class="faq-item" data-category="linux">
-          <summary><span><span class="faq-cat">Linux</span>如何解决 Xvfb 下的 Chromium WebGL 问题？</span></summary>
-          <div class="faq-answer">Chromium 正在退场自动 SwiftShader WebGL 回退。请改用 Mesa <code>llvmpipe</code> 软件渲染（2026 年基准比 SwiftShader 省约 49% CPU）并保留 <code>--ozone-platform=x11</code>。</div>
+          <summary>
+            <span class="faq-summary-main"><span class="faq-cat">Linux</span><span class="faq-question">如何解决 Xvfb 下的 Chromium WebGL 问题？</span></span>
+            <svg class="faq-chevron" viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m4 6 4 4 4-4" /></svg>
+          </summary>
+          <div class="faq-body"><div class="faq-body-inner"><div class="faq-answer">Chromium 正在退场自动 SwiftShader WebGL 回退。请改用 Mesa <code translate="no">llvmpipe</code> 软件渲染（2026 年基准比 SwiftShader 省约 49% CPU）并保留 <code translate="no">--ozone-platform=x11</code>。</div></div></div>
         </details>
         <details class="faq-item" data-category="linux">
-          <summary><span><span class="faq-cat">Linux</span>如何避免 Xvfb 的警告破坏 JSON 输出？</span></summary>
-          <div class="faq-answer">改用 <code>--lease-file ./lease.json</code> 或 <code>--lease-fd &lt;n&gt;</code>，不要解析 <code>stderr</code>；同时启动阶段的 Xvfb 警告已被缓冲隔离。</div>
+          <summary>
+            <span class="faq-summary-main"><span class="faq-cat">Linux</span><span class="faq-question">如何避免 Xvfb 的警告破坏 JSON 输出？</span></span>
+            <svg class="faq-chevron" viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m4 6 4 4 4-4" /></svg>
+          </summary>
+          <div class="faq-body"><div class="faq-body-inner"><div class="faq-answer">改用 <code translate="no">--lease-file ./lease.json</code> 或 <code translate="no">--lease-fd &lt;n&gt;</code>，不要解析 <code translate="no">stderr</code>；同时启动阶段的 Xvfb 警告已被缓冲隔离。</div></div></div>
         </details>
         <details class="faq-item" data-category="windows">
-          <summary><span><span class="faq-cat">Windows</span>为什么 Windows 标记为实验性（x64 自备驱动）？</span></summary>
-          <div class="faq-answer">Windows 没有类似 <code>Xvfb</code> 的内置零特权虚拟显示器服务。x64 下可配合用户自备的 Virtual Display Driver（MIT）使用；Windows 11 24H2/25H2 ARM64 受 KMCI/WHQL 签名限制，且现有 GDI <code>BitBlt</code> 会抓到纯黑 4K 画面，后续规划切换至 DXGI Desktop Duplication + WGC 双路径。</div>
+          <summary>
+            <span class="faq-summary-main"><span class="faq-cat">Windows</span><span class="faq-question">为什么 Windows 标记为实验性（x64 自备驱动）？</span></span>
+            <svg class="faq-chevron" viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m4 6 4 4 4-4" /></svg>
+          </summary>
+          <div class="faq-body"><div class="faq-body-inner"><div class="faq-answer">Windows 没有类似 <code translate="no">Xvfb</code> 的内置零特权虚拟显示器服务。x64 下可配合用户自备的 Virtual Display Driver（MIT）使用；Windows 11 24H2/25H2 ARM64 受 KMCI/WHQL 签名限制，且现有 GDI <code translate="no">BitBlt</code> 会抓到纯黑 4K 画面，后续规划切换至 DXGI Desktop Duplication + WGC 双路径。</div></div></div>
         </details>
         <details class="faq-item" data-category="mcp">
-          <summary><span><span class="faq-cat">MCP</span>为什么品牌版 Google Chrome 137+ / 142+ 无法使用 <code>--load-extension</code>？</span></summary>
-          <div class="faq-answer">Google 在品牌版 Chrome 137 移除了该参数，并在 142 移除了覆盖开关。请使用 Chrome for Testing / Chromium，或经由 <code>--remote-debugging-pipe</code> 调用 <code>Extensions.loadUnpacked</code>。</div>
+          <summary>
+            <span class="faq-summary-main"><span class="faq-cat">MCP</span><span class="faq-question">为什么品牌版 Google Chrome 137+ / 142+ 无法使用 <code translate="no">--load-extension</code>？</span></span>
+            <svg class="faq-chevron" viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m4 6 4 4 4-4" /></svg>
+          </summary>
+          <div class="faq-body"><div class="faq-body-inner"><div class="faq-answer">Google 在品牌版 Chrome 137 移除了该参数，并在 142 移除了覆盖开关。请使用 Chrome for Testing / Chromium，或经由 <code translate="no">--remote-debugging-pipe</code> 调用 <code translate="no">Extensions.loadUnpacked</code>。</div></div></div>
         </details>
         <details class="faq-item" data-category="mcp">
-          <summary><span><span class="faq-cat">MCP</span>为什么 <code>agentscreen_capture</code> 默认返回路径而不是内联 base64？</span></summary>
-          <div class="faq-answer">落盘优先返回的 JSON 小于 1 KB（包含 <code>path</code>、<code>sha256</code>、<code>bytes</code>、尺寸、后端与 <code>nonUniformPixels</code>），避免大体积图片塞满 Agent 上下文。</div>
+          <summary>
+            <span class="faq-summary-main"><span class="faq-cat">MCP</span><span class="faq-question">为什么 <code translate="no">agentscreen_capture</code> 默认返回路径而不是内联 base64？</span></span>
+            <svg class="faq-chevron" viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m4 6 4 4 4-4" /></svg>
+          </summary>
+          <div class="faq-body"><div class="faq-body-inner"><div class="faq-answer">落盘优先返回的 JSON 小于 1&nbsp;KB（包含 <code translate="no">path</code>、<code translate="no">sha256</code>、<code translate="no">bytes</code>、尺寸、后端与 <code translate="no">nonUniformPixels</code>），避免大体积图片塞满 Agent 上下文。</div></div></div>
         </details>
         <details class="faq-item" data-category="mcp">
-          <summary><span><span class="faq-cat">MCP</span>如何一键接入 Claude Code、Codex、Cursor 或 Antigravity？</span></summary>
-          <div class="faq-answer">先用 <code>--dry-run</code> 预览，再原子写入（完整保留已有其他 MCP 服务）：<pre>agentscreen mcp install --client claude-code,codex,cursor,antigravity --dry-run
-agentscreen mcp install --client claude-code,codex,cursor,antigravity</pre></div>
+          <summary>
+            <span class="faq-summary-main"><span class="faq-cat">MCP</span><span class="faq-question">如何一键接入 Claude Code、Codex、Cursor 或 Antigravity？</span></span>
+            <svg class="faq-chevron" viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m4 6 4 4 4-4" /></svg>
+          </summary>
+          <div class="faq-body"><div class="faq-body-inner"><div class="faq-answer">先用 <code translate="no">--dry-run</code> 预览，再原子写入（完整保留已有其他 MCP 服务）：<pre translate="no">agentscreen mcp install --client claude-code,codex,cursor,antigravity --dry-run
+agentscreen mcp install --client claude-code,codex,cursor,antigravity</pre></div></div></div>
         </details>
       </div>
-      <div class="faq-empty" data-faq-empty hidden>没有找到匹配的问题。试试清空搜索词，或 <a href="https://github.com/Bistutu/AgentScreen/issues" style="color:var(--mint);">在 GitHub Issues 提问</a>。</div>
+
+      <div class="faq-empty" data-faq-empty hidden>
+        <p>没有找到匹配的问题。试试清空搜索词，或 <a class="text-accent" href="https://github.com/Bistutu/AgentScreen/issues">在 GitHub Issues 提问</a>。</p>
+        <button class="btn btn-secondary btn-sm" type="button" data-faq-reset>重置筛选</button>
+      </div>
     </div>
   </main>
 
@@ -130,7 +231,7 @@ agentscreen mcp install --client claude-code,codex,cursor,antigravity</pre></div
         <a href="./">返回首页</a>
         <a href="https://github.com/Bistutu/AgentScreen/issues">去 GitHub 提问</a>
         <a href="https://github.com/Bistutu/AgentScreen">GitHub</a>
-        <a href="../faq.html">English</a>
+        <a href="../faq.html" lang="en">English</a>
       </div>
     </div>
   </footer>

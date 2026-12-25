@@ -374,6 +374,7 @@ public struct PreviewView: View {
                     LiveDisplaySurfaceView(stream: stream, config: controller.sinkConfig) { surface in
                         controller.attachSurface(surface)
                     }
+                    .transaction { $0.animation = nil }
                     .accessibilityLabel(ui("Live virtual display", language: language))
                 }
 
@@ -397,7 +398,11 @@ public struct PreviewView: View {
                     .padding(.horizontal, 14)
                     .padding(.vertical, 8)
                     .background(Capsule(style: .continuous).fill(palette.hudSurface.color))
-                    .overlay(Capsule(style: .continuous).strokeBorder(palette.hudBorder.color, lineWidth: 1))
+                    .overlay(
+                        Capsule(style: .continuous)
+                            .strokeBorder(palette.hudBorder.color, lineWidth: 1)
+                            .allowsHitTesting(false)
+                    )
                 }
             }
             .contextMenu {
@@ -422,15 +427,28 @@ public struct PreviewView: View {
                     pulsing: stream.hasFrame && !stream.paused && stream.issue == nil,
                     size: 6
                 )
-                Text(verbatim: controller.session.size.label)
-                    .studioMetricStyle()
-                    .foregroundStyle(palette.inkSecondary.color)
-                    .lineLimit(1)
 
-                if stream.hasFrame && !stream.paused && stream.issue == nil {
-                    StudioMonoChip(ui("Live", language: language), tone: .live)
-                } else if stream.paused {
-                    StudioMonoChip(ui("Paused", language: language), tone: .neutral)
+                ViewThatFits(in: .horizontal) {
+                    HStack(spacing: 7) {
+                        Text(verbatim: controller.session.size.label)
+                            .studioMetricStyle()
+                            .foregroundStyle(palette.inkSecondary.color)
+                            .lineLimit(1)
+                            .fixedSize()
+                        previewStatusChip
+                    }
+                    HStack(spacing: 7) {
+                        if stream.paused {
+                            previewStatusChip
+                        } else {
+                            Text(verbatim: controller.session.size.label)
+                                .studioMetricStyle()
+                                .foregroundStyle(palette.inkSecondary.color)
+                                .lineLimit(1)
+                                .fixedSize()
+                        }
+                    }
+                    EmptyView()
                 }
             }
 
@@ -446,22 +464,25 @@ public struct PreviewView: View {
                     Image(systemName: controller.floating ? "pin.fill" : "pin")
                         .font(.system(size: 11, weight: .medium))
                         .frame(width: 26, height: 24)
-                        .foregroundStyle(controller.floating ? palette.inkOnAccent.color : palette.inkPrimary.color)
+                        .foregroundStyle(controller.floating ? palette.accentInk.color : palette.inkPrimary.color)
                         .background(
                             RoundedRectangle(cornerRadius: StudioRadius.chip, style: .continuous)
-                                .fill(controller.floating ? palette.accentFill.color : (hoveringPin ? palette.surfaceSubtle.color : .clear))
+                                .fill(controller.floating ? palette.accentSoft.color : (hoveringPin ? palette.surfaceSubtle.color : .clear))
                         )
                         .overlay(
                             RoundedRectangle(cornerRadius: StudioRadius.chip, style: .continuous)
                                 .strokeBorder(
                                     controller.floating
-                                        ? palette.accentFill.color
-                                        : (hoveringPin ? palette.borderStrong.color : palette.borderHairline.color),
+                                        ? palette.accentBorder.color
+                                        : (hoveringPin ? palette.borderHairline.color : .clear),
                                     lineWidth: 1
                                 )
+                                .allowsHitTesting(false)
                         )
+                        .contentShape(RoundedRectangle(cornerRadius: StudioRadius.chip, style: .continuous))
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(StudioTactileButtonStyle(pressScale: 0.96))
+                .animation(MotionTokens.hoverAnimation(animationsEnabled: animationsEnabled), value: hoveringPin)
                 .onHover { hoveringPin = $0 }
                 .help(ui("Keep on top", language: language))
                 .accessibilityLabel(ui("Keep on top", language: language))
@@ -488,12 +509,15 @@ public struct PreviewView: View {
                     .overlay(
                         RoundedRectangle(cornerRadius: StudioRadius.chip, style: .continuous)
                             .strokeBorder(
-                                (showSettings || hoveringSettings) ? palette.borderStrong.color : palette.borderHairline.color,
+                                (showSettings || hoveringSettings) ? palette.borderHairline.color : .clear,
                                 lineWidth: 1
                             )
+                            .allowsHitTesting(false)
                     )
+                    .contentShape(RoundedRectangle(cornerRadius: StudioRadius.chip, style: .continuous))
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(StudioTactileButtonStyle(pressScale: 0.97))
+                .animation(MotionTokens.hoverAnimation(animationsEnabled: animationsEnabled), value: hoveringSettings)
                 .onHover { hoveringSettings = $0 }
                 .help(ui("Stream settings", language: language))
                 .accessibilityLabel(ui("Stream settings", language: language))
@@ -516,12 +540,15 @@ public struct PreviewView: View {
                             .overlay(
                                 RoundedRectangle(cornerRadius: StudioRadius.chip, style: .continuous)
                                     .strokeBorder(
-                                        hoveringStudio ? palette.borderStrong.color : palette.borderHairline.color,
+                                        hoveringStudio ? palette.borderHairline.color : .clear,
                                         lineWidth: 1
                                     )
+                                    .allowsHitTesting(false)
                             )
+                            .contentShape(RoundedRectangle(cornerRadius: StudioRadius.chip, style: .continuous))
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(StudioTactileButtonStyle(pressScale: 0.96))
+                    .animation(MotionTokens.hoverAnimation(animationsEnabled: animationsEnabled), value: hoveringStudio)
                     .onHover { hoveringStudio = $0 }
                     .help(ui("Show in Studio", language: language))
                     .accessibilityLabel(ui("Show in Studio", language: language))
@@ -534,9 +561,18 @@ public struct PreviewView: View {
     }
 
     @ViewBuilder
+    private var previewStatusChip: some View {
+        if stream.hasFrame && !stream.paused && stream.issue == nil {
+            StudioMonoChip(ui("Live", language: language), tone: .live)
+        } else if stream.paused {
+            StudioMonoChip(ui("Paused", language: language), tone: .neutral)
+        }
+    }
+
+    @ViewBuilder
     private func screenshotControl(palette: StudioPalette) -> some View {
         let iconBackground = (hoveringScreenshot && controller.session.online) ? palette.surfaceSubtle.color : Color.clear
-        let iconBorder = (hoveringScreenshot && controller.session.online) ? palette.borderStrong.color : palette.borderHairline.color
+        let iconBorder = (hoveringScreenshot && controller.session.online) ? palette.borderHairline.color : Color.clear
         let iconLabel = Image(systemName: "camera")
             .font(.system(size: 11, weight: .medium))
             .foregroundStyle(controller.session.online ? palette.inkPrimary.color : palette.inkTertiary.color)
@@ -545,7 +581,10 @@ public struct PreviewView: View {
             .overlay(
                 RoundedRectangle(cornerRadius: StudioRadius.chip, style: .continuous)
                     .strokeBorder(iconBorder, lineWidth: 1)
+                    .allowsHitTesting(false)
             )
+            .contentShape(RoundedRectangle(cornerRadius: StudioRadius.chip, style: .continuous))
+            .animation(MotionTokens.hoverAnimation(animationsEnabled: animationsEnabled), value: hoveringScreenshot)
 
         if !animationsEnabled {
             iconLabel
@@ -585,7 +624,7 @@ public struct PreviewView: View {
             } label: {
                 iconLabel
             }
-            .buttonStyle(.plain)
+            .buttonStyle(StudioTactileButtonStyle(pressScale: 0.96))
             .onHover { hoveringScreenshot = $0 }
             .disabled(!controller.session.online)
             .help(ui("Save screenshot…", language: language))
@@ -597,7 +636,7 @@ public struct PreviewView: View {
             } label: {
                 iconLabel
             }
-            .buttonStyle(.plain)
+            .buttonStyle(StudioTactileButtonStyle(pressScale: 0.96))
             .onHover { hoveringScreenshot = $0 }
             .disabled(!controller.session.online)
             .help(ui("Copy screenshot", language: language))
@@ -632,12 +671,15 @@ public struct PreviewView: View {
                                             .matchedGeometryEffect(id: "preview-fps", in: fpsNamespace)
                                     }
                                 }
+                                .contentShape(RoundedRectangle(cornerRadius: StudioRadius.chip, style: .continuous))
                         }
-                        .buttonStyle(.plain)
+                        .buttonStyle(StudioTactileButtonStyle(pressScale: 0.97))
+                        .accessibilityAddTraits(selected ? [.isButton, .isSelected] : .isButton)
                     }
                 }
                 .padding(2.5)
                 .background(RoundedRectangle(cornerRadius: StudioRadius.control, style: .continuous).fill(palette.surfaceSubtle.color))
+                .accessibilityElement(children: .contain)
                 .accessibilityLabel(ui("Preview frame rate", language: language))
             }
 

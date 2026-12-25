@@ -27,10 +27,12 @@ public enum MotionKind: String, CaseIterable, Sendable {
 /// Every animated transition routes through `MotionTokens.resolve(...)` so reduced-motion
 /// preferences and deterministic snapshot rendering are honored universally.
 public enum MotionTokens: Sendable {
-    public static let snappy = Animation.spring(response: 0.24, dampingFraction: 0.86, blendDuration: 0.05)
-    public static let smooth = Animation.spring(response: 0.36, dampingFraction: 0.88, blendDuration: 0.08)
-    public static let gentle = Animation.spring(response: 0.48, dampingFraction: 0.92, blendDuration: 0.10)
-    public static let bouncyMicro = Animation.spring(response: 0.28, dampingFraction: 0.72)
+    public static let hover = Animation.easeOut(duration: 0.12)
+    public static let press = Animation.easeOut(duration: 0.14)
+    public static let snappy = Animation.spring(duration: 0.22, bounce: 0)
+    public static let smooth = Animation.spring(duration: 0.28, bounce: 0)
+    public static let gentle = Animation.spring(duration: 0.30, bounce: 0)
+    public static let bouncyMicro = Animation.spring(response: 0.26, dampingFraction: 0.78)
     public static let shutterFlash = Animation.easeOut(duration: 0.22)
     public static let livePulse = Animation.easeInOut(duration: 2.2).repeatForever(autoreverses: true)
     public static let reducedCrossfade = Animation.easeOut(duration: 0.12)
@@ -64,6 +66,17 @@ public enum MotionTokens: Sendable {
         }
     }
 
+    /// Hover feedback animation (color/opacity-only, safe under reduced motion).
+    public static func hoverAnimation(animationsEnabled: Bool = true) -> Animation? {
+        animationsEnabled ? hover : nil
+    }
+
+    /// Tactile pointer-down press animation respecting reduced motion and snapshot mode.
+    public static func pressAnimation(reduceMotion: Bool, animationsEnabled: Bool = true) -> Animation? {
+        guard animationsEnabled else { return nil }
+        return reduceMotion ? reducedCrossfade : press
+    }
+
     /// Whether spatial transforms (scale, offset, slide) are permitted.
     public static func allowsSpatialMotion(reduceMotion: Bool, animationsEnabled: Bool = true) -> Bool {
         animationsEnabled && !reduceMotion
@@ -84,16 +97,22 @@ public enum MotionTokens: Sendable {
                 .combined(with: .scale(scale: 0.96, anchor: .center))
                 .combined(with: .offset(y: 6)),
             removal: .opacity
-                .combined(with: .scale(scale: 0.96, anchor: .center))
+                .combined(with: .scale(scale: 0.97, anchor: .center))
         )
     }
 
-    /// Floating banner / toast transition respecting reduced motion.
+    /// Floating banner / toast transition respecting reduced motion (asymmetric Sonner-style).
     public static func floatingTransition(reduceMotion: Bool, animationsEnabled: Bool = true) -> AnyTransition {
         guard allowsSpatialMotion(reduceMotion: reduceMotion, animationsEnabled: animationsEnabled) else {
             return .opacity
         }
-        return .opacity.combined(with: .offset(y: 8))
+        return .asymmetric(
+            insertion: .opacity
+                .combined(with: .scale(scale: 0.95, anchor: .bottom))
+                .combined(with: .offset(y: 10)),
+            removal: .opacity
+                .combined(with: .scale(scale: 0.97, anchor: .bottom))
+        )
     }
 
     /// Tactile button compression scale when pressed.
@@ -101,7 +120,7 @@ public enum MotionTokens: Sendable {
         guard isPressed, allowsSpatialMotion(reduceMotion: reduceMotion, animationsEnabled: animationsEnabled) else {
             return 1.0
         }
-        return 0.975
+        return 0.97
     }
 }
 

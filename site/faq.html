@@ -3,16 +3,23 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <meta name="theme-color" content="#090d11" />
   <title>FAQ &amp; Q&amp;A — AgentScreen</title>
   <meta name="description" content="Frequently asked questions and troubleshooting for AgentScreen across macOS, Linux Xvfb, Windows x64, MCP, Chrome 137+ extensions, and security boundaries." />
   <link rel="icon" href="./assets/mark.svg" type="image/svg+xml" />
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&display=swap" media="print" onload="this.media='all'" />
+  <noscript><link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&display=swap" /></noscript>
   <link rel="stylesheet" href="./styles.css" />
 </head>
 <body>
+  <a class="skip-link" href="#main">Skip to content</a>
+
   <header class="site-header">
     <div class="wrap nav">
-      <a class="brand" href="./">
-        <img src="./assets/mark.svg" alt="" width="28" height="28" />
+      <a class="brand" href="./" translate="no">
+        <img src="./assets/mark.svg" alt="" width="28" height="28" fetchpriority="high" />
         <span>AgentScreen</span>
       </a>
       <nav class="nav-links" aria-label="Primary">
@@ -22,13 +29,36 @@
         <a href="./faq.html" aria-current="page">FAQ</a>
       </nav>
       <div class="nav-actions">
-        <a class="lang-switch" href="./zh/faq.html">简体中文</a>
-        <a class="btn btn-secondary" style="height:34px;padding:0 12px;font-size:13px;" href="https://github.com/Bistutu/AgentScreen">GitHub</a>
+        <a class="lang-switch" href="./zh/faq.html" lang="zh-Hans">简体中文</a>
+        <a class="btn btn-secondary btn-sm btn-has-icon" href="https://github.com/Bistutu/AgentScreen" aria-label="GitHub">
+          <svg viewBox="0 0 16 16" width="15" height="15" fill="currentColor" aria-hidden="true">
+            <path d="M8 .5a7.5 7.5 0 0 0-2.37 14.62c.38.07.52-.16.52-.36v-1.28c-2.1.46-2.54-1.01-2.54-1.01-.34-.88-.84-1.11-.84-1.11-.69-.47.05-.46.05-.46.76.05 1.16.78 1.16.78.68 1.16 1.78.82 2.21.63.07-.49.26-.82.48-1.01-1.68-.19-3.44-.84-3.44-3.74 0-.83.3-1.5.78-2.03-.08-.19-.34-.96.07-2 0 0 .64-.2 2.09.78a7.2 7.2 0 0 1 3.8 0c1.45-.98 2.09-.78 2.09-.78.41 1.04.15 1.81.07 2 .49.53.78 1.2.78 2.03 0 2.91-1.77 3.55-3.45 3.73.27.23.51.69.51 1.39v2.06c0 .2.14.44.52.36A7.5 7.5 0 0 0 8 .5Z" />
+          </svg>
+          <span class="nav-github-label">GitHub</span>
+        </a>
+        <button class="nav-toggle" type="button" aria-expanded="false" aria-controls="mobile-nav" aria-label="Open navigation menu" data-nav-toggle data-open-label="Open navigation menu" data-close-label="Close navigation menu">
+          <span class="nav-toggle-icons" aria-hidden="true">
+            <svg class="nav-toggle-icon" data-icon="menu" viewBox="0 0 18 18" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round">
+              <path d="M3 5h12M3 9h12M3 13h12" />
+            </svg>
+            <svg class="nav-toggle-icon" data-icon="close" viewBox="0 0 18 18" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round">
+              <path d="M4.5 4.5 13.5 13.5M13.5 4.5 4.5 13.5" />
+            </svg>
+          </span>
+        </button>
       </div>
     </div>
+    <nav class="mobile-nav" id="mobile-nav" aria-label="Mobile navigation" hidden>
+      <div class="wrap mobile-nav-inner">
+        <a href="./#quickstart">Quick Start</a>
+        <a href="./#benchmarks">Benchmarks</a>
+        <a href="./#platforms">Platforms</a>
+        <a href="./faq.html" aria-current="page">FAQ</a>
+      </div>
+    </nav>
   </header>
 
-  <main class="section" style="border-top:none;padding-top:48px;">
+  <main id="main" class="section section-page">
     <div class="wrap" data-faq>
       <div class="section-head">
         <h1>FAQ &amp; Troubleshooting</h1>
@@ -36,7 +66,19 @@
       </div>
 
       <div class="faq-controls">
-        <input class="faq-search" type="search" placeholder="Search questions (e.g. ImageMagick, Wayland, TCC, ARM64, Chrome)…" aria-label="Search FAQ" data-faq-search />
+        <div class="search-field">
+          <label class="sr-only" for="faq-search">Search FAQ</label>
+          <svg class="search-icon" viewBox="0 0 16 16" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <circle cx="7.25" cy="7.25" r="4.75" />
+            <path d="m10.75 10.75 3 3" />
+          </svg>
+          <input id="faq-search" class="faq-search" type="search" autocomplete="off" placeholder="Search questions (e.g. ImageMagick, Wayland, TCC, ARM64, Chrome)…" data-faq-search />
+          <button class="search-clear" type="button" aria-label="Clear search" data-faq-clear hidden>
+            <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" aria-hidden="true">
+              <path d="M4.5 4.5 11.5 11.5M11.5 4.5 4.5 11.5" />
+            </svg>
+          </button>
+        </div>
         <div class="filter-group" role="group" aria-label="Filter by category">
           <button class="filter-btn" type="button" aria-pressed="true" data-faq-filter="all">All</button>
           <button class="filter-btn" type="button" aria-pressed="false" data-faq-filter="product">Product</button>
@@ -48,78 +90,137 @@
         </div>
       </div>
 
+      <div class="faq-meta-row">
+        <p class="faq-count" role="status" aria-live="polite" data-faq-count data-template-all="Showing {total} questions" data-template-filtered="Showing {shown} of {total} questions">Showing 17 questions</p>
+      </div>
+
       <div class="faq-list">
         <details class="faq-item" data-category="product" open>
-          <summary><span><span class="faq-cat">Product</span>When should I use AgentScreen instead of headless Playwright?</span></summary>
-          <div class="faq-answer">Use headless Playwright for ordinary DOM/API tests. Use AgentScreen when you need a real headed display: MV3 Chrome extension popups and <code>sidePanel</code> UI, native desktop apps (Electron, Tauri, macOS AppKit/SwiftUI), host GPU / ColorSync / audio behavior without a VM, or focus-safe side-by-side agent QA.</div>
+          <summary>
+            <span class="faq-summary-main"><span class="faq-cat">Product</span><span class="faq-question">When should I use AgentScreen instead of headless Playwright?</span></span>
+            <svg class="faq-chevron" viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m4 6 4 4 4-4" /></svg>
+          </summary>
+          <div class="faq-body"><div class="faq-body-inner"><div class="faq-answer">Use headless Playwright for ordinary DOM/API tests. Use AgentScreen when you need a real headed display: MV3 Chrome extension popups and <code translate="no">sidePanel</code> UI, native desktop apps (Electron, Tauri, macOS AppKit/SwiftUI), host GPU / ColorSync / audio behavior without a VM, or focus-safe side-by-side agent QA.</div></div></div>
         </details>
         <details class="faq-item" data-category="product">
-          <summary><span><span class="faq-cat">Product</span>Why doesn't AgentScreen bundle mouse-click or typing tools?</span></summary>
-          <div class="faq-answer"><code>playwright-cli</code>, <code>chrome-devtools-mcp</code>, <code>cua-driver</code>, and <code>agent-desktop</code> already excel at UI control. AgentScreen stays lean as a display, focus-safety, HITL <code>input_lease</code>, and <code>agentscreen.evidence/v1</code> substrate.</div>
+          <summary>
+            <span class="faq-summary-main"><span class="faq-cat">Product</span><span class="faq-question">Why doesn't AgentScreen bundle mouse-click or typing tools?</span></span>
+            <svg class="faq-chevron" viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m4 6 4 4 4-4" /></svg>
+          </summary>
+          <div class="faq-body"><div class="faq-body-inner"><div class="faq-answer"><code translate="no">playwright-cli</code>, <code translate="no">chrome-devtools-mcp</code>, <code translate="no">cua-driver</code>, and <code translate="no">agent-desktop</code> already excel at UI control. AgentScreen stays lean as a display, focus-safety, HITL <code translate="no">input_lease</code>, and <code translate="no">agentscreen.evidence/v1</code> substrate.</div></div></div>
         </details>
         <details class="faq-item" data-category="product">
-          <summary><span><span class="faq-cat">Product</span>How is this related to <code>Fanzzzd/agent-screen</code> or <code>carleft/AgentScreen</code>?</span></summary>
-          <div class="faq-answer">They are independent open-source repositories sharing the name. <strong>Bistutu/AgentScreen</strong> (Apache-2.0) focuses on cross-OS QA displays, pure-Go Linux <code>0600</code> <code>MIT-SHM</code> capture, SHA-256 evidence manifests, and a minimal 10-tool MCP contract.</div>
+          <summary>
+            <span class="faq-summary-main"><span class="faq-cat">Product</span><span class="faq-question">How is this related to <code translate="no">Fanzzzd/agent-screen</code> or <code translate="no">carleft/AgentScreen</code>?</span></span>
+            <svg class="faq-chevron" viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m4 6 4 4 4-4" /></svg>
+          </summary>
+          <div class="faq-body"><div class="faq-body-inner"><div class="faq-answer">They are independent open-source repositories sharing the name. <strong>Bistutu/AgentScreen</strong> (Apache-2.0) focuses on cross-OS QA displays, pure-Go Linux <code translate="no">0600</code> <code translate="no">MIT-SHM</code> capture, SHA-256 evidence manifests, and a minimal 10-tool MCP contract.</div></div></div>
         </details>
         <details class="faq-item" data-category="product">
-          <summary><span><span class="faq-cat">Product</span>Does AgentScreen bypass anti-bot detection or CAPTCHAs?</span></summary>
-          <div class="faq-answer">No. Running inside <code>Xvfb</code> or <code>CGVirtualDisplay</code> does not evade bot checks, and AgentScreen is not intended for bypassing anti-automation protections.</div>
+          <summary>
+            <span class="faq-summary-main"><span class="faq-cat">Product</span><span class="faq-question">Does AgentScreen bypass anti-bot detection or CAPTCHAs?</span></span>
+            <svg class="faq-chevron" viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m4 6 4 4 4-4" /></svg>
+          </summary>
+          <div class="faq-body"><div class="faq-body-inner"><div class="faq-answer">No. Running inside <code translate="no">Xvfb</code> or <code translate="no">CGVirtualDisplay</code> does not evade bot checks, and AgentScreen is not intended for bypassing anti-automation protections.</div></div></div>
         </details>
         <details class="faq-item" data-category="security">
-          <summary><span><span class="faq-cat">Security</span>Is a virtual display a security sandbox?</span></summary>
-          <div class="faq-answer">No. Processes on a virtual display run as your OS user and share your files, environment variables, SSH keys, Keychain, and clipboard. Use Docker, <code>tart</code>, or MicroVMs to isolate untrusted code.</div>
+          <summary>
+            <span class="faq-summary-main"><span class="faq-cat">Security</span><span class="faq-question">Is a virtual display a security sandbox?</span></span>
+            <svg class="faq-chevron" viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m4 6 4 4 4-4" /></svg>
+          </summary>
+          <div class="faq-body"><div class="faq-body-inner"><div class="faq-answer">No. Processes on a virtual display run as your OS user and share your files, environment variables, SSH keys, Keychain, and clipboard. Use Docker, <code translate="no">tart</code>, or MicroVMs to isolate untrusted code.</div></div></div>
         </details>
         <details class="faq-item" data-category="security">
-          <summary><span><span class="faq-cat">Security</span>How does AgentScreen address post-LawfulRAT virtual-display trust concerns?</span></summary>
-          <div class="faq-answer">After Malwarebytes' Dec 2026 report on LawfulRAT abusing <code>CGVirtualDisplay</code>, legitimate tools must be transparent by design: Apache-2.0 source, Developer ID notarization for public macOS releases, per-user <code>0700</code>/<code>0600</code> runtime dirs (never shared <code>/tmp</code>), <code>0600</code> SysV SHM with immediate <code>IPC_RMID</code>, and explicit HITL <code>input_lease</code> refusal when no approval UI exists.</div>
+          <summary>
+            <span class="faq-summary-main"><span class="faq-cat">Security</span><span class="faq-question">How does AgentScreen address post-LawfulRAT virtual-display trust concerns?</span></span>
+            <svg class="faq-chevron" viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m4 6 4 4 4-4" /></svg>
+          </summary>
+          <div class="faq-body"><div class="faq-body-inner"><div class="faq-answer">After Malwarebytes' Dec 2026 report on LawfulRAT abusing <code translate="no">CGVirtualDisplay</code>, legitimate tools must be transparent by design: Apache-2.0 source, Developer ID notarization for public macOS releases, per-user <code translate="no">0700</code>/<code translate="no">0600</code> runtime dirs (never shared <code translate="no">/tmp</code>), <code translate="no">0600</code> SysV SHM with immediate <code translate="no">IPC_RMID</code>, and explicit HITL <code translate="no">input_lease</code> refusal when no approval UI exists.</div></div></div>
         </details>
         <details class="faq-item" data-category="macos">
-          <summary><span><span class="faq-cat">macOS</span>Why do Screen Recording / Accessibility grants reset after rebuilding?</span></summary>
-          <div class="faq-answer">Local builds default to ad-hoc signing (<code>codesign --sign -</code>), changing the CDHash on every build and invalidating TCC entries. Set <code>AGENTSCREEN_SIGN_IDENTITY</code> to a persistent Developer ID certificate for stable permissions.</div>
+          <summary>
+            <span class="faq-summary-main"><span class="faq-cat">macOS</span><span class="faq-question">Why do Screen Recording / Accessibility grants reset after rebuilding?</span></span>
+            <svg class="faq-chevron" viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m4 6 4 4 4-4" /></svg>
+          </summary>
+          <div class="faq-body"><div class="faq-body-inner"><div class="faq-answer">Local builds default to ad-hoc signing (<code translate="no">codesign --sign -</code>), changing the CDHash on every build and invalidating TCC entries. Set <code translate="no">AGENTSCREEN_SIGN_IDENTITY</code> to a persistent Developer ID certificate for stable permissions.</div></div></div>
         </details>
         <details class="faq-item" data-category="macos">
-          <summary><span><span class="faq-cat">macOS</span>Why does Preview work while CLI screenshot or move fails with missing permission?</span></summary>
-          <div class="faq-answer">In v0.1, whichever process starts <code>agentscreen serve</code> first (GUI app or Terminal) becomes the responsible TCC process. Open <code>AgentScreen.app</code> first so attribution stays consistent; v2 routes CLI launches through LaunchServices automatically.</div>
+          <summary>
+            <span class="faq-summary-main"><span class="faq-cat">macOS</span><span class="faq-question">Why does Preview work while CLI screenshot or move fails with missing permission?</span></span>
+            <svg class="faq-chevron" viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m4 6 4 4 4-4" /></svg>
+          </summary>
+          <div class="faq-body"><div class="faq-body-inner"><div class="faq-answer">In v0.1, whichever process starts <code translate="no">agentscreen serve</code> first (GUI app or Terminal) becomes the responsible TCC process. Open <code translate="no">AgentScreen.app</code> first so attribution stays consistent; v2 routes CLI launches through LaunchServices automatically.</div></div></div>
         </details>
         <details class="faq-item" data-category="macos">
-          <summary><span><span class="faq-cat">macOS</span>Can AgentScreen ship on the Mac App Store?</span></summary>
-          <div class="faq-answer">No. <code>CGVirtualDisplay</code> is an undocumented private CoreGraphics SPI prohibited under App Store Guideline 2.5.1.</div>
+          <summary>
+            <span class="faq-summary-main"><span class="faq-cat">macOS</span><span class="faq-question">Can AgentScreen ship on the Mac App Store?</span></span>
+            <svg class="faq-chevron" viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m4 6 4 4 4-4" /></svg>
+          </summary>
+          <div class="faq-body"><div class="faq-body-inner"><div class="faq-answer">No. <code translate="no">CGVirtualDisplay</code> is an undocumented private CoreGraphics SPI prohibited under App Store Guideline 2.5.1.</div></div></div>
         </details>
         <details class="faq-item" data-category="linux">
-          <summary><span><span class="faq-cat">Linux</span>Do I need ImageMagick installed on Linux?</span></summary>
-          <div class="faq-answer">No. AgentScreen captures X11 root windows directly in pure Go via <code>jezek/xgb</code> + <code>gen2brain/shm</code> (<code>0600</code>, immediate <code>IPC_RMID</code>) and automatically falls back to <code>xproto.GetImage</code> if <code>MIT-SHM</code> is disabled. Only <code>Xvfb</code> is required.</div>
+          <summary>
+            <span class="faq-summary-main"><span class="faq-cat">Linux</span><span class="faq-question">Do I need ImageMagick installed on Linux?</span></span>
+            <svg class="faq-chevron" viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m4 6 4 4 4-4" /></svg>
+          </summary>
+          <div class="faq-body"><div class="faq-body-inner"><div class="faq-answer">No. AgentScreen captures X11 root windows directly in pure Go via <code translate="no">jezek/xgb</code> + <code translate="no">gen2brain/shm</code> (<code translate="no">0600</code>, immediate <code translate="no">IPC_RMID</code>) and automatically falls back to <code translate="no">xproto.GetImage</code> if <code translate="no">MIT-SHM</code> is disabled. Only <code translate="no">Xvfb</code> is required.</div></div></div>
         </details>
         <details class="faq-item" data-category="linux">
-          <summary><span><span class="faq-cat">Linux</span>Does it work on Wayland-only desktops like GNOME 50 or Plasma 6.8?</span></summary>
-          <div class="faq-answer">Yes, as long as <code>Xvfb</code> is installed. AgentScreen creates an independent X11 server and unsets <code>WAYLAND_DISPLAY</code> and <code>WAYLAND_SOCKET</code> for child processes.</div>
+          <summary>
+            <span class="faq-summary-main"><span class="faq-cat">Linux</span><span class="faq-question">Does it work on Wayland-only desktops like GNOME 50 or Plasma 6.8?</span></span>
+            <svg class="faq-chevron" viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m4 6 4 4 4-4" /></svg>
+          </summary>
+          <div class="faq-body"><div class="faq-body-inner"><div class="faq-answer">Yes, as long as <code translate="no">Xvfb</code> is installed. AgentScreen creates an independent X11 server and unsets <code translate="no">WAYLAND_DISPLAY</code> and <code translate="no">WAYLAND_SOCKET</code> for child processes.</div></div></div>
         </details>
         <details class="faq-item" data-category="linux">
-          <summary><span><span class="faq-cat">Linux</span>How do I fix Chromium WebGL errors on Xvfb?</span></summary>
-          <div class="faq-answer">Chromium is retiring automatic SwiftShader WebGL fallback. Enable Mesa <code>llvmpipe</code> software rendering (about 49% lower CPU than SwiftShader in 2026 benchmarks) and pass <code>--ozone-platform=x11</code>.</div>
+          <summary>
+            <span class="faq-summary-main"><span class="faq-cat">Linux</span><span class="faq-question">How do I fix Chromium WebGL errors on Xvfb?</span></span>
+            <svg class="faq-chevron" viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m4 6 4 4 4-4" /></svg>
+          </summary>
+          <div class="faq-body"><div class="faq-body-inner"><div class="faq-answer">Chromium is retiring automatic SwiftShader WebGL fallback. Enable Mesa <code translate="no">llvmpipe</code> software rendering (about 49% lower CPU than SwiftShader in 2026 benchmarks) and pass <code translate="no">--ozone-platform=x11</code>.</div></div></div>
         </details>
         <details class="faq-item" data-category="linux">
-          <summary><span><span class="faq-cat">Linux</span>How do I keep Xvfb warnings out of lease JSON?</span></summary>
-          <div class="faq-answer">Use <code>--lease-file ./lease.json</code> or <code>--lease-fd &lt;n&gt;</code> instead of parsing <code>stderr</code>. Startup stderr from Xvfb is also buffered cleanly.</div>
+          <summary>
+            <span class="faq-summary-main"><span class="faq-cat">Linux</span><span class="faq-question">How do I keep Xvfb warnings out of lease JSON?</span></span>
+            <svg class="faq-chevron" viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m4 6 4 4 4-4" /></svg>
+          </summary>
+          <div class="faq-body"><div class="faq-body-inner"><div class="faq-answer">Use <code translate="no">--lease-file ./lease.json</code> or <code translate="no">--lease-fd &lt;n&gt;</code> instead of parsing <code translate="no">stderr</code>. Startup stderr from Xvfb is also buffered cleanly.</div></div></div>
         </details>
         <details class="faq-item" data-category="windows">
-          <summary><span><span class="faq-cat">Windows</span>Why is Windows marked Experimental (x64 BYO-display)?</span></summary>
-          <div class="faq-answer">Windows has no built-in zero-privilege equivalent to <code>Xvfb</code>. On x64, pair AgentScreen with a user-installed Virtual Display Driver (MIT). On Windows 11 24H2/25H2 ARM64, strict KMCI/WHQL signing blocks SignPath-only IddCx drivers, and current GDI <code>BitBlt</code> returns black 4K frames — DXGI Desktop Duplication + WGC capture is planned next.</div>
+          <summary>
+            <span class="faq-summary-main"><span class="faq-cat">Windows</span><span class="faq-question">Why is Windows marked Experimental (x64 BYO-display)?</span></span>
+            <svg class="faq-chevron" viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m4 6 4 4 4-4" /></svg>
+          </summary>
+          <div class="faq-body"><div class="faq-body-inner"><div class="faq-answer">Windows has no built-in zero-privilege equivalent to <code translate="no">Xvfb</code>. On x64, pair AgentScreen with a user-installed Virtual Display Driver (MIT). On Windows 11 24H2/25H2 ARM64, strict KMCI/WHQL signing blocks SignPath-only IddCx drivers, and current GDI <code translate="no">BitBlt</code> returns black 4K frames — DXGI Desktop Duplication + WGC capture is planned next.</div></div></div>
         </details>
         <details class="faq-item" data-category="mcp">
-          <summary><span><span class="faq-cat">MCP</span>Why won't <code>--load-extension</code> work in branded Google Chrome 137+ / 142+?</span></summary>
-          <div class="faq-answer">Google removed <code>--load-extension</code> in branded Chrome 137 and removed the override flag in 142. Use Chrome for Testing / Chromium or load unpacked extensions over <code>--remote-debugging-pipe</code> (<code>Extensions.loadUnpacked</code>).</div>
+          <summary>
+            <span class="faq-summary-main"><span class="faq-cat">MCP</span><span class="faq-question">Why won't <code translate="no">--load-extension</code> work in branded Google Chrome 137+ / 142+?</span></span>
+            <svg class="faq-chevron" viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m4 6 4 4 4-4" /></svg>
+          </summary>
+          <div class="faq-body"><div class="faq-body-inner"><div class="faq-answer">Google removed <code translate="no">--load-extension</code> in branded Chrome 137 and removed the override flag in 142. Use Chrome for Testing / Chromium or load unpacked extensions over <code translate="no">--remote-debugging-pipe</code> (<code translate="no">Extensions.loadUnpacked</code>).</div></div></div>
         </details>
         <details class="faq-item" data-category="mcp">
-          <summary><span><span class="faq-cat">MCP</span>Why does <code>agentscreen_capture</code> return a file path instead of inline base64?</span></summary>
-          <div class="faq-answer">Disk-first replies return under 1 KB JSON containing <code>path</code>, <code>sha256</code>, <code>bytes</code>, dimensions, backend, and <code>nonUniformPixels</code> — preventing large PNGs from bloating agent context windows.</div>
+          <summary>
+            <span class="faq-summary-main"><span class="faq-cat">MCP</span><span class="faq-question">Why does <code translate="no">agentscreen_capture</code> return a file path instead of inline base64?</span></span>
+            <svg class="faq-chevron" viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m4 6 4 4 4-4" /></svg>
+          </summary>
+          <div class="faq-body"><div class="faq-body-inner"><div class="faq-answer">Disk-first replies return under 1&nbsp;KB JSON containing <code translate="no">path</code>, <code translate="no">sha256</code>, <code translate="no">bytes</code>, dimensions, backend, and <code translate="no">nonUniformPixels</code> — preventing large PNGs from bloating agent context windows.</div></div></div>
         </details>
         <details class="faq-item" data-category="mcp">
-          <summary><span><span class="faq-cat">MCP</span>How do I install the MCP server in Claude Code, Codex, Cursor, or Antigravity?</span></summary>
-          <div class="faq-answer">Preview first with <code>--dry-run</code>, then apply atomically (existing MCP servers are preserved):<pre>agentscreen mcp install --client claude-code,codex,cursor,antigravity --dry-run
-agentscreen mcp install --client claude-code,codex,cursor,antigravity</pre></div>
+          <summary>
+            <span class="faq-summary-main"><span class="faq-cat">MCP</span><span class="faq-question">How do I install the MCP server in Claude Code, Codex, Cursor, or Antigravity?</span></span>
+            <svg class="faq-chevron" viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m4 6 4 4 4-4" /></svg>
+          </summary>
+          <div class="faq-body"><div class="faq-body-inner"><div class="faq-answer">Preview first with <code translate="no">--dry-run</code>, then apply atomically (existing MCP servers are preserved):<pre translate="no">agentscreen mcp install --client claude-code,codex,cursor,antigravity --dry-run
+agentscreen mcp install --client claude-code,codex,cursor,antigravity</pre></div></div></div>
         </details>
       </div>
-      <div class="faq-empty" data-faq-empty hidden>No questions match your search. Try clearing the filter or <a href="https://github.com/Bistutu/AgentScreen/issues" style="color:var(--mint);">ask on GitHub Issues</a>.</div>
+
+      <div class="faq-empty" data-faq-empty hidden>
+        <p>No questions match your search. Try clearing the filter or <a class="text-accent" href="https://github.com/Bistutu/AgentScreen/issues">ask on GitHub Issues</a>.</p>
+        <button class="btn btn-secondary btn-sm" type="button" data-faq-reset>Reset filters</button>
+      </div>
     </div>
   </main>
 
@@ -130,7 +231,7 @@ agentscreen mcp install --client claude-code,codex,cursor,antigravity</pre></div
         <a href="./">Home</a>
         <a href="https://github.com/Bistutu/AgentScreen/issues">Ask a Question</a>
         <a href="https://github.com/Bistutu/AgentScreen">GitHub</a>
-        <a href="./zh/faq.html">简体中文</a>
+        <a href="./zh/faq.html" lang="zh-Hans">简体中文</a>
       </div>
     </div>
   </footer>

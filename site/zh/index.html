@@ -3,16 +3,23 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <meta name="theme-color" content="#090d11" />
   <title>AgentScreen — 面向 QA 与 AI Agent 的不抢焦点虚拟显示器与证据底座</title>
   <meta name="description" content="开源虚拟显示器工具：面向 Playwright、浏览器扩展、原生桌面应用与 AI Agent。Linux 纯 Go MIT-SHM 抓帧（无需 ImageMagick），macOS CGVirtualDisplay，双协议 MCP，Apache-2.0。" />
   <link rel="icon" href="../assets/mark.svg" type="image/svg+xml" />
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&display=swap" media="print" onload="this.media='all'" />
+  <noscript><link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&display=swap" /></noscript>
   <link rel="stylesheet" href="../styles.css" />
 </head>
 <body>
+  <a class="skip-link" href="#main">跳到正文</a>
+
   <header class="site-header">
     <div class="wrap nav">
-      <a class="brand" href="./">
-        <img src="../assets/mark.svg" alt="" width="28" height="28" />
+      <a class="brand" href="./" translate="no">
+        <img src="../assets/mark.svg" alt="" width="28" height="28" fetchpriority="high" />
         <span>AgentScreen</span>
       </a>
       <nav class="nav-links" aria-label="主导航">
@@ -22,25 +29,48 @@
         <a href="./faq.html">问答 FAQ</a>
       </nav>
       <div class="nav-actions">
-        <a class="lang-switch" href="../">English</a>
-        <a class="btn btn-secondary" style="height:34px;padding:0 12px;font-size:13px;" href="https://github.com/Bistutu/AgentScreen">GitHub</a>
+        <a class="lang-switch" href="../" lang="en">English</a>
+        <a class="btn btn-secondary btn-sm btn-has-icon" href="https://github.com/Bistutu/AgentScreen" aria-label="GitHub">
+          <svg viewBox="0 0 16 16" width="15" height="15" fill="currentColor" aria-hidden="true">
+            <path d="M8 .5a7.5 7.5 0 0 0-2.37 14.62c.38.07.52-.16.52-.36v-1.28c-2.1.46-2.54-1.01-2.54-1.01-.34-.88-.84-1.11-.84-1.11-.69-.47.05-.46.05-.46.76.05 1.16.78 1.16.78.68 1.16 1.78.82 2.21.63.07-.49.26-.82.48-1.01-1.68-.19-3.44-.84-3.44-3.74 0-.83.3-1.5.78-2.03-.08-.19-.34-.96.07-2 0 0 .64-.2 2.09.78a7.2 7.2 0 0 1 3.8 0c1.45-.98 2.09-.78 2.09-.78.41 1.04.15 1.81.07 2 .49.53.78 1.2.78 2.03 0 2.91-1.77 3.55-3.45 3.73.27.23.51.69.51 1.39v2.06c0 .2.14.44.52.36A7.5 7.5 0 0 0 8 .5Z" />
+          </svg>
+          <span class="nav-github-label">GitHub</span>
+        </a>
+        <button class="nav-toggle" type="button" aria-expanded="false" aria-controls="mobile-nav" aria-label="打开导航菜单" data-nav-toggle data-open-label="打开导航菜单" data-close-label="关闭导航菜单">
+          <span class="nav-toggle-icons" aria-hidden="true">
+            <svg class="nav-toggle-icon" data-icon="menu" viewBox="0 0 18 18" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round">
+              <path d="M3 5h12M3 9h12M3 13h12" />
+            </svg>
+            <svg class="nav-toggle-icon" data-icon="close" viewBox="0 0 18 18" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round">
+              <path d="M4.5 4.5 13.5 13.5M13.5 4.5 4.5 13.5" />
+            </svg>
+          </span>
+        </button>
       </div>
     </div>
+    <nav class="mobile-nav" id="mobile-nav" aria-label="移动端导航" hidden>
+      <div class="wrap mobile-nav-inner">
+        <a href="#quickstart">快速开始</a>
+        <a href="#benchmarks">实测基准</a>
+        <a href="#platforms">平台矩阵</a>
+        <a href="./faq.html">问答 FAQ</a>
+      </div>
+    </nav>
   </header>
 
-  <main>
+  <main id="main">
     <section class="hero">
       <div class="wrap hero-grid">
-        <div>
-          <h1>给自动化一块独立屏幕，别打扰你的主桌面。</h1>
+        <div class="hero-copy">
+          <h1><span class="zh-clause">给自动化一块独立屏幕，</span><span class="zh-clause">别打扰你的主桌面。</span></h1>
           <p class="lead">AgentScreen 为 Playwright、MV3 浏览器扩展、原生桌面应用和 AI 编程 Agent 提供瞬态、不抢焦点的虚拟显示器与可核验 SHA-256 证据清单——无需启动几个 GB 的虚拟机。</p>
           <div class="hero-cta">
             <a class="btn btn-primary" href="#quickstart">快速开始</a>
             <a class="btn btn-secondary" href="./faq.html">查看问答 / FAQ</a>
           </div>
           <div class="hero-meta">
-            <span>Apache-2.0</span>
-            <span>Linux 静态二进制 ~3.4 MB</span>
+            <span translate="no">Apache-2.0</span>
+            <span>Linux 静态二进制 ~3.4&nbsp;MB</span>
             <span>MCP 2026-07-28 + 兼容旧版</span>
           </div>
         </div>
@@ -48,38 +78,54 @@
         <figure class="stage-card" aria-label="独立虚拟显示器拓扑示意图">
           <div class="stage-header">
             <span>显示拓扑</span>
-            <span style="color:#94f0c2;">主屏焦点不受影响</span>
+            <span class="stage-status"><span class="status-dot is-live" aria-hidden="true"></span>主屏焦点不受影响</span>
           </div>
-          <svg class="stage-svg" viewBox="0 0 460 270" role="img" aria-label="主屏幕保持正常编辑工作，AgentScreen 在独立虚拟屏幕运行有头浏览器或原生应用">
-            <rect x="14" y="22" width="206" height="148" rx="10" fill="#0d1419" stroke="#2c3e49" stroke-width="1.5"/>
-            <rect x="14" y="22" width="206" height="24" rx="10" fill="#17222b"/>
-            <rect x="14" y="36" width="206" height="10" fill="#17222b"/>
-            <circle cx="30" cy="34" r="3.5" fill="#3a4f5c"/>
-            <circle cx="42" cy="34" r="3.5" fill="#3a4f5c"/>
-            <circle cx="54" cy="34" r="3.5" fill="#3a4f5c"/>
-            <text x="117" y="38" fill="#98afb6" font-family="PingFang SC, sans-serif" font-size="10" text-anchor="middle">你的主屏幕</text>
-            <rect x="28" y="62" width="118" height="10" rx="3" fill="#22323d"/>
-            <rect x="28" y="80" width="160" height="8" rx="3" fill="#1a2730"/>
-            <rect x="28" y="96" width="142" height="8" rx="3" fill="#1a2730"/>
-            <rect x="28" y="122" width="90" height="26" rx="5" fill="#18242d" stroke="#2c3e49"/>
-            <text x="73" y="139" fill="#cbdbe0" font-family="PingFang SC, sans-serif" font-size="10" text-anchor="middle">编辑器 / 会议</text>
+          <svg class="stage-svg" viewBox="0 0 460 272" width="460" height="272" role="img" aria-label="主屏幕保持正常编辑工作，AgentScreen 在独立虚拟屏幕运行有头浏览器或原生应用">
+            <!-- 宿主机主屏幕 -->
+            <rect x="10" y="16" width="202" height="158" rx="9" fill="#0d1218" stroke="rgba(235,245,248,0.14)" stroke-width="1.2" />
+            <path d="M19 16h184a9 9 0 0 1 9 9v17H10V25a9 9 0 0 1 9-9Z" fill="#18202a" />
+            <line x1="10" y1="42" x2="212" y2="42" stroke="rgba(235,245,248,0.08)" stroke-width="1" />
+            <circle cx="24" cy="29" r="3" fill="#394854" />
+            <circle cx="34" cy="29" r="3" fill="#394854" />
+            <circle cx="44" cy="29" r="3" fill="#394854" />
+            <text x="122" y="32.5" fill="#96acb4" class="svg-sans" font-size="9.5" text-anchor="middle">你的主屏幕</text>
+            <line x1="56" y1="42" x2="56" y2="174" stroke="rgba(235,245,248,0.06)" stroke-width="1" />
+            <rect x="20" y="55" width="26" height="5" rx="2" fill="#1f2935" />
+            <rect x="20" y="67" width="22" height="5" rx="2" fill="#18202a" />
+            <rect x="20" y="79" width="25" height="5" rx="2" fill="#18202a" />
+            <rect x="68" y="55" width="84" height="6" rx="2.5" fill="#273542" />
+            <rect x="68" y="69" width="126" height="5.5" rx="2.5" fill="#1b252f" />
+            <rect x="68" y="82" width="108" height="5.5" rx="2.5" fill="#1b252f" />
+            <rect x="68" y="95" width="118" height="5.5" rx="2.5" fill="#1b252f" />
+            <rect x="68" y="114" width="130" height="46" rx="6" fill="#121820" stroke="rgba(235,245,248,0.14)" stroke-width="1" />
+            <text x="80" y="133" fill="#edf4f5" class="svg-sans" font-size="10">编辑器 / 会议</text>
+            <text x="80" y="149" fill="#768d97" class="svg-sans" font-size="8.5">当前焦点 · 零打扰</text>
 
-            <path d="M228 96 L246 96" stroke="#324653" stroke-width="1.5" stroke-dasharray="3 3"/>
+            <!-- 焦点隔离分界线 -->
+            <line x1="230" y1="18" x2="230" y2="202" stroke="rgba(235,245,248,0.15)" stroke-width="1" stroke-dasharray="3 4" />
+            <circle cx="230" cy="108" r="10" fill="#121820" stroke="rgba(235,245,248,0.20)" stroke-width="1" />
+            <line x1="227.5" y1="103.5" x2="227.5" y2="112.5" stroke="#96acb4" stroke-width="1.3" stroke-linecap="round" />
+            <line x1="232.5" y1="103.5" x2="232.5" y2="112.5" stroke="#8cecc0" stroke-width="1.3" stroke-linecap="round" />
 
-            <rect x="252" y="54" width="194" height="148" rx="10" fill="#0d1715" stroke="#94f0c2" stroke-opacity="0.7" stroke-width="1.5"/>
-            <rect x="252" y="54" width="194" height="24" rx="10" fill="#132520"/>
-            <rect x="252" y="68" width="194" height="10" fill="#132520"/>
-            <circle cx="268" cy="66" r="3.5" fill="#94f0c2"/>
-            <text x="355" y="70" fill="#94f0c2" font-family="PingFang SC, sans-serif" font-size="10" text-anchor="middle">独立虚拟屏幕</text>
-            <rect x="266" y="92" width="166" height="62" rx="6" fill="#0b1116" stroke="#264037"/>
-            <text x="278" y="114" fill="#edf4f4" font-family="PingFang SC, sans-serif" font-size="10.5">有头 Chromium / 原生应用</text>
-            <text x="278" y="131" fill="#98afb6" font-family="JetBrains Mono, monospace" font-size="9.5">1920x1080 · TTL 900s</text>
-            <rect x="278" y="140" width="84" height="6" rx="3" fill="#94f0c2" fill-opacity="0.78"/>
-            <text x="349" y="182" fill="#98afb6" font-family="JetBrains Mono, monospace" font-size="9.5" text-anchor="middle">MIT-SHM 0600 · SCK</text>
+            <!-- 独立虚拟屏幕 -->
+            <rect x="248" y="38" width="202" height="164" rx="9" fill="#0c1614" stroke="rgba(140,236,192,0.42)" stroke-width="1.2" />
+            <path d="M257 38h184a9 9 0 0 1 9 9v17H248V47a9 9 0 0 1 9-9Z" fill="#11221d" />
+            <line x1="258" y1="39.2" x2="440" y2="39.2" stroke="rgba(140,236,192,0.28)" stroke-width="1" />
+            <line x1="248" y1="64" x2="450" y2="64" stroke="rgba(140,236,192,0.16)" stroke-width="1" />
+            <circle cx="263" cy="51" r="3.2" fill="#8cecc0" />
+            <text x="354" y="54.5" fill="#8cecc0" class="svg-sans" font-size="9.5" text-anchor="middle">独立虚拟屏幕</text>
+            <rect x="260" y="76" width="178" height="78" rx="6" fill="#090d11" stroke="rgba(140,236,192,0.22)" stroke-width="1" />
+            <text x="272" y="98" fill="#edf4f5" class="svg-sans" font-size="10.2">有头 Chromium / 原生应用</text>
+            <text x="272" y="115" fill="#96acb4" class="svg-mono" font-size="9">1920×1080 · TTL 900s</text>
+            <rect x="272" y="130" width="154" height="6" rx="3" fill="#121820" stroke="rgba(235,245,248,0.08)" stroke-width="1" />
+            <rect x="272" y="130" width="96" height="6" rx="3" fill="#8cecc0" fill-opacity="0.86" />
+            <text x="349" y="182" fill="#96acb4" class="svg-mono" font-size="9.2" text-anchor="middle">MIT-SHM 0600 · SCK</text>
 
-            <rect x="14" y="218" width="432" height="36" rx="8" fill="#10181f" stroke="#23323c"/>
-            <text x="28" y="240" fill="#98afb6" font-family="PingFang SC, sans-serif" font-size="10.5">证据清单：</text>
-            <text x="96" y="240" fill="#edf4f4" font-family="JetBrains Mono, monospace" font-size="10.5">frame.png  ·  sha256  ·  nonUniformPixels: true</text>
+            <!-- 底部证据清单条 -->
+            <rect x="10" y="218" width="440" height="40" rx="8" fill="#0d1218" stroke="rgba(235,245,248,0.11)" stroke-width="1" />
+            <circle cx="25" cy="238" r="3" fill="#8cecc0" />
+            <text x="37" y="241.5" fill="#96acb4" class="svg-sans" font-size="10">证据清单</text>
+            <text x="90" y="241.5" fill="#edf4f5" class="svg-mono" font-size="10">frame.png · sha256 · nonUniformPixels: true</text>
           </svg>
         </figure>
       </div>
@@ -89,21 +135,40 @@
       <div class="wrap">
         <div class="section-head">
           <h2>为脚本、CI 与 Coding Agent 而生</h2>
-          <p>组合 <code>playwright-cli</code>、CDP、<code>chrome-devtools-mcp</code>、<code>cua-driver</code> 或 <code>agent-desktop</code> 使用。支持方向键切换标签。</p>
+          <p>组合 <code translate="no">playwright-cli</code>、CDP、<code translate="no">chrome-devtools-mcp</code>、<code translate="no">cua-driver</code> 或 <code translate="no">agent-desktop</code> 使用。支持方向键切换标签。</p>
         </div>
 
         <div class="console" data-tabs>
           <div class="console-bar">
-            <div class="tablist" role="tablist" aria-label="AgentScreen 命令示例">
-              <button class="tab" role="tab" aria-selected="true" data-target="linux">Linux 运行</button>
-              <button class="tab" role="tab" aria-selected="false" data-target="macos">macOS 创建</button>
-              <button class="tab" role="tab" aria-selected="false" data-target="capture">截图 JSON</button>
-              <button class="tab" role="tab" aria-selected="false" data-target="mcp">MCP 安装</button>
-              <button class="tab" role="tab" aria-selected="false" data-target="doctor">环境探测</button>
+            <div class="tablist-wrap" data-tablist-wrap>
+              <div class="tablist" role="tablist" aria-label="AgentScreen 命令示例">
+                <span class="tab-indicator" aria-hidden="true" data-tab-indicator></span>
+                <button class="tab" type="button" role="tab" id="tab-linux" aria-selected="true" aria-controls="console-panel" tabindex="0" data-target="linux">Linux 运行</button>
+                <button class="tab" type="button" role="tab" id="tab-macos" aria-selected="false" aria-controls="console-panel" tabindex="-1" data-target="macos">macOS 创建</button>
+                <button class="tab" type="button" role="tab" id="tab-capture" aria-selected="false" aria-controls="console-panel" tabindex="-1" data-target="capture">截图 JSON</button>
+                <button class="tab" type="button" role="tab" id="tab-mcp" aria-selected="false" aria-controls="console-panel" tabindex="-1" data-target="mcp">MCP 安装</button>
+                <button class="tab" type="button" role="tab" id="tab-doctor" aria-selected="false" aria-controls="console-panel" tabindex="-1" data-target="doctor">环境探测</button>
+              </div>
             </div>
-            <button class="copy-btn" type="button" data-copy data-copied-label="已复制">复制</button>
+            <div class="console-actions">
+              <button class="copy-btn" type="button" data-copy data-copied-label="已复制" data-copied-announce="命令已复制到剪贴板" data-failed-label="复制失败">
+                <span class="copy-icon-stack" aria-hidden="true">
+                  <svg class="copy-icon" data-icon="copy" data-state="visible" viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+                    <rect x="5.5" y="5.5" width="8" height="8" rx="1.5" />
+                    <path d="M10.5 5.5V3.5a1.5 1.5 0 0 0-1.5-1.5H3.5A1.5 1.5 0 0 0 2 3.5V9a1.5 1.5 0 0 0 1.5 1.5h2" />
+                  </svg>
+                  <svg class="copy-icon" data-icon="check" data-state="hidden" viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+                    <path d="M3.25 8.5 6.5 11.75 12.75 4.75" />
+                  </svg>
+                </span>
+                <span data-copy-label>复制</span>
+              </button>
+              <span class="sr-only" role="status" aria-live="polite" data-copy-status></span>
+            </div>
           </div>
-          <pre class="console-body"><code data-command-output></code></pre>
+          <pre class="console-body" id="console-panel" role="tabpanel" tabindex="0" aria-labelledby="tab-linux" translate="no"><code data-command-output># 无需 ImageMagick，仅需 Xvfb
+agentscreen run --size 1920x1080 --ttl 900 --lease-file ./lease.json -- \
+  chromium --ozone-platform=x11 --user-data-dir=/tmp/qa-profile</code></pre>
           <template data-panel="linux"># 无需 ImageMagick，仅需 Xvfb
 agentscreen run --size 1920x1080 --ttl 900 --lease-file ./lease.json -- \
   chromium --ozone-platform=x11 --user-data-dir=/tmp/qa-profile</template>
@@ -126,59 +191,68 @@ agentscreen doctor --json</template>
       <div class="wrap">
         <div class="section-head">
           <h2>Linux 抓帧实测基准</h2>
-          <p>用纯 Go <code>xgb</code> + <code>0600</code> SysV <code>MIT-SHM</code> 替换 ImageMagick <code>import</code>（Ubuntu 24.04 x86_64 5 次均值，3.4 MB 静态二进制，<code>SIGKILL</code> 后 0 个共享内存泄漏）。</p>
+          <p>用纯 Go <code translate="no">xgb</code> + <code translate="no">0600</code> SysV <code translate="no">MIT-SHM</code> 替换 ImageMagick <code translate="no">import</code>（Ubuntu 24.04 x86_64 5 次均值，3.4&nbsp;MB 静态二进制，<code translate="no">SIGKILL</code> 后 0 个共享内存泄漏）。</p>
         </div>
 
         <div class="bench-grid">
-          <div class="bench-card">
-            <h3>1280 × 720 (HD)</h3>
-            <div class="bar-row">
-              <div class="bar-meta"><span>常驻 MIT-SHM + PNG</span><strong>17.2 ms</strong></div>
-              <div class="bar-track"><div class="bar-fill fast" style="width:11.6%;"></div></div>
+          <div class="bench-card" data-res="720p">
+            <div class="bench-card-head">
+              <h3>1280 × 720 <span class="bench-res-tag">(HD)</span></h3>
+              <span class="bench-badge">快 8.6×</span>
             </div>
             <div class="bar-row">
-              <div class="bar-meta"><span>单次 CLI Go MIT-SHM</span><strong>49.5 ms</strong></div>
-              <div class="bar-track"><div class="bar-fill fast" style="width:33.4%;opacity:0.65;"></div></div>
+              <div class="bar-meta"><span>常驻 MIT-SHM + PNG</span><strong>17.2&nbsp;ms</strong></div>
+              <div class="bar-track"><div class="bar-fill is-warm"></div></div>
             </div>
             <div class="bar-row">
-              <div class="bar-meta"><span>ImageMagick import</span><strong>148.0 ms</strong></div>
-              <div class="bar-track"><div class="bar-fill" style="width:100%;"></div></div>
-            </div>
-          </div>
-
-          <div class="bench-card">
-            <h3>1920 × 1080 (FHD)</h3>
-            <div class="bar-row">
-              <div class="bar-meta"><span>常驻 MIT-SHM + PNG</span><strong>36.7 ms</strong></div>
-              <div class="bar-track"><div class="bar-fill fast" style="width:11.4%;"></div></div>
+              <div class="bar-meta"><span>单次 CLI Go MIT-SHM</span><strong>49.5&nbsp;ms</strong></div>
+              <div class="bar-track"><div class="bar-fill is-oneshot"></div></div>
             </div>
             <div class="bar-row">
-              <div class="bar-meta"><span>单次 CLI Go MIT-SHM</span><strong>91.2 ms</strong></div>
-              <div class="bar-track"><div class="bar-fill fast" style="width:28.2%;opacity:0.65;"></div></div>
-            </div>
-            <div class="bar-row">
-              <div class="bar-meta"><span>ImageMagick import</span><strong>323.2 ms</strong></div>
-              <div class="bar-track"><div class="bar-fill" style="width:100%;"></div></div>
+              <div class="bar-meta"><span>ImageMagick import</span><strong>148.0&nbsp;ms</strong></div>
+              <div class="bar-track"><div class="bar-fill is-baseline"></div></div>
             </div>
           </div>
 
-          <div class="bench-card">
-            <h3>3840 × 2160 (4K UHD)</h3>
-            <div class="bar-row">
-              <div class="bar-meta"><span>常驻 MIT-SHM + PNG</span><strong>143.0 ms</strong></div>
-              <div class="bar-track"><div class="bar-fill fast" style="width:11.5%;"></div></div>
+          <div class="bench-card" data-res="1080p">
+            <div class="bench-card-head">
+              <h3>1920 × 1080 <span class="bench-res-tag">(FHD)</span></h3>
+              <span class="bench-badge">快 8.8×</span>
             </div>
             <div class="bar-row">
-              <div class="bar-meta"><span>单次 CLI Go MIT-SHM</span><strong>357.6 ms</strong></div>
-              <div class="bar-track"><div class="bar-fill fast" style="width:28.9%;opacity:0.65;"></div></div>
+              <div class="bar-meta"><span>常驻 MIT-SHM + PNG</span><strong>36.7&nbsp;ms</strong></div>
+              <div class="bar-track"><div class="bar-fill is-warm"></div></div>
             </div>
             <div class="bar-row">
-              <div class="bar-meta"><span>ImageMagick import</span><strong>1,239.2 ms</strong></div>
-              <div class="bar-track"><div class="bar-fill" style="width:100%;"></div></div>
+              <div class="bar-meta"><span>单次 CLI Go MIT-SHM</span><strong>91.2&nbsp;ms</strong></div>
+              <div class="bar-track"><div class="bar-fill is-oneshot"></div></div>
+            </div>
+            <div class="bar-row">
+              <div class="bar-meta"><span>ImageMagick import</span><strong>323.2&nbsp;ms</strong></div>
+              <div class="bar-track"><div class="bar-fill is-baseline"></div></div>
+            </div>
+          </div>
+
+          <div class="bench-card" data-res="4k">
+            <div class="bench-card-head">
+              <h3>3840 × 2160 <span class="bench-res-tag">(4K UHD)</span></h3>
+              <span class="bench-badge">快 8.7×</span>
+            </div>
+            <div class="bar-row">
+              <div class="bar-meta"><span>常驻 MIT-SHM + PNG</span><strong>143.0&nbsp;ms</strong></div>
+              <div class="bar-track"><div class="bar-fill is-warm"></div></div>
+            </div>
+            <div class="bar-row">
+              <div class="bar-meta"><span>单次 CLI Go MIT-SHM</span><strong>357.6&nbsp;ms</strong></div>
+              <div class="bar-track"><div class="bar-fill is-oneshot"></div></div>
+            </div>
+            <div class="bar-row">
+              <div class="bar-meta"><span>ImageMagick import</span><strong>1,239.2&nbsp;ms</strong></div>
+              <div class="bar-track"><div class="bar-fill is-baseline"></div></div>
             </div>
           </div>
         </div>
-        <p class="bench-note">常驻原始像素抓取仅需 0.59 ms（720p）、1.39 ms（1080p）与 7.90 ms（4K），比 <code>xproto.GetImage</code> 快 11.6–29.3×，4K 峰值内存降低 42%（79.4 MB vs 135.8 MB）。</p>
+        <p class="bench-note">常驻原始像素抓取仅需 0.59&nbsp;ms（720p）、1.39&nbsp;ms（1080p）与 7.90&nbsp;ms（4K），比 <code translate="no">xproto.GetImage</code> 快 11.6–29.3×，4K 峰值内存降低 42%（79.4&nbsp;MB vs 135.8&nbsp;MB）。</p>
       </div>
     </section>
 
@@ -193,30 +267,45 @@ agentscreen doctor --json</template>
           <table>
             <thead>
               <tr>
-                <th>平台</th>
-                <th>后端实现</th>
-                <th>截图采集</th>
-                <th>当前状态</th>
+                <th scope="col">平台</th>
+                <th scope="col">后端实现</th>
+                <th scope="col">截图采集</th>
+                <th scope="col">当前状态</th>
               </tr>
             </thead>
             <tbody>
               <tr>
-                <td><strong>macOS 14+</strong></td>
-                <td><code>CGVirtualDisplay</code> + 本地服务 + SwiftUI 预览</td>
-                <td><code>ScreenCaptureKit</code></td>
-                <td><span class="status-tier1">主力支持</span><br />本地默认临时签名；正式发布规划接入 Developer ID 公证。</td>
+                <td data-label="平台"><strong>macOS 14+</strong></td>
+                <td data-label="后端实现"><div class="cell-val"><code translate="no">CGVirtualDisplay</code> + 本地服务 + SwiftUI 预览</div></td>
+                <td data-label="截图采集"><div class="cell-val"><code translate="no">ScreenCaptureKit</code></div></td>
+                <td data-label="当前状态">
+                  <div class="cell-val">
+                    <span class="status-pill status-tier1"><span class="status-dot" aria-hidden="true"></span>主力支持</span>
+                    <span class="status-detail">本地默认临时签名；正式发布规划接入 Developer ID 公证。</span>
+                  </div>
+                </td>
               </tr>
               <tr>
-                <td><strong>Linux (amd64 / arm64)</strong></td>
-                <td><code>Xvfb</code> + <code>PR_SET_CHILD_SUBREAPER</code> + <code>waitid</code></td>
-                <td>纯 Go <code>xgb</code> + <code>0600</code> <code>MIT-SHM</code></td>
-                <td><span class="status-tier1">主力支持</span><br />无需 ImageMagick，支持自动回退 <code>GetImage</code>。</td>
+                <td data-label="平台"><strong>Linux (amd64 / arm64)</strong></td>
+                <td data-label="后端实现"><div class="cell-val"><code translate="no">Xvfb</code> + <code translate="no">PR_SET_CHILD_SUBREAPER</code> + <code translate="no">waitid</code></div></td>
+                <td data-label="截图采集"><div class="cell-val">纯 Go <code translate="no">xgb</code> + <code translate="no">0600</code> <code translate="no">MIT-SHM</code></div></td>
+                <td data-label="当前状态">
+                  <div class="cell-val">
+                    <span class="status-pill status-tier1"><span class="status-dot" aria-hidden="true"></span>主力支持</span>
+                    <span class="status-detail">无需 ImageMagick，支持自动回退 <code translate="no">GetImage</code>。</span>
+                  </div>
+                </td>
               </tr>
               <tr>
-                <td><strong>Windows x64</strong></td>
-                <td>用户自备 Virtual Display Driver（非主屏）</td>
-                <td>GDI <code>BitBlt</code>（规划 DXGI/WGC）</td>
-                <td><span class="status-exp">实验性</span><br />ARM64 受 WHQL 签名与 GDI 黑帧限制。</td>
+                <td data-label="平台"><strong>Windows x64</strong></td>
+                <td data-label="后端实现"><div class="cell-val">用户自备 Virtual Display Driver（非主屏）</div></td>
+                <td data-label="截图采集"><div class="cell-val">GDI <code translate="no">BitBlt</code>（规划 DXGI/WGC）</div></td>
+                <td data-label="当前状态">
+                  <div class="cell-val">
+                    <span class="status-pill status-exp"><span class="status-dot" aria-hidden="true"></span>实验性</span>
+                    <span class="status-detail">ARM64 受 WHQL 签名与 GDI 黑帧限制。</span>
+                  </div>
+                </td>
               </tr>
             </tbody>
           </table>
@@ -227,16 +316,36 @@ agentscreen doctor --json</template>
     <section class="section">
       <div class="wrap three-col">
         <div class="feature">
+          <div class="feature-icon" aria-hidden="true">
+            <svg viewBox="0 0 20 20" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M10 2.5 4 5v4.5c0 3.7 2.55 6.85 6 8 3.45-1.15 6-4.3 6-8V5l-6-2.5Z" />
+              <path d="m7.5 10.2 1.75 1.75 3.5-3.7" />
+            </svg>
+          </div>
           <h3>可核验的证据清单</h3>
-          <p>原子写入 <code>agentscreen-manifest.json</code>（<code>agentscreen.evidence/v1</code>），记录 SHA-256、防符号链接逃逸，并标记 <code>nonUniformPixels</code> 拦截空白截图。</p>
+          <p>原子写入 <code translate="no">agentscreen-manifest.json</code>（<code translate="no">agentscreen.evidence/v1</code>），记录 SHA-256、防符号链接逃逸，并标记 <code translate="no">nonUniformPixels</code> 拦截空白截图。</p>
         </div>
         <div class="feature">
+          <div class="feature-icon" aria-hidden="true">
+            <svg viewBox="0 0 20 20" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+              <path d="m10 3 7 3.75-7 3.75-7-3.75L10 3Z" />
+              <path d="m3 10.25 7 3.75 7-3.75" />
+              <path d="m3 13.75 7 3.75 7-3.75" />
+            </svg>
+          </div>
           <h3>精简 MCP 与嵌入式技能</h3>
-          <p>仅 10 个扁平工具、双协议协商（<code>2026-07-28</code> + 兼容旧版）、落盘优先省 token、内嵌 <code>SKILL.md</code> 与 12 客户端 <code>mcp install</code>。</p>
+          <p>仅 10 个扁平工具、双协议协商（<code translate="no">2026-07-28</code> + 兼容旧版）、落盘优先省 token、内嵌 <code translate="no">SKILL.md</code> 与 12 客户端 <code translate="no">mcp install</code>。</p>
         </div>
         <div class="feature">
+          <div class="feature-icon" aria-hidden="true">
+            <svg viewBox="0 0 20 20" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+              <rect x="4" y="9" width="12" height="8.5" rx="2" />
+              <path d="M6.75 9V6.5a3.25 3.25 0 0 1 6.5 0V9" />
+              <path d="M10 12.25v2" />
+            </svg>
+          </div>
           <h3>透明的安全边界</h3>
-          <p>虚拟屏<strong>不是</strong>安全沙箱。坚持用户私有 <code>0700</code>/<code>0600</code> 目录、<code>0600</code> SHM 即刻 <code>IPC_RMID</code> 与显式 <code>input_lease</code> 授权。</p>
+          <p>虚拟屏<strong>不是</strong>安全沙箱。坚持用户私有 <code translate="no">0700</code>/<code translate="no">0600</code> 目录、<code translate="no">0600</code> SHM 即刻 <code translate="no">IPC_RMID</code> 与显式 <code translate="no">input_lease</code> 授权。</p>
         </div>
       </div>
     </section>
@@ -249,34 +358,61 @@ agentscreen doctor --json</template>
         </div>
         <div class="faq-list">
           <details class="faq-item">
-            <summary>什么时候需要 AgentScreen，而不是无头 Playwright？</summary>
-            <div class="faq-answer">测试 Chrome/MV3 扩展 UI（popup、sidePanel）、Electron/Tauri/原生桌面应用、真实宿主机 GPU/ColorSync/音频，或人机并行且不能抢焦点时。普通 DOM 测试继续用 <code>playwright-cli</code> 或 headless Chromium 即可。</div>
+            <summary>
+              <span class="faq-question">什么时候需要 AgentScreen，而不是无头 Playwright？</span>
+              <svg class="faq-chevron" viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="m4 6 4 4 4-4" />
+              </svg>
+            </summary>
+            <div class="faq-body">
+              <div class="faq-body-inner">
+                <div class="faq-answer">测试 Chrome/MV3 扩展 UI（popup、sidePanel）、Electron/Tauri/原生桌面应用、真实宿主机 GPU/ColorSync/音频，或人机并行且不能抢焦点时。普通 DOM 测试继续用 <code translate="no">playwright-cli</code> 或 headless Chromium 即可。</div>
+              </div>
+            </div>
           </details>
           <details class="faq-item">
-            <summary>虚拟显示器是安全沙箱吗？</summary>
-            <div class="faq-answer">不是。进程仍以当前系统用户运行，共享文件系统、SSH 密钥、钥匙串与剪贴板。运行不可信代码请用 Docker 或虚拟机。</div>
+            <summary>
+              <span class="faq-question">虚拟显示器是安全沙箱吗？</span>
+              <svg class="faq-chevron" viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="m4 6 4 4 4-4" />
+              </svg>
+            </summary>
+            <div class="faq-body">
+              <div class="faq-body-inner">
+                <div class="faq-answer">不是。进程仍以当前系统用户运行，共享文件系统、SSH 密钥、钥匙串与剪贴板。运行不可信代码请用 Docker 或虚拟机。</div>
+              </div>
+            </div>
           </details>
           <details class="faq-item">
-            <summary>Linux 上还需要安装 ImageMagick 吗？</summary>
-            <div class="faq-answer">不需要。抓帧已切换为纯 Go <code>jezek/xgb</code> + <code>gen2brain/shm</code>（<code>0600</code> 权限 + 即刻 <code>IPC_RMID</code>），仅需安装 <code>Xvfb</code>。</div>
+            <summary>
+              <span class="faq-question">Linux 上还需要安装 ImageMagick 吗？</span>
+              <svg class="faq-chevron" viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="m4 6 4 4 4-4" />
+              </svg>
+            </summary>
+            <div class="faq-body">
+              <div class="faq-body-inner">
+                <div class="faq-answer">不需要。抓帧已切换为纯 Go <code translate="no">jezek/xgb</code> + <code translate="no">gen2brain/shm</code>（<code translate="no">0600</code> 权限 + 即刻 <code translate="no">IPC_RMID</code>），仅需安装 <code translate="no">Xvfb</code>。</div>
+              </div>
+            </div>
           </details>
         </div>
-        <p style="margin-top:20px;">
+        <div class="faq-more">
           <a class="btn btn-secondary" href="./faq.html">查看完整可搜索问答 / FAQ →</a>
-        </p>
+        </div>
       </div>
     </section>
   </main>
 
   <footer class="site-footer">
     <div class="wrap footer-row">
-      <span>AgentScreen · Apache License 2.0 · 由 <a href="https://github.com/Bistutu" style="color:var(--text);">Bistutu</a> 开源维护</span>
+      <span>AgentScreen · Apache License 2.0 · 由 <a class="footer-author" href="https://github.com/Bistutu">Bistutu</a> 开源维护</span>
       <div class="footer-links">
         <a href="./faq.html">问答 FAQ</a>
         <a href="https://github.com/Bistutu/AgentScreen/blob/main/docs/zh-CN/architecture.md">架构契约</a>
         <a href="https://github.com/Bistutu/AgentScreen/blob/main/SECURITY.md">安全说明</a>
         <a href="https://github.com/Bistutu/AgentScreen">GitHub</a>
-        <a href="../">English</a>
+        <a href="../" lang="en">English</a>
       </div>
     </div>
   </footer>
