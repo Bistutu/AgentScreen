@@ -11,6 +11,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"time"
@@ -427,7 +428,7 @@ func OpenJournal(evidenceDir, sessionID, platform, backend string) (*Journal, er
 		_ = f.Close()
 		return nil, fmt.Errorf("evidence journal %q must be a regular file", path)
 	}
-	if info.Mode().Perm() != 0o600 {
+	if runtime.GOOS != "windows" && info.Mode().Perm() != 0o600 {
 		if err := f.Chmod(0o600); err != nil {
 			_ = f.Close()
 			return nil, err

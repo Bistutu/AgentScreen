@@ -369,14 +369,17 @@ func TestCoalesceRects(t *testing.T) {
 
 	// Pathological > maxRects collapses to single bounding box.
 	var many []image.Rectangle
-	for i := 0; i < 25; i++ {
-		x := i * 70
-		y := (i % 5) * 200
-		many = append(many, image.Rect(x, y, x+10, y+10))
+	for row := 0; row < 5; row++ {
+		for col := 0; col < 5; col++ {
+			x := col * 380
+			y := row * 210
+			many = append(many, image.Rect(x, y, x+50, y+50))
+		}
 	}
 	collapsed := coalesceRects(many, bounds, 16)
-	if len(collapsed) != 1 {
-		t.Fatalf("expected collapse to 1 bbox, got %d: %v", len(collapsed), collapsed)
+	want := image.Rect(0, 0, 4*380+50, 4*210+50)
+	if len(collapsed) != 1 || collapsed[0] != want {
+		t.Fatalf("expected collapse to 1 bbox %v, got %d: %v", want, len(collapsed), collapsed)
 	}
 }
 

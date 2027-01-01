@@ -256,16 +256,17 @@ jobs:
           AGENTSCREEN_EXPECTED_GOARCH: ${{ matrix.arch }}
           AGENTSCREEN_BACKEND: mock
           AGENTSCREEN_ALLOW_REAL_DISPLAY: '0'
+          CGO_ENABLED: '0'
         run: |
           if ((go env GOOS) -ne 'windows' -or (go env GOARCH) -ne $env:AGENTSCREEN_EXPECTED_GOARCH) {
             throw 'Go is targeting a different OS or architecture.'
           }
           $null = New-Item -ItemType Directory -Force qa
-          CGO_ENABLED=0 go vet ./cmd/... ./internal/... 2>&1 | Tee-Object -FilePath qa/go-vet.log
+          go vet ./cmd/... ./internal/... 2>&1 | Tee-Object -FilePath qa/go-vet.log
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           go test -v ./internal/buildinfo ./internal/geometry ./internal/protocol ./internal/safety ./internal/displaycore ./internal/evidence ./internal/mcp ./internal/mockengine ./internal/stream ./internal/service ./internal/cli ./internal/winmonitor ./cmd/agentscreen ./cmd/pngcheck 2>&1 | Tee-Object -FilePath qa/go-test.log
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          CGO_ENABLED=0 go build -trimpath -o qa/agentscreen.exe ./cmd/agentscreen
+          go build -trimpath -o qa/agentscreen.exe ./cmd/agentscreen
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Verify the CLI, version, and desktop inventory when available
         shell: pwsh
@@ -309,12 +310,13 @@ jobs:
         shell: pwsh
         env:
           AGENTSCREEN_EXPECTED_GOARCH: ${{ matrix.arch }}
+          CGO_ENABLED: '0'
         run: |
           if ((go env GOOS) -ne 'windows' -or (go env GOARCH) -ne $env:AGENTSCREEN_EXPECTED_GOARCH) {
             throw 'Go is targeting a different OS or architecture.'
           }
           $null = New-Item -ItemType Directory -Force qa
-          CGO_ENABLED=0 go build -trimpath -o qa/agentscreen.exe ./cmd/agentscreen
+          go build -trimpath -o qa/agentscreen.exe ./cmd/agentscreen
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Verify the isolated output and capture
         shell: pwsh
@@ -345,11 +347,13 @@ jobs:
           cache-dependency-path: go.sum
       - name: Build and test the preconfigured virtual output
         shell: pwsh
+        env:
+          CGO_ENABLED: '0'
         run: |
           $qa = Join-Path $env:RUNNER_TEMP ('agentscreen-qa-' + $env:GITHUB_RUN_ID + '-' + $env:GITHUB_RUN_ATTEMPT)
           $null = New-Item -ItemType Directory -Force $qa
           "AGENTSCREEN_QA_DIRECTORY=$qa" >> $env:GITHUB_ENV
-          CGO_ENABLED=0 go build -trimpath -o "$qa/agentscreen.exe" ./cmd/agentscreen
+          go build -trimpath -o "$qa/agentscreen.exe" ./cmd/agentscreen
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           & ./scripts/verify-windows.ps1 -AgentScreen "$qa/agentscreen.exe" -UseSingleVirtualDisplay -Output "$qa/display.png" |
             Tee-Object -FilePath "$qa/virtual-display.json"

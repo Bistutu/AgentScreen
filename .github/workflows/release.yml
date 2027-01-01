@@ -176,6 +176,7 @@ jobs:
         env:
           AGENTSCREEN_EXPECTED_GOARCH: ${{ matrix.arch }}
           RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
+          CGO_ENABLED: '0'
         run: |
           if ((go env GOOS) -ne 'windows' -or (go env GOARCH) -ne $env:AGENTSCREEN_EXPECTED_GOARCH) {
             throw 'Go is targeting a different OS or architecture.'
@@ -186,9 +187,9 @@ jobs:
           if (-not $commit) { $commit = 'dev' }
           $buildDate = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')
           $ldflags = "-s -w -X github.com/Bistutu/AgentScreen/internal/buildinfo.Version=$($env:RELEASE_VERSION) -X github.com/Bistutu/AgentScreen/internal/buildinfo.Commit=$commit -X github.com/Bistutu/AgentScreen/internal/buildinfo.BuildDate=$buildDate"
-          CGO_ENABLED=0 go vet ./cmd/... ./internal/...
+          go vet ./cmd/... ./internal/...
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          CGO_ENABLED=0 go build -trimpath -ldflags="$ldflags" -o "$stage/agentscreen.exe" ./cmd/agentscreen
+          go build -trimpath -ldflags="$ldflags" -o "$stage/agentscreen.exe" ./cmd/agentscreen
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $out = & "./$stage/agentscreen.exe" --version
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

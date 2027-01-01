@@ -70,28 +70,33 @@ func TestWindowsDoctorJSONAndFailure(t *testing.T) {
 }
 
 func TestWindowsScreenshotIncompleteRequestJSON(t *testing.T) {
-	r, w, err := os.Pipe()
-	if err != nil {
-		t.Fatal(err)
-	}
-	orig := os.Stdout
-	os.Stdout = w
-	code := run([]string{"screenshot", "--json", "--display", "missing"})
-	_ = w.Close()
-	os.Stdout = orig
-	if code != 2 {
-		t.Fatalf("incomplete screenshot exited %d, want 2", code)
-	}
-	var payload struct {
-		OK    bool   `json:"ok"`
-		Error string `json:"error"`
-	}
-	if err := json.NewDecoder(r).Decode(&payload); err != nil {
-		t.Fatalf("decode error JSON: %v", err)
-	}
-	_ = r.Close()
-	if payload.OK || payload.Error == "" {
-		t.Fatalf("unexpected error payload: %+v", payload)
+	for _, args := range [][]string{
+		{"screenshot", "--display", "missing"},
+		{"screenshot", "--json", "--display", "missing"},
+	} {
+		r, w, err := os.Pipe()
+		if err != nil {
+			t.Fatal(err)
+		}
+		orig := os.Stdout
+		os.Stdout = w
+		code := run(args)
+		_ = w.Close()
+		os.Stdout = orig
+		if code != 2 {
+			t.Fatalf("%v: incomplete screenshot exited %d, want 2", args, code)
+		}
+		var payload struct {
+			OK    bool   `json:"ok"`
+			Error string `json:"error"`
+		}
+		if err := json.NewDecoder(r).Decode(&payload); err != nil {
+			t.Fatalf("%v: decode error JSON: %v", args, err)
+		}
+		_ = r.Close()
+		if payload.OK || payload.Error == "" {
+			t.Fatalf("%v: unexpected error payload: %+v", args, payload)
+		}
 	}
 }
 

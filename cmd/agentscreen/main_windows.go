@@ -89,70 +89,53 @@ Connect a non-primary Virtual Display Driver output before capture or move.`)
 		return 0
 	case "list":
 		if flags.Parse(args[1:]) != nil || flags.NArg() != 0 {
-			return 2
+			return fail(2, fmt.Errorf("usage: agentscreen list [--json]"))
 		}
 		list, err := listMonitors()
 		if err != nil {
-			return fail(*wantJSON, 1, err)
+			return fail(1, err)
 		}
-		if *wantJSON {
-			return success(map[string]any{"ok": true, "sessions": list})
-		}
-		for _, m := range list {
-			role := "secondary"
-			if m.Primary {
-				role = "primary"
-			} else if m.RecognizedVirtual {
-				role = "virtual"
-			}
-			fmt.Printf("%s (%s) %dx%d\n", m.Device, role, m.Bounds.Right-m.Bounds.Left, m.Bounds.Bottom-m.Bounds.Top)
-		}
-		return 0
+		_ = *wantJSON
+		return success(map[string]any{"ok": true, "sessions": list})
 	case "move":
 		device := flags.String("display", "", "Device returned by list")
 		pid := flags.Uint("pid", 0, "GUI application PID")
 		index := flags.Int("window", -1, "Zero-based window index")
 		if flags.Parse(args[1:]) != nil || flags.NArg() != 0 || *pid == 0 || uint64(*pid) > math.MaxUint32 || *index < -1 || *device == "" {
-			return fail(*wantJSON, 2, fmt.Errorf("supply --display and --pid, with an optional --window index"))
+			return fail(2, fmt.Errorf("supply --display and --pid, with an optional --window index"))
 		}
 		monitor, err := winmonitor.Virtual(*device)
 		if err != nil {
-			return fail(*wantJSON, 1, err)
+			return fail(1, err)
 		}
 		if err := winmonitor.Move(monitor, uint32(*pid), *index); err != nil {
-			return fail(*wantJSON, 1, err)
+			return fail(1, err)
 		}
-		if *wantJSON {
-			return success(map[string]any{"ok": true, "session": monitor})
-		}
-		fmt.Println(monitor.Device)
-		return 0
+		_ = *wantJSON
+		return success(map[string]any{"ok": true, "session": monitor})
 	case "screenshot":
 		device := flags.String("display", "", "Device returned by list")
 		output := flags.String("output", "", "Screenshot PNG")
 		if flags.Parse(args[1:]) != nil || flags.NArg() != 0 || *device == "" || *output == "" {
-			return fail(*wantJSON, 2, fmt.Errorf("supply --display and --output"))
+			return fail(2, fmt.Errorf("supply --display and --output"))
 		}
 		monitor, err := winmonitor.Virtual(*device)
 		if err != nil {
-			return fail(*wantJSON, 1, err)
+			return fail(1, err)
 		}
 		path, err := filepath.Abs(*output)
 		if err != nil {
-			return fail(*wantJSON, 1, err)
+			return fail(1, err)
 		}
 		if err := winmonitor.Screenshot(monitor, path); err != nil {
-			return fail(*wantJSON, 1, err)
+			return fail(1, err)
 		}
-		if *wantJSON {
-			return success(map[string]any{"ok": true, "session": monitor, "path": path})
-		}
-		fmt.Println(path)
-		return 0
+		_ = *wantJSON
+		return success(map[string]any{"ok": true, "session": monitor, "path": path})
 	case "mcp":
 		return runMCP(args[1:], windowsMCPHandler())
 	default:
-		return fail(false, 2, fmt.Errorf("unknown command %q. See agentscreen --help", args[0]))
+		return fail(2, fmt.Errorf("unknown command %q. See agentscreen --help", args[0]))
 	}
 }
 
@@ -222,16 +205,12 @@ func windowsMCPHandler() mcp.Handler {
 
 func success(reply map[string]any) int {
 	if err := json.NewEncoder(os.Stdout).Encode(reply); err != nil {
-		return fail(true, 1, err)
+		return fail(1, err)
 	}
 	return 0
 }
 
-func fail(asJSON bool, code int, err error) int {
-	if asJSON {
-		_ = json.NewEncoder(os.Stdout).Encode(map[string]any{"ok": false, "error": err.Error()})
-	} else {
-		fmt.Fprintf(os.Stderr, "agentscreen: %v\n", err)
-	}
+func fail(code int, err error) int {
+	_ = json.NewEncoder(os.Stdout).Encode(map[string]any{"ok": false, "error": err.Error()})
 	return code
 }

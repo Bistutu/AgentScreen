@@ -26,8 +26,13 @@ func TestManifestAddFileAndWriteAtomically(t *testing.T) {
 		t.Fatal(err)
 	}
 	escapeLink := filepath.Join(dir, "escape.png")
+	hasSymlink := true
 	if err := os.Symlink(outsideFile, escapeLink); err != nil {
-		t.Fatal(err)
+		if runtime.GOOS == "windows" {
+			hasSymlink = false
+		} else {
+			t.Fatal(err)
+		}
 	}
 
 	m := NewManifest("sf_test", "linux", "xvfb")
@@ -38,8 +43,10 @@ func TestManifestAddFileAndWriteAtomically(t *testing.T) {
 	if err := m.AddFile(dir, outsideFile, "screenshot", "mit-shm", 1, 1, nil); err == nil {
 		t.Fatal("AddFile allowed file outside evidence dir")
 	}
-	if err := m.AddFile(dir, escapeLink, "screenshot", "mit-shm", 1, 1, nil); err == nil {
-		t.Fatal("AddFile allowed symlink escaping evidence dir")
+	if hasSymlink {
+		if err := m.AddFile(dir, escapeLink, "screenshot", "mit-shm", 1, 1, nil); err == nil {
+			t.Fatal("AddFile allowed symlink escaping evidence dir")
+		}
 	}
 
 	dest, err := m.WriteAtomically(dir)
@@ -205,6 +212,9 @@ func TestJournalRejectsSymlink(t *testing.T) {
 	}
 	link := filepath.Join(dir, JournalFileName)
 	if err := os.Symlink(target, link); err != nil {
+		if runtime.GOOS == "windows" {
+			t.Skipf("symlinks unavailable on Windows runner: %v", err)
+		}
 		t.Fatal(err)
 	}
 	if _, err := OpenJournal(dir, "sf_sym", "linux", "mit-shm"); err == nil {

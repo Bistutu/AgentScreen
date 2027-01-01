@@ -8,6 +8,7 @@ import (
 	"io"
 	"math"
 	"net"
+	"os"
 	"sync"
 	"time"
 )
@@ -407,10 +408,18 @@ func readFrameErr(err error) error {
 		return NewFailureWithOptions(CodeTransport, "AgentScreen closed the connection.", "", true)
 	}
 	var ne net.Error
-	if errors.As(err, &ne) && ne.Timeout() {
+	if (errors.As(err, &ne) && ne.Timeout()) || errors.Is(err, os.ErrDeadlineExceeded) {
 		return NewFailureWithOptions(CodeTimeout, fmt.Sprintf("Read AgentScreen reply timed out: %v", err), "", true)
 	}
 	return NewFailureWithOptions(CodeTransport, fmt.Sprintf("Read AgentScreen reply failed: %v", err), "", true)
+}
+
+func writeFrameErr(err error) error {
+	var ne net.Error
+	if (errors.As(err, &ne) && ne.Timeout()) || errors.Is(err, os.ErrDeadlineExceeded) {
+		return NewFailureWithOptions(CodeTimeout, fmt.Sprintf("Write AgentScreen frame timed out: %v", err), "", true)
+	}
+	return NewFailure(CodeTransport, fmt.Sprintf("Write AgentScreen frame failed: %v", err))
 }
 
 // ReadFrame reads a frame and treats EOF as a retryable transport error.
@@ -432,7 +441,7 @@ func WritePacket(w io.Writer, pkt WirePacket) error {
 	}
 	bufs := net.Buffers{pkt.HeaderAndMeta, pkt.BinaryAttachment}
 	if _, err := bufs.WriteTo(w); err != nil {
-		return NewFailure(CodeTransport, fmt.Sprintf("Write AgentScreen frame failed: %v", err))
+		return writeFrameErr(err)
 	}
 	return nil
 }
@@ -442,7 +451,7 @@ func WriteRawFrame(w io.Writer, data []byte) error {
 	for len(data) > 0 {
 		n, err := w.Write(data)
 		if err != nil {
-			return NewFailure(CodeTransport, fmt.Sprintf("Write AgentScreen frame failed: %v", err))
+			return writeFrameErr(err)
 		}
 		data = data[n:]
 	}
@@ -458,7 +467,7 @@ func WriteLegacyJSON(w io.Writer, data []byte, limit int) error {
 	binary.BigEndian.PutUint32(hdr[:], uint32(len(data)))
 	bufs := net.Buffers{hdr[:], data}
 	if _, err := bufs.WriteTo(w); err != nil {
-		return NewFailure(CodeTransport, fmt.Sprintf("Write AgentScreen frame failed: %v", err))
+		return writeFrameErr(err)
 	}
 	return nil
 }

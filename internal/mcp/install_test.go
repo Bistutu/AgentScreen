@@ -3,6 +3,7 @@ package mcp
 import (
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -118,6 +119,9 @@ func TestInstallPreservesDotfilesSymlink(t *testing.T) {
 	}
 	linkPath := filepath.Join(home, ".claude.json")
 	if err := os.Symlink(realCfg, linkPath); err != nil {
+		if runtime.GOOS == "windows" {
+			t.Skipf("symlinks unavailable on Windows runner: %v", err)
+		}
 		t.Fatal(err)
 	}
 	res, err := Install(home, "/bin/agentscreen", []string{"claude-code"}, false, false)
