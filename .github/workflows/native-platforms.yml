@@ -53,7 +53,7 @@ on:
         type: boolean
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  group: native-platforms-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
@@ -106,8 +106,8 @@ jobs:
             printf '%s\n' "$unformatted" >&2
             exit 1
           fi
-          CGO_ENABLED=0 go vet ./... 2>&1 | tee qa/go-vet.log
-          go test -race -coverprofile=qa/go-coverage.out ./... 2>&1 | tee qa/go-test.log
+          CGO_ENABLED=0 go vet ./cmd/... ./internal/... 2>&1 | tee qa/go-vet.log
+          go test -race -coverprofile=qa/go-coverage.out ./cmd/... ./internal/... 2>&1 | tee qa/go-test.log
           CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o qa/agentscreen-linux ./cmd/agentscreen
           CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o qa/pngcheck ./cmd/pngcheck
       - name: Verify real headless X11 sessions and presets
@@ -261,7 +261,7 @@ jobs:
             throw 'Go is targeting a different OS or architecture.'
           }
           $null = New-Item -ItemType Directory -Force qa
-          CGO_ENABLED=0 go vet ./... 2>&1 | Tee-Object -FilePath qa/go-vet.log
+          CGO_ENABLED=0 go vet ./cmd/... ./internal/... 2>&1 | Tee-Object -FilePath qa/go-vet.log
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           go test -v ./internal/buildinfo ./internal/geometry ./internal/protocol ./internal/safety ./internal/displaycore ./internal/evidence ./internal/mcp ./internal/mockengine ./internal/stream ./internal/service ./internal/cli ./internal/winmonitor ./cmd/agentscreen ./cmd/pngcheck 2>&1 | Tee-Object -FilePath qa/go-test.log
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

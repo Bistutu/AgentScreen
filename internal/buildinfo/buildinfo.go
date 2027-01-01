@@ -4,7 +4,7 @@ import "fmt"
 
 // Build-time metadata populated via -ldflags "-X github.com/Bistutu/AgentScreen/internal/buildinfo.<var>=...".
 var (
-	Version   = "0.2.0"
+	Version   = "0.3.0"
 	Commit    = "dev"
 	BuildDate = ""
 )
