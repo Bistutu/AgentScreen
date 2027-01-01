@@ -9,7 +9,27 @@ import { setTimeout as delay } from 'node:timers/promises';
 
 const require = createRequire(import.meta.url);
 export const root = fileURLToPath(new URL('..', import.meta.url));
-export const binary = resolve(process.env.AGENTSCREEN_BIN || join(root, '.build/debug/agentscreen'));
+
+function resolveDefaultBinary() {
+  if (process.env.AGENTSCREEN_BIN) return resolve(process.env.AGENTSCREEN_BIN);
+  const goArch = process.arch === 'arm64' ? 'arm64' : process.arch === 'x64' ? 'amd64' : process.arch;
+  const candidates = [
+    join(root, `build/darwin-${goArch}/AgentScreen.app/Contents/MacOS/AgentScreen`),
+    join(root, 'build/darwin-arm64/AgentScreen.app/Contents/MacOS/AgentScreen'),
+    join(root, 'build/darwin-amd64/AgentScreen.app/Contents/MacOS/AgentScreen'),
+    join(root, 'build/AgentScreen'),
+    join(root, 'build/agentscreen'),
+    join(root, 'dist/agentscreen'),
+    join(root, `dist/linux-${goArch}/agentscreen`),
+    join(root, `dist/windows-${goArch}/agentscreen.exe`),
+  ];
+  for (const candidate of candidates) {
+    if (existsSync(candidate)) return candidate;
+  }
+  return candidates[0];
+}
+
+export const binary = resolveDefaultBinary();
 
 export function loadPlaywright() {
   const external = process.env.AGENTSCREEN_PLAYWRIGHT_ROOT;
@@ -220,49 +240,56 @@ export function inspectPNG(buffer) {
   return { width, height, bitDepth, colorType, bytes: buffer.length };
 }
 
-export function parseStringsFile(filePath) {
-  const raw = readFileSync(filePath, 'utf8');
-  const entries = new Map();
-  let i = 0;
-  let cleaned = '';
-  let inString = false;
-  while (i < raw.length) {
-    const ch = raw[i];
-    const next = raw[i + 1];
-    if (inString) {
-      cleaned += ch;
-      if (ch === '\\' && i + 1 < raw.length) {
-        cleaned += next;
-        i += 2;
-        continue;
+/**
+ * Parse a named `Record<string, string>` constant from a TypeScript file
+ * without requiring `--experimental-strip-types` on older Node 22 minors.
+ */
+export function parseTsStringCatalog(source, exportName) {
+  const marker = new RegExp(`export\\s+const\\s+${exportName}\\b[^=]*=\\s*\\{`);
+  const match = marker.exec(source);
+  if (!match) {
+    throw new Error(`Could not find exported catalog "${exportName}"`);
+  }
+  let idx = match.index + match[0].length;
+  let depth = 1;
+  while (idx < source.length && depth > 0) {
+    const ch = source[idx];
+    if (ch === '"' || ch === "'" || ch === '`') {
+      const quote = ch;
+      idx += 1;
+      while (idx < source.length) {
+        if (source[idx] === '\\') { idx += 2; continue; }
+        if (source[idx] === quote) { idx += 1; break; }
+        idx += 1;
       }
-      if (ch === '"') inString = false;
-      i += 1;
       continue;
     }
-    if (ch === '"') {
-      inString = true;
-      cleaned += ch;
-      i += 1;
-    } else if (ch === '/' && next === '*') {
-      const end = raw.indexOf('*/', i + 2);
-      i = end === -1 ? raw.length : end + 2;
-    } else if (ch === '/' && next === '/') {
-      const end = raw.indexOf('\n', i + 2);
-      i = end === -1 ? raw.length : end;
-    } else {
-      cleaned += ch;
-      i += 1;
+    if (ch === '/' && source[idx + 1] === '/') {
+      const end = source.indexOf('\n', idx + 2);
+      idx = end === -1 ? source.length : end + 1;
+      continue;
     }
+    if (ch === '/' && source[idx + 1] === '*') {
+      const end = source.indexOf('*/', idx + 2);
+      idx = end === -1 ? source.length : end + 2;
+      continue;
+    }
+    if (ch === '{') depth += 1;
+    else if (ch === '}') depth -= 1;
+    idx += 1;
   }
-  const regex = /"((?:[^"\\]|\\.)*)"\s*=\s*"((?:[^"\\]|\\.)*)"\s*;/g;
-  let match;
-  while ((match = regex.exec(cleaned)) !== null) {
-    const unescape = s => s.replace(/\\n/g, '\n').replace(/\\"/g, '"').replace(/\\\\/g, '\\');
-    const key = unescape(match[1]);
-    const val = unescape(match[2]);
+  if (depth !== 0) {
+    throw new Error(`Unclosed object literal for "${exportName}"`);
+  }
+  const body = source.slice(match.index + match[0].length, idx - 1);
+  const entries = new Map();
+  const entryRe = /"((?:[^"\\]|\\.)*)"\s*:\s*"((?:[^"\\]|\\.)*)"\s*,?/g;
+  let entry;
+  while ((entry = entryRe.exec(body)) !== null) {
+    const key = JSON.parse(`"${entry[1]}"`);
+    const val = JSON.parse(`"${entry[2]}"`);
     if (entries.has(key)) {
-      throw new Error(`Duplicate localization key "${key}" in ${filePath}`);
+      throw new Error(`Duplicate i18n key "${key}" in ${exportName}`);
     }
     entries.set(key, val);
   }

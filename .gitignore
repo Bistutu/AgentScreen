@@ -1,7 +1,11 @@
-.build/
-.swiftpm/
-node_modules/
-test-results/
-playwright-report/
-.DS_Store
+.mygo/
+build/
+dist/
+qa/
+*.dmg
+*.zip
 *.profraw
+*.log
+frontend/node_modules/
+frontend/dist/
+.DS_Store

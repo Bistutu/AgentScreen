@@ -9,6 +9,9 @@ Use headless Playwright for ordinary DOM/API tests. Use AgentScreen when you nee
 - Real host GPU / WebGL / ColorSync / audio behavior without spinning up a full VM.
 - Side-by-side local AI agent QA where stealing focus or moving the user's cursor is unacceptable.
 
+### Why did AgentScreen v0.2.0 migrate from Swift/ObjC to pure Go + MyGo + Vue 3?
+Unifying the macOS desktop app, CLI, MCP server, Linux X11 capture, and Windows monitor backend into a single `CGO_ENABLED=0` Go module eliminates toolchain splits, removes Swift/ObjC/cgo complexity, enables instant 6-target cross-compilation, and allows deterministic headless browser E2E testing of the exact Studio UI (`--headless-bridge` + Playwright).
+
 ### Does AgentScreen bypass anti-bot or CAPTCHA systems?
 No. Running Chromium inside `Xvfb` or `CGVirtualDisplay` does **not** make automation invisible to bot detection, and AgentScreen is not built for bypassing protections.
 
@@ -16,7 +19,7 @@ No. Running Chromium inside `Xvfb` or `CGVirtualDisplay` does **not** make autom
 That layer is already well served by `playwright-cli`, `chrome-devtools-mcp`, `cua-driver`, and `agent-desktop`. AgentScreen stays focused on **display lifecycle, focus safety, HITL input leases, and verifiable evidence (`agentscreen.evidence/v1`)** so you can compose it with the best driver for each job.
 
 ### How does `Bistutu/AgentScreen` relate to `Fanzzzd/agent-screen` or `carleft/AgentScreen`?
-They are independent open-source projects that share the name. `Bistutu/AgentScreen` (Apache-2.0) focuses on a unified cross-OS architecture (macOS + pure-Go Linux `MIT-SHM` + experimental Windows x64), disk-first QA evidence manifests, and minimal MCP surface area.
+They are independent open-source projects that share the name. `Bistutu/AgentScreen` (Apache-2.0) focuses on a unified pure-Go cross-OS architecture (macOS `purego` + Linux `MIT-SHM` + experimental Windows x64), disk-first QA evidence manifests, and minimal MCP surface area.
 
 ## Security & Trust
 
@@ -24,7 +27,7 @@ They are independent open-source projects that share the name. `Bistutu/AgentScr
 **No.** A process running on a virtual display still runs as your OS user and shares your filesystem, environment, SSH keys, Keychain, and clipboard. Never run untrusted code solely behind a virtual display — use containers or VMs (`tart`, Docker, MicroVMs) for security isolation.
 
 ### Why are signing, notarization, and visible indicators important after LawfulRAT?
-On Dec 10, 2026, Malwarebytes documented **LawfulRAT**, which abused `CGVirtualDisplay` ("HVNC Display") to run hijacked browsers off-screen. Legitimate tools must be unmistakably transparent: Apache-2.0 source, Developer ID notarization (planned for public macOS binaries), private `0700`/`0600` runtime dirs (no predictable `/tmp`), `0600` SysV SHM, explicit `input_lease` consent before real host input, and visible active-screen status.
+On Dec 10, 2026, Malwarebytes documented **LawfulRAT**, which abused `CGVirtualDisplay` ("HVNC Display") to run hijacked browsers off-screen. Legitimate tools must be unmistakably transparent: Apache-2.0 source, Developer ID notarization (supported in `scripts/package-macos.sh` & CI), private `0700`/`0600` runtime dirs (no predictable `/tmp`), `0600` SysV SHM, explicit `input_lease` consent before real host input, and visible active-screen status.
 
 ## macOS
 
@@ -35,12 +38,12 @@ Local builds default to ad-hoc signing (`codesign --sign -`), which changes the 
 No. `CGVirtualDisplay` is an undocumented private CoreGraphics SPI, which disqualifies Mac App Store submission (Guideline 2.5.1). AgentScreen distributes directly outside the App Store.
 
 ### Why does Preview work while CLI `screenshot` or `move` reports missing permission?
-In v0.1, whichever process launches `agentscreen serve` first (GUI app or Terminal) becomes its responsible TCC process on macOS. Opening `AgentScreen.app` first avoids split attribution; the v2 roadmap routes all CLI launches through LaunchServices so `AgentScreen.app` always owns TCC.
+Whichever process launches `agentscreen serve` first (GUI app or Terminal) becomes its responsible TCC process on macOS. Opening `AgentScreen.app` first avoids split attribution.
 
 ## Linux
 
 ### Do I need ImageMagick installed?
-**No.** AgentScreen replaced ImageMagick `import` with a pure-Go zero-CGO X11 backend (`jezek/xgb` + `gen2brain/shm`) using `0600` SysV shared memory (immediately marked `IPC_RMID` after attach) with automatic `GetImage` fallback. You only need `Xvfb`.
+**No.** AgentScreen uses a pure-Go zero-CGO X11 backend (`jezek/xgb` + `gen2brain/shm`) with `0600` SysV shared memory (immediately marked `IPC_RMID` after attach) and automatic `GetImage` fallback. You only need `Xvfb`.
 
 ### Why did Chromium WebGL stop working under `Xvfb`?
 Chromium has been retiring automatic SwiftShader WebGL fallback. Use Mesa `llvmpipe` software rendering (which also uses ~49% less CPU than SwiftShader in 2026 benchmarks) and keep `--ozone-platform=x11`.

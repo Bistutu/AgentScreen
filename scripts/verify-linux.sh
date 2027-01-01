@@ -12,8 +12,8 @@ export QA_BINARY="$binary" QA_OUTPUT="$output" QA_TEMP="$tmp"
 if [ -z "$pngcheck_bin" ]; then
   if [ -x "$PWD/qa/pngcheck" ]; then
     pngcheck_bin="$PWD/qa/pngcheck"
-  elif [ -d "$script_dir/../platforms/cmd/pngcheck" ] && command -v go >/dev/null 2>&1; then
-    (cd "$script_dir/../platforms" && go build -o "$tmp/pngcheck" ./cmd/pngcheck)
+  elif [ -d "$script_dir/../cmd/pngcheck" ] && command -v go >/dev/null 2>&1; then
+    (cd "$script_dir/.." && go build -o "$tmp/pngcheck" ./cmd/pngcheck)
     pngcheck_bin="$tmp/pngcheck"
   else
     echo "pngcheck binary not found; pass path as 3rd argument or install Go" >&2

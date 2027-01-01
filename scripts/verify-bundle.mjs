@@ -10,7 +10,6 @@ import {
   isSandboxSocketEperm,
   jsonFile,
   loadFocusHelper,
-  parseStringsFile,
   requireSuccess,
   withService,
 } from './qa-support.mjs';
@@ -28,7 +27,7 @@ const report = { ok: false, mode: staticMode ? 'static' : 'live', checks: [] };
 assert.equal(basename(app), 'AgentScreen.app');
 assert.ok(existsSync(join(app, 'Contents', 'Info.plist')), 'Missing Contents/Info.plist');
 
-const appBinary = join(app, 'Contents', 'MacOS', 'agentscreen');
+const appBinary = join(app, 'Contents', 'MacOS', 'AgentScreen');
 
 function readPlistKey(plistPath, key) {
   return execFileSync('/usr/libexec/PlistBuddy', ['-c', `Print :${key}`, plistPath], { encoding: 'utf8' }).trim();
@@ -42,37 +41,21 @@ try {
     assert.ok(existsSync(appBinary), `Missing executable at ${appBinary}`);
     assert.ok(existsSync(join(app, 'Contents', 'Resources', 'AgentScreen.icns')), 'Missing AgentScreen.icns');
 
-    const bundleCandidates = [
-      join(app, 'Contents', 'Resources', 'AgentScreen_AgentScreenKit.bundle'),
-      join(app, 'Contents', 'Resources', 'AgentScreen_AgentScreen.bundle'),
-    ];
-    const resourceBundle = bundleCandidates.find(existsSync);
-    assert.ok(resourceBundle, `Missing SwiftPM resource bundle in ${join(app, 'Contents', 'Resources')}`);
-    const enStrings = [
-      join(resourceBundle, 'en.lproj', 'Localizable.strings'),
-    ].find(existsSync);
-    const zhStrings = [
-      join(resourceBundle, 'zh-Hans.lproj', 'Localizable.strings'),
-      join(resourceBundle, 'zh-hans.lproj', 'Localizable.strings'),
-    ].find(existsSync);
-    assert.ok(enStrings && zhStrings, 'Packaged resource bundle missing en.lproj or zh-Hans.lproj');
-    const enMap = parseStringsFile(enStrings);
-    const zhMap = parseStringsFile(zhStrings);
-    if (enMap.size > 0) {
-      assert.deepEqual([...enMap.keys()].sort(), [...zhMap.keys()].sort(), 'Packaged localization keys out of sync');
-    }
-    report.checks.push(`resource bundle verified (${basename(resourceBundle)}, ${zhMap.size} zh-Hans keys)`);
-
     const bundleID = readPlistKey(plistPath, 'CFBundleIdentifier');
     const plistVersion = readPlistKey(plistPath, 'CFBundleShortVersionString');
     const minOS = readPlistKey(plistPath, 'LSMinimumSystemVersion');
     const captureUsage = readPlistKey(plistPath, 'NSScreenCaptureUsageDescription');
+    const accessibilityUsage = readPlistKey(plistPath, 'NSAccessibilityUsageDescription');
+    const localizations = readPlistKey(plistPath, 'CFBundleLocalizations');
     assert.equal(bundleID, 'dev.agentscreen.app');
     assert.match(plistVersion, /^\d+\.\d+\.\d+/);
     assert.ok(parseFloat(minOS) >= 14.0, `Unexpected LSMinimumSystemVersion: ${minOS}`);
     assert.ok(captureUsage.length >= 10, `Missing or too-short NSScreenCaptureUsageDescription: "${captureUsage}"`);
+    assert.ok(accessibilityUsage.length >= 10, `Missing or too-short NSAccessibilityUsageDescription: "${accessibilityUsage}"`);
+    assert.match(localizations, /\ben\b/, 'CFBundleLocalizations missing en');
+    assert.match(localizations, /zh-Hans/, 'CFBundleLocalizations missing zh-Hans');
     report.version = plistVersion;
-    report.checks.push(`Info.plist validated (id=${bundleID}, version=${plistVersion}, minOS=${minOS}, NSScreenCaptureUsageDescription present)`);
+    report.checks.push(`Info.plist validated (id=${bundleID}, version=${plistVersion}, minOS=${minOS}, localizations=en/zh-Hans)`);
 
     // Architecture & fat-binary-safe system-only dylib linkage check
     const archs = execFileSync('/usr/bin/lipo', ['-archs', appBinary], { encoding: 'utf8' }).trim();
@@ -84,20 +67,24 @@ try {
       .map(line => line.trim().split(/\s+/)[0]);
     const disallowed = dylibs.filter(lib => !/^(\/System\/Library\/|\/usr\/lib\/|@rpath\/|@executable_path\/)/.test(lib));
     assert.deepEqual(disallowed, [], `Binary links non-system dylibs: ${disallowed.join(', ')}`);
-    report.checks.push(`binary architectures (${archs}) and clean system dylib linkage`);
+    report.checks.push(`binary architectures (${archs}) and clean system framework linkage`);
 
-    // Code signature integrity
-    execFileSync('/usr/bin/codesign', ['--verify', '--strict', '--deep', '--verbose=2', app], { stdio: 'pipe' });
-    report.checks.push('codesign --verify --strict --deep passed');
+    // Code signature integrity (avoid deprecated --deep where possible; verify bundle strictly)
+    execFileSync('/usr/bin/codesign', ['--verify', '--strict', '--verbose=2', app], { stdio: 'pipe' });
+    report.checks.push('codesign --verify --strict passed');
 
     // Safe stateless binary execution
     const mockEnv = { ...process.env, AGENTSCREEN_BACKEND: 'mock', AGENTSCREEN_ALLOW_REAL_DISPLAY: '0' };
     const ver = commandResult(mockEnv, ['--version'], { bin: appBinary });
     assert.equal(ver.status, 0, `--version failed: ${ver.stderr}`);
-    assert.equal(ver.stdout.trim(), plistVersion, `Binary --version (${ver.stdout.trim()}) != Info.plist (${plistVersion})`);
+    const verText = ver.stdout.trim();
+    const verEsc = plistVersion.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    assert.match(verText, new RegExp(`^(?:AgentScreen\\s+)?${verEsc}(?:\\s|\\(|$)`), `Binary --version (${verText}) != Info.plist (${plistVersion})`);
     const help = commandResult(mockEnv, ['--help'], { bin: appBinary });
     assert.equal(help.status, 0);
-    report.checks.push(`packaged binary --version (${ver.stdout.trim()}) matches Info.plist`);
+    const mcpStatus = commandResult(mockEnv, ['mcp', 'status'], { bin: appBinary });
+    assert.equal(mcpStatus.status, 0, `mcp status failed: ${mcpStatus.stderr || mcpStatus.stdout}`);
+    report.checks.push(`packaged binary --version (${verText}) matches Info.plist and mcp status exits 0`);
 
     // Isolated mock doctor probe (strict in CI; skips gracefully on Seatbelt EPERM; always stops & cleans up)
     const probeDir = mkdtempSync('/tmp/as-bundle-probe-');

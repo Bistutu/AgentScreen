@@ -79,7 +79,7 @@
         </details>
         <details class="faq-item" data-category="macos">
           <summary><span><span class="faq-cat">macOS</span>Why does Preview work while CLI screenshot or move fails with missing permission?</span></summary>
-          <div class="faq-answer">In v0.1, whichever process starts <code>agentscreen serve</code> first (GUI app or Terminal) becomes the responsible TCC process. Open <code>AgentScreen.app</code> first so attribution stays consistent; v2 routes CLI launches through LaunchServices automatically.</div>
+          <div class="faq-answer">Whichever process starts <code>agentscreen serve</code> first (the MyGo GUI app or Terminal) becomes the responsible TCC process on macOS. Open <code>AgentScreen.app</code> first so attribution stays consistent across CLI and Studio (v0.2.0 unifies the app, daemon, and CLI in pure Go + <code>purego</code> + Vue 3).</div>
         </details>
         <details class="faq-item" data-category="macos">
           <summary><span><span class="faq-cat">macOS</span>Can AgentScreen ship on the Mac App Store?</span></summary>

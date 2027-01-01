@@ -26,7 +26,7 @@ try {
   // 1. Stateless flags & help/version
   const ver = commandResult(statelessEnv, ['--version']);
   assert.equal(ver.status, 0);
-  assert.match(ver.stdout.trim(), /^\d+\.\d+\.\d+/);
+  assert.match(ver.stdout.trim(), /^(?:AgentScreen\s+)?\d+\.\d+\.\d+/);
   const help = commandResult(statelessEnv, ['--help']);
   assert.equal(help.status, 0);
   assert.match(help.stdout, /agentscreen create/i);
@@ -71,7 +71,7 @@ try {
         throw new Error(`Unexpected UDS EPERM in CI: ${probe.stdout}`);
       }
       report.skippedDaemonChecks = true;
-      report.sandboxNote = 'AF_UNIX connect blocked by sandbox; full IPC/CLI coverage verified via Swift socketpair suite.';
+      report.sandboxNote = 'AF_UNIX connect blocked by sandbox; full IPC/CLI coverage verified via Go socketpair suite.';
       return;
     }
 
@@ -142,7 +142,7 @@ try {
     assert.equal(requireSuccess(renewPersist.json).session.expiresAt ?? null, null);
     report.cases.push('renew --ttl and renew --persist');
 
-    // screenshot PNG + AgentScreen sha256/width/height metadata
+    // screenshot PNG + sha256/width/height metadata
     const pngPath = join(directory, 'cli-screenshot.png');
     const shot = callRaw('screenshot', created[1].id, '--output', pngPath, '--json');
     assert.equal(shot.status, 0, `screenshot failed: ${shot.stdout} ${shot.stderr}`);

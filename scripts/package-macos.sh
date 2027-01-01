@@ -1,4 +1,4 @@
-#!/bin/bash
+#!/usr/bin/env bash
 set -euo pipefail
 
 usage() {
@@ -6,11 +6,13 @@ usage() {
 Usage: scripts/package-macos.sh <output-directory> [options]
 
 Options:
-  --version <semver>       Override CFBundleShortVersionString (default: exact git tag or Info.plist)
-  --build-number <number>  Override CFBundleVersion (default: GITHUB_RUN_NUMBER or Info.plist)
-  --native-only            Build only for the current host architecture instead of universal arm64+x86_64
+  --version <semver>       Override CFBundleShortVersionString (default: exact git tag or mygo.json)
+  --build-number <number>  Override CFBundleVersion (default: GITHUB_RUN_NUMBER or 1)
+  --native-only            Build only for the current host architecture instead of universal arm64+amd64
   --dmg                    Also create a compressed macOS .dmg installer image
   --no-dmg                 Skip .dmg creation (default unless AGENTSCREEN_BUILD_DMG=1)
+  --skip-frontend          Skip building frontend/dist before packaging
+  --skip-tests             Skip running Go/frontend tests before packaging
   -h, --help               Show this help text
 
 Environment variables:
@@ -18,9 +20,10 @@ Environment variables:
   AGENTSCREEN_BUILD_NUMBER         Same as --build-number
   AGENTSCREEN_NATIVE_ONLY=1        Same as --native-only
   AGENTSCREEN_BUILD_DMG=1          Same as --dmg
-  AGENTSCREEN_SKIP_TESTS=1         Skip running swift test before packaging
+  AGENTSCREEN_SKIP_FRONTEND=1      Same as --skip-frontend
+  AGENTSCREEN_SKIP_TESTS=1         Same as --skip-tests
   AGENTSCREEN_SIGN_IDENTITY        Developer ID Application identity (falls back to ad-hoc "-" signing)
-  AGENTSCREEN_ENTITLEMENTS         Optional entitlements plist path for Developer ID signing
+  AGENTSCREEN_ENTITLEMENTS         Entitlements plist path (default: assets/entitlements.plist)
   APPLE_NOTARY_KEY_PATH            Optional App Store Connect API .p8 key path for notarization
   APPLE_NOTARY_KEY_ID              App Store Connect API Key ID
   APPLE_NOTARY_ISSUER              App Store Connect API Issuer UUID
@@ -34,16 +37,25 @@ version_override="${AGENTSCREEN_VERSION:-}"
 build_override="${AGENTSCREEN_BUILD_NUMBER:-}"
 native_only="${AGENTSCREEN_NATIVE_ONLY:-0}"
 build_dmg="${AGENTSCREEN_BUILD_DMG:-0}"
+skip_frontend="${AGENTSCREEN_SKIP_FRONTEND:-0}"
+skip_tests="${AGENTSCREEN_SKIP_TESTS:-0}"
+
+require_arg() {
+  if [[ "$1" -lt 2 ]]; then
+    echo "ERROR: Missing value for option $2" >&2
+    exit 2
+  fi
+}
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --version)
-      [[ $# -ge 2 ]] || { echo "Missing value for --version" >&2; exit 2; }
+      require_arg $# "$1"
       version_override="$2"
       shift 2
       ;;
     --build-number)
-      [[ $# -ge 2 ]] || { echo "Missing value for --build-number" >&2; exit 2; }
+      require_arg $# "$1"
       build_override="$2"
       shift 2
       ;;
@@ -57,6 +69,14 @@ while [[ $# -gt 0 ]]; do
       ;;
     --no-dmg)
       build_dmg=0
+      shift
+      ;;
+    --skip-frontend)
+      skip_frontend=1
+      shift
+      ;;
+    --skip-tests)
+      skip_tests=1
       shift
       ;;
     -h|--help)
@@ -90,37 +110,15 @@ output=$(cd "$output_arg" && pwd)
 root=$(cd "$(dirname "$0")/.." && pwd)
 cd "$root"
 
-scratch="$root/.build"
-mkdir -p "$scratch"/{cache,config,security,module-cache}
-export SWIFTPM_MODULECACHE_OVERRIDE="$scratch/module-cache"
-export CLANG_MODULE_CACHE_PATH="$scratch/module-cache"
-flags=(--cache-path "$scratch/cache" --config-path "$scratch/config" --security-path "$scratch/security" --manifest-cache local)
-if [[ ${AGENTSCREEN_SWIFTPM_IN_MANAGED_SHELL:-0} == 1 ]]; then
-  flags+=(--disable-sandbox)
-fi
-
-if [[ ${AGENTSCREEN_SKIP_TESTS:-0} != 1 ]]; then
-  echo "==> Running Swift Testing suite" >&2
-  test_flags=(--enable-swift-testing --disable-xctest)
-  dev_dir=$(xcode-select -p 2>/dev/null || true)
-  if [[ "$dev_dir" == "/Library/Developer/CommandLineTools" ]]; then
-    clt_fw="$dev_dir/Library/Developer/Frameworks"
-    test_flags+=(
-      -Xswiftc -F -Xswiftc "$clt_fw"
-      -Xswiftc -Xfrontend -Xswiftc -disable-cross-import-overlays
-      -Xlinker -F -Xlinker "$clt_fw"
-      -Xlinker -rpath -Xlinker "$clt_fw"
-    )
+stage=""
+cleanup_temp() {
+  if [[ -n "$stage" ]]; then
+    rm -rf "$stage"
   fi
-  AGENTSCREEN_BACKEND=mock AGENTSCREEN_ALLOW_REAL_DISPLAY=0 swift test "${flags[@]}" "${test_flags[@]}"
-fi
+}
+trap cleanup_temp EXIT
 
-arches=(arm64 x86_64)
-if [[ "$native_only" == "1" ]]; then
-  arches=("$(uname -m)")
-fi
-
-# Resolve version: explicit > exact git tag > brand/Info.plist
+# Resolve version: explicit > exact git tag > mygo.json
 version="$version_override"
 if [[ -z "$version" ]]; then
   if git_tag=$(git describe --tags --exact-match 2>/dev/null || true); then
@@ -131,94 +129,149 @@ if [[ -z "$version" ]]; then
 fi
 version="${version#v}"
 if [[ -z "$version" ]]; then
-  version=$(/usr/libexec/PlistBuddy -c 'Print CFBundleShortVersionString' "$root/brand/Info.plist")
+  version=$(node -p 'JSON.parse(require("fs").readFileSync("mygo.json","utf8")).version')
 fi
 
-# Resolve build number: explicit > GITHUB_RUN_NUMBER > brand/Info.plist
+# Resolve build number: explicit > GITHUB_RUN_NUMBER > 1
 build_number="$build_override"
 if [[ -z "$build_number" ]]; then
-  if [[ -n "${GITHUB_RUN_NUMBER:-}" ]]; then
-    build_number="$GITHUB_RUN_NUMBER"
-  else
-    build_number=$(/usr/libexec/PlistBuddy -c 'Print CFBundleVersion' "$root/brand/Info.plist")
-  fi
+  build_number="${GITHUB_RUN_NUMBER:-1}"
+fi
+
+commit=$(git rev-parse --short HEAD 2>/dev/null || echo dev)
+build_date=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+ldflags="-s -w -X github.com/Bistutu/AgentScreen/internal/buildinfo.Version=${version} -X github.com/Bistutu/AgentScreen/internal/buildinfo.Commit=${commit} -X github.com/Bistutu/AgentScreen/internal/buildinfo.BuildDate=${build_date}"
+sign_identity="${AGENTSCREEN_SIGN_IDENTITY:--}"
+entitlements_path="${AGENTSCREEN_ENTITLEMENTS:-$root/assets/entitlements.plist}"
+
+if [[ "$skip_frontend" -eq 0 ]]; then
+  echo "==> Building frontend/dist" >&2
+  npm --prefix frontend run build
+fi
+
+if [[ "$skip_tests" -eq 0 ]]; then
+  echo "==> Running hardware-safe Go & frontend test suites" >&2
+  CGO_ENABLED=0 go vet ./...
+  AGENTSCREEN_BACKEND=mock AGENTSCREEN_ALLOW_REAL_DISPLAY=0 CGO_ENABLED=1 go test -race -count=1 ./...
+  npm --prefix frontend run test:unit
+fi
+
+host_arch=$(uname -m)
+if [[ "$host_arch" == "x86_64" ]]; then
+  host_goarch="amd64"
+else
+  host_goarch="$host_arch"
+fi
+
+go_arches=(arm64 amd64)
+if [[ "$native_only" -eq 1 ]]; then
+  go_arches=("$host_goarch")
 fi
 
 stage=$(mktemp -d "${TMPDIR:-/tmp}/agentscreen-pack.XXXXXX")
-trap 'rm -rf "$stage"' EXIT
 app="$stage/AgentScreen.app"
-mkdir -p "$app/Contents/"{MacOS,Resources}
-
 binaries=()
-bundles_copied=0
-for arch in "${arches[@]}"; do
-  echo "==> Building AgentScreen ($arch-apple-macosx14.0, release)" >&2
-  swift build -c release --product agentscreen "${flags[@]}" --triple "$arch-apple-macosx14.0" -Xswiftc -gnone
-  bin=$(swift build -c release --product agentscreen "${flags[@]}" --triple "$arch-apple-macosx14.0" --show-bin-path)
-  binaries+=("$bin/agentscreen")
-  if [[ "$bundles_copied" -eq 0 ]]; then
-    shopt -s nullglob
-    for bundle in "$bin"/*.bundle; do
-      bundle_name=$(basename "$bundle")
-      ditto "$bundle" "$app/Contents/Resources/$bundle_name"
-      bundles_copied=$((bundles_copied + 1))
-    done
-    shopt -u nullglob
+
+for arch in "${go_arches[@]}"; do
+  echo "==> Building AgentScreen v${version} (darwin/${arch}, commit ${commit})" >&2
+  CGO_ENABLED=0 go tool mygo build \
+    -platform "darwin/${arch}" \
+    -version "${version}" \
+    -skip-build-command \
+    -skip-dmg
+
+  built_app="build/darwin-${arch}/AgentScreen.app"
+  built_bin="${built_app}/Contents/MacOS/AgentScreen"
+  if [[ ! -d "$built_app" ]]; then
+    echo "Error: expected app bundle missing: $built_app" >&2
+    exit 1
   fi
+
+  # Re-compile root Go binary with version/commit/date ldflags (embeds frontend/dist)
+  CGO_ENABLED=0 GOOS=darwin GOARCH="${arch}" go build -trimpath -ldflags "${ldflags}" -o "${built_bin}" .
+  chmod 755 "${built_bin}"
+
+  if [[ ! -d "$app" ]]; then
+    ditto "$built_app" "$app"
+  fi
+  binaries+=("$built_bin")
 done
 
-if [[ "$bundles_copied" -eq 0 ]]; then
-  echo "Error: no SwiftPM resource *.bundle found in build output" >&2
-  exit 1
+final_bin="$app/Contents/MacOS/AgentScreen"
+if [[ "${#binaries[@]}" -gt 1 ]]; then
+  echo "==> Creating universal binary via lipo" >&2
+  lipo -create "${binaries[@]}" -output "$final_bin"
+else
+  cp "${binaries[0]}" "$final_bin"
 fi
+chmod 755 "$final_bin"
 
-lipo -create "${binaries[@]}" -output "$app/Contents/MacOS/agentscreen"
-chmod 755 "$app/Contents/MacOS/agentscreen"
-
-# Verify expected architectures and system-only dynamic library linkage (fat-binary safe).
-actual_arches=$(lipo -archs "$app/Contents/MacOS/agentscreen")
+# Verify expected Mach-O architectures and system-only dynamic library linkage
+actual_arches=$(lipo -archs "$final_bin")
 echo "==> Binary architectures: $actual_arches" >&2
-for arch in "${arches[@]}"; do
-  if [[ " $actual_arches " != *" $arch "* ]]; then
-    echo "Error: expected architecture $arch missing from binary ($actual_arches)" >&2
+for arch in "${go_arches[@]}"; do
+  expected_macho="$arch"
+  if [[ "$arch" == "amd64" ]]; then
+    expected_macho="x86_64"
+  fi
+  if [[ " $actual_arches " != *" $expected_macho "* ]]; then
+    echo "Error: expected architecture $expected_macho missing from binary ($actual_arches)" >&2
     exit 1
   fi
 done
 
-non_system_dylibs=$(otool -L "$app/Contents/MacOS/agentscreen" | awk '/^\t/ {print $1}' | grep -Ev '^(/System/Library/|/usr/lib/|@rpath/|@executable_path/)' || true)
+non_system_dylibs=$(otool -L "$final_bin" | awk '/^\t/ {print $1}' | grep -Ev '^(/System/Library/|/usr/lib/|@rpath/|@executable_path/)' || true)
 if [[ -n "$non_system_dylibs" ]]; then
   echo "Error: binary links non-system dynamic libraries:" >&2
   printf '%s\n' "$non_system_dylibs" >&2
   exit 1
 fi
 
-echo "==> Rendering app icon" >&2
-swift -module-cache-path "$scratch/module-cache" "$root/brand/render-icon.swift" "$stage/icon.png"
-for pixels in 16 32 64 128 256 512 1024; do
-  sips -z "$pixels" "$pixels" "$stage/icon.png" --out "$stage/icon-$pixels.png" >/dev/null
-done
-python3 "$root/brand/build-icns.py" "$stage" "$app/Contents/Resources/AgentScreen.icns"
+# Ensure icon and Info.plist metadata are complete
+mkdir -p "$app/Contents/Resources"
+if [[ -f "$root/assets/AgentScreen.icns" ]]; then
+  cp "$root/assets/AgentScreen.icns" "$app/Contents/Resources/AgentScreen.icns"
+fi
 
-cp "$root/brand/Info.plist" "$app/Contents/Info.plist"
-/usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString $version" "$app/Contents/Info.plist"
-/usr/libexec/PlistBuddy -c "Set :CFBundleVersion $build_number" "$app/Contents/Info.plist"
-plutil -lint "$app/Contents/Info.plist" >/dev/null
+plist_path="$app/Contents/Info.plist"
+set_plist() {
+  local key="$1" type="$2" val="$3"
+  /usr/libexec/PlistBuddy -c "Set :${key} ${val}" "$plist_path" 2>/dev/null || \
+    /usr/libexec/PlistBuddy -c "Add :${key} ${type} ${val}" "$plist_path"
+}
 
+set_plist CFBundleIdentifier string "dev.agentscreen.app"
+set_plist CFBundleShortVersionString string "$version"
+set_plist CFBundleVersion string "$build_number"
+set_plist CFBundleIconFile string "AgentScreen"
+set_plist LSMinimumSystemVersion string "14.0"
+set_plist NSHighResolutionCapable bool true
+set_plist NSSupportsAutomaticGraphicsSwitching bool true
+set_plist NSScreenCaptureUsageDescription string "AgentScreen captures virtual displays to provide live previews and screenshots to local developer tools."
+set_plist NSAccessibilityUsageDescription string "AgentScreen uses Accessibility to move application windows onto virtual displays when requested."
+
+/usr/libexec/PlistBuddy -c "Delete :CFBundleLocalizations" "$plist_path" 2>/dev/null || true
+/usr/libexec/PlistBuddy -c "Add :CFBundleLocalizations array" "$plist_path"
+/usr/libexec/PlistBuddy -c "Add :CFBundleLocalizations:0 string en" "$plist_path"
+/usr/libexec/PlistBuddy -c "Add :CFBundleLocalizations:1 string zh-Hans" "$plist_path"
+plutil -lint "$plist_path" >/dev/null
+
+# Inside-out code signing (avoid deprecated --deep; attach entitlements for Developer ID)
 sign_target() {
   local target="$1"
-  if [[ -n "${AGENTSCREEN_SIGN_IDENTITY:-}" ]]; then
-    local sign_args=(--force --sign "$AGENTSCREEN_SIGN_IDENTITY" --options runtime --timestamp)
-    if [[ -n "${AGENTSCREEN_ENTITLEMENTS:-}" ]]; then
-      sign_args+=(--entitlements "$AGENTSCREEN_ENTITLEMENTS")
+  if [[ "$sign_identity" == "-" ]]; then
+    codesign --force --sign - "$target"
+  else
+    local sign_args=(--force --sign "$sign_identity" --options runtime --timestamp)
+    if [[ -f "$entitlements_path" ]]; then
+      sign_args+=(--entitlements "$entitlements_path")
     fi
     codesign "${sign_args[@]}" "$target"
-  else
-    codesign --force --sign - "$target"
   fi
 }
 
 notary_ready() {
-  [[ -n "${AGENTSCREEN_SIGN_IDENTITY:-}" ]] || return 1
+  [[ "$sign_identity" != "-" ]] || return 1
   if [[ -n "${APPLE_NOTARY_KEY_PATH:-}" && -n "${APPLE_NOTARY_KEY_ID:-}" && -n "${APPLE_NOTARY_ISSUER:-}" ]]; then
     return 0
   fi
@@ -246,14 +299,14 @@ submit_notary() {
   fi
 }
 
-echo "==> Signing AgentScreen.app (version $version build $build_number)" >&2
-sign_target "$app/Contents/MacOS/agentscreen"
+echo "==> Signing AgentScreen.app (v${version}, build ${build_number}, identity=${sign_identity})" >&2
+sign_target "$final_bin"
 sign_target "$app"
-codesign --verify --strict --deep --verbose=2 "$app" >&2
+codesign --verify --strict --verbose=2 "$app" >&2
 
 if notary_ready; then
   notary_zip="$stage/AgentScreen-notarize.zip"
-  ditto -c -k --keepParent "$app" "$notary_zip"
+  ditto -c -k --sequesterRsrc --keepParent "$app" "$notary_zip"
   submit_notary "$notary_zip"
   xcrun stapler staple "$app"
   xcrun stapler validate "$app"
@@ -263,8 +316,12 @@ else
 fi
 
 label=universal
-if [[ ${#arches[@]} == 1 ]]; then
-  label="${arches[0]}"
+if [[ "${#go_arches[@]}" -eq 1 ]]; then
+  if [[ "${go_arches[0]}" == "amd64" ]]; then
+    label="x86_64"
+  else
+    label="${go_arches[0]}"
+  fi
 fi
 
 # Package .zip archive (contains AgentScreen.app, CLI wrapper, README.md, and LICENSE)
@@ -277,14 +334,14 @@ if [[ -f "$root/LICENSE" ]]; then
   cp "$root/LICENSE" "$stage/AgentScreen/LICENSE"
 fi
 
-zip_name="AgentScreen-$version-macOS-$label.zip"
-ditto -c -k --keepParent "$stage/AgentScreen" "$stage/$zip_name"
+zip_name="AgentScreen-${version}-macOS-${label}.zip"
+ditto -c -k --sequesterRsrc --keepParent "$stage/AgentScreen" "$stage/$zip_name"
 mv "$stage/$zip_name" "$output/$zip_name"
 (cd "$output" && shasum -a 256 "$zip_name" > "$zip_name.sha256" && shasum -a 256 -c "$zip_name.sha256" >&2)
 printf '%s\n' "$output/$zip_name"
 
-# Optional .dmg installer image
-if [[ "$build_dmg" == "1" ]]; then
+# Optional .dmg installer image with /Applications symlink & retry on busy hdiutil
+if [[ "$build_dmg" -eq 1 ]]; then
   dmg_stage="$stage/dmg-root"
   mkdir -p "$dmg_stage"
   ditto "$app" "$dmg_stage/AgentScreen.app"
@@ -296,19 +353,34 @@ if [[ "$build_dmg" == "1" ]]; then
     cp "$root/LICENSE" "$dmg_stage/LICENSE"
   fi
 
-  dmg_name="AgentScreen-$version-macOS-$label.dmg"
+  dmg_name="AgentScreen-${version}-macOS-${label}.dmg"
   dmg_tmp="$stage/$dmg_name"
   echo "==> Creating $dmg_name" >&2
-  hdiutil create \
-    -volname "AgentScreen $version" \
-    -srcfolder "$dmg_stage" \
-    -ov \
-    -format UDZO \
-    -imagekey zlib-level=9 \
-    "$dmg_tmp" >/dev/null
+  dmg_ok=0
+  dmg_err=""
+  for attempt in 1 2 3; do
+    if [[ "$attempt" -eq 1 ]]; then
+      if dmg_err=$(hdiutil create -volname "AgentScreen $version" -srcfolder "$dmg_stage" -ov -format UDZO -imagekey zlib-level=9 "$dmg_tmp" 2>&1); then
+        dmg_ok=1
+        break
+      fi
+    else
+      if dmg_err=$(hdiutil create -volname "AgentScreen $version" -fs APFS -srcfolder "$dmg_stage" -ov -format UDZO "$dmg_tmp" 2>&1); then
+        dmg_ok=1
+        break
+      fi
+    fi
+    rm -f "$dmg_tmp"
+    sleep 2
+  done
 
-  if [[ -n "${AGENTSCREEN_SIGN_IDENTITY:-}" ]]; then
-    codesign --force --sign "$AGENTSCREEN_SIGN_IDENTITY" --timestamp "$dmg_tmp"
+  if [[ "$dmg_ok" -ne 1 ]]; then
+    echo "Error: hdiutil failed to create $dmg_name: $dmg_err" >&2
+    exit 1
+  fi
+
+  if [[ "$sign_identity" != "-" ]]; then
+    codesign --force --sign "$sign_identity" --timestamp "$dmg_tmp"
   fi
   if notary_ready; then
     submit_notary "$dmg_tmp"

@@ -79,7 +79,7 @@
         </details>
         <details class="faq-item" data-category="macos">
           <summary><span><span class="faq-cat">macOS</span>为什么预览正常，但 CLI 截图或移动窗口报权限不足？</span></summary>
-          <div class="faq-answer">v0.1 中，最先启动 <code>agentscreen serve</code> 的进程（GUI 或终端）会成为守护进程的 TCC 责任进程。建议先打开 <code>AgentScreen.app</code> 再用 CLI；v2 规划将统一通过 LaunchServices 唤醒宿主 App。</div>
+          <div class="faq-answer">在 macOS 上，最先启动 <code>agentscreen serve</code> 的进程（MyGo 桌面端或终端）会成为守护进程的 TCC 责任进程。建议先打开 <code>AgentScreen.app</code> 再调 CLI 以保持权限归属一致（v0.2.0 已统一为纯 Go + <code>purego</code> + MyGo + Vue 3 架构）。</div>
         </details>
         <details class="faq-item" data-category="macos">
           <summary><span><span class="faq-cat">macOS</span>能上架 Mac App Store 吗？</span></summary>

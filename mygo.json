@@ -1,0 +1,28 @@
+{
+  "$schema": "https://raw.githubusercontent.com/egoist/mygo/main/schema/mygo.json",
+  "name": "AgentScreen",
+  "slug": "agentscreen",
+  "identifier": "dev.agentscreen.app",
+  "version": "0.2.0",
+  "icon": "assets/icon.png",
+  "devUrl": "http://localhost:5173",
+  "devCommand": "npm --prefix frontend run dev",
+  "buildCommand": "npm --prefix frontend run build",
+  "frontendDist": "frontend/dist",
+  "bindings": "frontend/src/mygo.ts",
+  "out": "build",
+  "macos": {
+    "minimumSystemVersion": "14.0",
+    "icon": "assets/AgentScreen.icns",
+    "entitlements": "assets/entitlements.plist",
+    "infoPlist": {
+      "LSUIElement": false,
+      "NSScreenCaptureUsageDescription": "AgentScreen captures virtual displays to provide live previews and screenshots to local developer tools.",
+      "NSAccessibilityUsageDescription": "AgentScreen uses Accessibility to move application windows onto virtual displays when requested.",
+      "CFBundleLocalizations": ["en", "zh-Hans"],
+      "LSApplicationCategoryType": "public.app-category.developer-tools",
+      "NSHighResolutionCapable": true,
+      "NSSupportsAutomaticGraphicsSwitching": true
+    }
+  }
+}
