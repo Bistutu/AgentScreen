@@ -20,7 +20,7 @@ const extensionDiagnostics = translationURL ? startExtensionDiagnostics() : null
 let server;
 try {
   if (translationURL === 'fixture') {
-    const source = readFileSync(join(root, 'Tests/fixtures/translation.html'));
+    const source = readFileSync(join(root, 'testdata/fixtures/translation.html'));
     server = createServer((request, response) => {
       if (request.url !== '/') { response.writeHead(204).end(); return; }
       response.writeHead(200, {'Content-Type': 'text/html; charset=utf-8', 'Content-Language': 'en'});
@@ -65,7 +65,7 @@ try {
       page.on('console', message => {
         if (['error', 'warning'].includes(message.type())) report.diagnostics.push(message.text());
       });
-      const fixture = pathToFileURL(join(root, 'Tests/fixtures/workspace.html'));
+      const fixture = pathToFileURL(join(root, 'testdata/fixtures/workspace.html'));
       await page.goto(fixture.href);
       assert.equal(await page.title(), 'AgentScreen browser regression');
       const task = page.getByRole('button', {name: 'Run task'});

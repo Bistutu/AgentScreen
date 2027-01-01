@@ -65,7 +65,7 @@ public static class AgentScreenDesktop {
     $fixture = $null
     try {
         $ready = Join-Path $scratch 'ready.json'
-        $script = Join-Path $PSScriptRoot '..\Tests\fixtures\windows-display.ps1'
+        $script = Join-Path $PSScriptRoot '..\testdata\fixtures\windows-display.ps1'
         $focused = [AgentScreenDesktop]::GetForegroundWindow()
         $launch = @{
             FilePath = "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe"

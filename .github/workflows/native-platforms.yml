@@ -4,30 +4,40 @@ on:
   push:
     branches: [main]
     paths:
-      - platforms/**
-      - Sources/**
-      - Tests/**
-      - Package.swift
-      - brand/**
+      - '*.go'
+      - go.mod
+      - go.sum
+      - mygo.json
+      - cmd/**
+      - internal/**
+      - frontend/**
+      - assets/**
+      - testdata/**
       - skills/**
       - site/app.js
       - scripts/**
       - package.json
       - package-lock.json
+      - server.json
       - .github/workflows/native-platforms.yml
       - .github/workflows/release.yml
   pull_request:
     paths:
-      - platforms/**
-      - Sources/**
-      - Tests/**
-      - Package.swift
-      - brand/**
+      - '*.go'
+      - go.mod
+      - go.sum
+      - mygo.json
+      - cmd/**
+      - internal/**
+      - frontend/**
+      - assets/**
+      - testdata/**
       - skills/**
       - site/app.js
       - scripts/**
       - package.json
       - package-lock.json
+      - server.json
       - .github/workflows/native-platforms.yml
       - .github/workflows/release.yml
   workflow_call:
@@ -72,9 +82,9 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
         with:
-          go-version-file: platforms/go.mod
+          go-version-file: go.mod
           cache: true
-          cache-dependency-path: platforms/go.sum
+          cache-dependency-path: go.sum
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: '22'
@@ -83,47 +93,40 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends xvfb x11-utils x11-xserver-utils python3
       - name: Format, vet, test with race detector, and build static binary
-        working-directory: platforms
         env:
           AGENTSCREEN_EXPECTED_GOARCH: ${{ matrix.arch }}
+          AGENTSCREEN_BACKEND: mock
+          AGENTSCREEN_ALLOW_REAL_DISPLAY: '0'
         run: |
           test "$(go env GOOS)/$(go env GOARCH)" = "linux/$AGENTSCREEN_EXPECTED_GOARCH"
-          mkdir -p ../qa
-          unformatted=$(gofmt -l .)
+          mkdir -p qa
+          unformatted=$(gofmt -l cmd internal .)
           if [[ -n "$unformatted" ]]; then
             echo "Unformatted Go files:" >&2
             printf '%s\n' "$unformatted" >&2
             exit 1
           fi
-          go vet ./... 2>&1 | tee ../qa/go-vet.log
-          go test -race -coverprofile=../qa/go-coverage.out ./... 2>&1 | tee ../qa/go-test.log
-          CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o ../qa/agentscreen-linux ./cmd/agentscreen
-          CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o ../qa/pngcheck ./cmd/pngcheck
+          CGO_ENABLED=0 go vet ./cmd/... ./internal/... 2>&1 | tee qa/go-vet.log
+          go test -race -coverprofile=qa/go-coverage.out ./cmd/... ./internal/... 2>&1 | tee qa/go-test.log
+          CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o qa/agentscreen-linux ./cmd/agentscreen
+          CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o qa/pngcheck ./cmd/pngcheck
       - name: Verify real headless X11 sessions and presets
         run: |
           "$PWD/qa/agentscreen-linux" run --size 720p --ttl 15 -- sh -eu -c 'xdpyinfo | grep -E "dimensions: +1280x720 pixels"'
           sh scripts/verify-linux.sh "$PWD/qa/agentscreen-linux" "$PWD/qa/display.png" "$PWD/qa/pngcheck" 2>&1 | tee qa/xvfb.log
-      - name: Verify skill sync, scripts, Info.plist, and cross-platform safety checks
+      - name: Verify skill sync, scripts, frontend, and safety guardrails
         run: |
-          cmp -s skills/agentscreen/SKILL.md platforms/internal/mcp/SKILL.md
+          cmp -s skills/agentscreen/SKILL.md internal/mcp/SKILL.md
           node --check site/app.js
           npm run lint:scripts
           sh -n scripts/agentscreen
           sh -n scripts/verify-linux.sh
           bash -n scripts/package-macos.sh
           bash -n scripts/run-all-tests.sh
-          python3 -m py_compile brand/build-icns.py
-          python3 - <<'PY'
-          import plistlib
-          with open('brand/Info.plist', 'rb') as f:
-              plist = plistlib.load(f)
-          for key in ('CFBundleIdentifier', 'CFBundleExecutable', 'CFBundleShortVersionString',
-                      'LSMinimumSystemVersion', 'NSScreenCaptureUsageDescription'):
-              assert plist.get(key), f'Missing required Info.plist key: {key}'
-          assert plist['CFBundleIdentifier'] == 'dev.agentscreen.app'
-          assert set(plist.get('CFBundleLocalizations', [])) >= {'en', 'zh-Hans'}
-          print('Info.plist validated:', plist['CFBundleIdentifier'], plist['CFBundleShortVersionString'])
-          PY
+          npm --prefix frontend ci --no-audit --no-fund
+          npm --prefix frontend run typecheck
+          npm --prefix frontend run test:unit
+          npm --prefix frontend run build
           npm run test:safety
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: always()
@@ -135,78 +138,70 @@ jobs:
             qa/*.png
 
   macos:
-    name: macOS Swift, Mock E2E & Packaging
+    name: macOS Go + MyGo, Mock E2E & Packaging
     if: github.event_name != 'workflow_dispatch' || !inputs.verify_hosted_driver
     runs-on: macos-15
-    timeout-minutes: 45
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+        with:
+          go-version-file: go.mod
+          cache: true
+          cache-dependency-path: go.sum
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: '22'
       - name: Toolchain info
         run: |
           sw_vers
-          swift --version
+          go version
           node --version
-      - name: Build Swift package and verify CLI basics
+      - name: Install frontend dependencies & run unit tests/build
         run: |
-          mkdir -p qa/snapshots
-          swift build 2>&1 | tee qa/swift-build.log
-          .build/debug/agentscreen --help
-          .build/debug/agentscreen --version
-      - name: Run Swift Testing suite with coverage and UI snapshots
-        env:
-          AGENTSCREEN_SNAPSHOT_DIR: ${{ github.workspace }}/qa/snapshots
-          AGENTSCREEN_BACKEND: mock
-          AGENTSCREEN_ALLOW_REAL_DISPLAY: '0'
-        run: |
-          swift test --enable-swift-testing --disable-xctest --enable-code-coverage 2>&1 | tee qa/swift-test.log
-      - name: Generate Swift code coverage summary
-        run: |
-          codecov_json=$(swift test --enable-swift-testing --disable-xctest --show-codecov-path)
-          cp "$codecov_json" qa/swift-coverage.json
-          python3 - "$codecov_json" <<'PY' | tee qa/swift-coverage.md >> "$GITHUB_STEP_SUMMARY"
-          import json, sys
-          data = json.load(open(sys.argv[1]))
-          totals = data["data"][0]["totals"]
-          lines = totals["lines"]
-          funcs = totals["functions"]
-          print("### macOS Swift Code Coverage")
-          print(f"- **Lines**: {lines['covered']}/{lines['count']} ({lines['percent']:.1f}%)")
-          print(f"- **Functions**: {funcs['covered']}/{funcs['count']} ({funcs['percent']:.1f}%)")
-          PY
-      - name: Verify UI snapshot sanity
-        run: |
-          count=$(find qa/snapshots -name '*.png' -size +1k | wc -l | tr -d ' ')
-          echo "Generated $count non-empty UI snapshot PNGs"
-          if [[ "$count" -eq 0 ]]; then
-            echo "Error: no non-empty UI snapshot PNGs emitted under qa/snapshots" >&2
-            exit 1
-          fi
-      - name: Run release performance benchmarks
+          npm --prefix frontend ci --no-audit --no-fund
+          npm --prefix frontend run typecheck
+          npm --prefix frontend run test:unit
+          npm --prefix frontend run build
+      - name: Vet, race tests, coverage & 6-arch cross-builds
         env:
           AGENTSCREEN_BACKEND: mock
           AGENTSCREEN_ALLOW_REAL_DISPLAY: '0'
         run: |
-          swift run -c release AgentScreenBenchmarks --json 2>&1 | tee qa/benchmarks.log
+          mkdir -p qa/dist qa/bundle-extract qa/e2e-screenshots
+          CGO_ENABLED=0 go vet ./... 2>&1 | tee qa/go-vet.log
+          CGO_ENABLED=1 go test -race -coverprofile=qa/go-coverage.out ./... 2>&1 | tee qa/go-test.log
+          for target in darwin/arm64 darwin/amd64 linux/amd64 linux/arm64 windows/amd64 windows/arm64; do
+            os="${target%/*}"
+            arch="${target#*/}"
+            CGO_ENABLED=0 GOOS="$os" GOARCH="$arch" go build -o "qa/agentscreen-${os}-${arch}" ./cmd/agentscreen
+          done
       - name: Run safe simulated local E2E, CLI, and safety checks
         env:
           AGENTSCREEN_BACKEND: mock
           AGENTSCREEN_ALLOW_REAL_DISPLAY: '0'
+          AGENTSCREEN_BIN: ${{ github.workspace }}/qa/agentscreen-darwin-arm64
         run: |
           npm run lint:scripts
           npm run test:safety
           npm run test:cli
           npm run test:local
+      - name: Run Playwright E2E regression (mock headless bridge)
+        env:
+          AGENTSCREEN_BACKEND: mock
+          AGENTSCREEN_ALLOW_REAL_DISPLAY: '0'
+          AGENTSCREEN_E2E_OUT: ${{ github.workspace }}/qa/e2e-screenshots
+        run: |
+          npm ci --no-audit --no-fund
+          npx playwright install chromium
+          node scripts/e2e-regression.mjs --out-dir qa/e2e-screenshots 2>&1 | tee qa/e2e.log
       - name: Package macOS universal app smoke check (.zip + .dmg)
         env:
           AGENTSCREEN_SKIP_TESTS: '1'
         run: |
-          mkdir -p qa/dist qa/bundle-extract
-          bash scripts/package-macos.sh qa/dist --dmg
+          bash scripts/package-macos.sh qa/dist --dmg --skip-frontend --skip-tests
           shopt -s nullglob
           zips=(qa/dist/AgentScreen-*-macOS-universal.zip)
           dmgs=(qa/dist/AgentScreen-*-macOS-universal.dmg)
@@ -225,12 +220,12 @@ jobs:
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: always()
         with:
-          name: macos-swift-qa
+          name: macos-go-mygo-qa
           path: |
             qa/*.log
-            qa/*.md
+            qa/*.out
             qa/*.json
-            qa/snapshots/*.png
+            qa/e2e-screenshots/*.png
             qa/bundle-evidence/**
 
   windows:
@@ -252,24 +247,26 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
         with:
-          go-version-file: platforms/go.mod
+          go-version-file: go.mod
           cache: true
-          cache-dependency-path: platforms/go.sum
+          cache-dependency-path: go.sum
       - name: Vet, test, and build on Windows
         shell: pwsh
-        working-directory: platforms
         env:
           AGENTSCREEN_EXPECTED_GOARCH: ${{ matrix.arch }}
+          AGENTSCREEN_BACKEND: mock
+          AGENTSCREEN_ALLOW_REAL_DISPLAY: '0'
+          CGO_ENABLED: '0'
         run: |
           if ((go env GOOS) -ne 'windows' -or (go env GOARCH) -ne $env:AGENTSCREEN_EXPECTED_GOARCH) {
             throw 'Go is targeting a different OS or architecture.'
           }
-          $null = New-Item -ItemType Directory -Force ../qa
-          go vet ./... 2>&1 | Tee-Object -FilePath ../qa/go-vet.log
+          $null = New-Item -ItemType Directory -Force qa
+          go vet ./cmd/... ./internal/... 2>&1 | Tee-Object -FilePath qa/go-vet.log
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          go test -v ./... 2>&1 | Tee-Object -FilePath ../qa/go-test.log
+          go test -v ./internal/buildinfo ./internal/geometry ./internal/protocol ./internal/safety ./internal/displaycore ./internal/evidence ./internal/mcp ./internal/mockengine ./internal/stream ./internal/service ./internal/cli ./internal/winmonitor ./cmd/agentscreen ./cmd/pngcheck 2>&1 | Tee-Object -FilePath qa/go-test.log
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          go build -trimpath -o ../qa/agentscreen.exe ./cmd/agentscreen
+          go build -trimpath -o qa/agentscreen.exe ./cmd/agentscreen
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Verify the CLI, version, and desktop inventory when available
         shell: pwsh
@@ -306,20 +303,20 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
         with:
-          go-version-file: platforms/go.mod
+          go-version-file: go.mod
           cache: true
-          cache-dependency-path: platforms/go.sum
+          cache-dependency-path: go.sum
       - name: Build AgentScreen for the Windows desktop
         shell: pwsh
-        working-directory: platforms
         env:
           AGENTSCREEN_EXPECTED_GOARCH: ${{ matrix.arch }}
+          CGO_ENABLED: '0'
         run: |
           if ((go env GOOS) -ne 'windows' -or (go env GOARCH) -ne $env:AGENTSCREEN_EXPECTED_GOARCH) {
             throw 'Go is targeting a different OS or architecture.'
           }
-          $null = New-Item -ItemType Directory -Force ../qa
-          go build -trimpath -o ../qa/agentscreen.exe ./cmd/agentscreen
+          $null = New-Item -ItemType Directory -Force qa
+          go build -trimpath -o qa/agentscreen.exe ./cmd/agentscreen
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Verify the isolated output and capture
         shell: pwsh
@@ -345,22 +342,19 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
         with:
-          go-version-file: platforms/go.mod
+          go-version-file: go.mod
           cache: true
-          cache-dependency-path: platforms/go.sum
+          cache-dependency-path: go.sum
       - name: Build and test the preconfigured virtual output
         shell: pwsh
+        env:
+          CGO_ENABLED: '0'
         run: |
           $qa = Join-Path $env:RUNNER_TEMP ('agentscreen-qa-' + $env:GITHUB_RUN_ID + '-' + $env:GITHUB_RUN_ATTEMPT)
           $null = New-Item -ItemType Directory -Force $qa
           "AGENTSCREEN_QA_DIRECTORY=$qa" >> $env:GITHUB_ENV
-          Push-Location platforms
-          try {
-            go build -trimpath -o "$qa/agentscreen.exe" ./cmd/agentscreen
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          } finally {
-            Pop-Location
-          }
+          go build -trimpath -o "$qa/agentscreen.exe" ./cmd/agentscreen
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           & ./scripts/verify-windows.ps1 -AgentScreen "$qa/agentscreen.exe" -UseSingleVirtualDisplay -Output "$qa/display.png" |
             Tee-Object -FilePath "$qa/virtual-display.json"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4

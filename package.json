@@ -13,9 +13,10 @@
     "test:safety": "node scripts/verify-safety.mjs",
     "test:cli": "node scripts/verify-cli.mjs",
     "test:local": "node scripts/verify-local.mjs",
+    "test:go": "CGO_ENABLED=0 go vet ./... && AGENTSCREEN_BACKEND=mock AGENTSCREEN_ALLOW_REAL_DISPLAY=0 CGO_ENABLED=1 go test -race -cover ./...",
+    "test:fe": "npm --prefix frontend run typecheck && npm --prefix frontend run test:unit && npm --prefix frontend run build",
+    "test:e2e": "node scripts/e2e-regression.mjs",
     "test:all": "bash scripts/run-all-tests.sh",
-    "test:swift": "swift test --enable-swift-testing --disable-xctest --enable-code-coverage",
-    "test:go": "cd platforms && go vet ./... && go test -race -cover ./...",
     "test:macos": "node scripts/verify-macos.mjs",
     "test:playwright": "node scripts/verify-playwright.mjs"
   },

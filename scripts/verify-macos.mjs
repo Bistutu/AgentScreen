@@ -67,8 +67,8 @@ try {
     await eventually(() => requireSuccess(call('list')).sessions.length === 0, 'time-limited lease to expire');
     report.cases.push('lease renewal and automatic expiry');
 
-    const debug = resolve(process.env.AGENTSCREEN_DEBUG_BIN || join(root, '.build/debug/agentscreen'));
-    if (existsSync(debug)) {
+    const debug = resolve(process.env.AGENTSCREEN_DEBUG_BIN || binary);
+    if (existsSync(debug) && process.env.AGENTSCREEN_RUN_LEGACY_VERIFY_UI === '1') {
       const output = join(directory, 'ui');
       execFileSync(debug, ['__verify_ui', output], {env, timeout: 75000, stdio: 'inherit'});
       report.cases.push('native dashboard and live preview pause, restore, and close');

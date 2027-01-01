@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: Existing tag to package (e.g. v0.2.0; defaults to Info.plist version in dry-run)
+        description: Existing tag to package (e.g. v0.2.0; defaults to mygo.json version in dry-run)
         required: false
         type: string
       dry_run:
@@ -46,6 +46,9 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: '22'
       - id: meta
         env:
           EVENT_NAME: ${{ github.event_name }}
@@ -63,8 +66,8 @@ jobs:
             dry_run="${INPUT_DRY_RUN:-true}"
             tag="${INPUT_TAG:-}"
             if [[ -z "$tag" ]]; then
-              plist_ver=$(python3 -c 'import plistlib; print(plistlib.load(open("brand/Info.plist","rb"))["CFBundleShortVersionString"])')
-              tag="v${plist_ver}"
+              mygo_ver=$(node -p 'JSON.parse(require("fs").readFileSync("mygo.json","utf8")).version')
+              tag="v${mygo_ver}"
               checkout_ref="$FULL_REF"
             else
               checkout_ref="$tag"
@@ -110,9 +113,9 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
         with:
-          go-version-file: platforms/go.mod
+          go-version-file: go.mod
           cache: true
-          cache-dependency-path: platforms/go.sum
+          cache-dependency-path: go.sum
       - name: Build static binary and package tarball
         env:
           AGENTSCREEN_EXPECTED_GOARCH: ${{ matrix.arch }}
@@ -122,11 +125,11 @@ jobs:
           test "$(go env GOOS)/$(go env GOARCH)" = "linux/$AGENTSCREEN_EXPECTED_GOARCH"
           stage="dist/agentscreen-${RELEASE_VERSION}-linux-${AGENTSCREEN_EXPECTED_GOARCH}"
           mkdir -p "$stage"
-          (
-            cd platforms
-            go vet ./...
-            CGO_ENABLED=0 go build -trimpath -ldflags="-s -w -X main.version=${RELEASE_VERSION}" -o "../${stage}/agentscreen" ./cmd/agentscreen
-          )
+          commit=$(git rev-parse --short HEAD 2>/dev/null || echo dev)
+          build_date=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+          ldflags="-s -w -X github.com/Bistutu/AgentScreen/internal/buildinfo.Version=${RELEASE_VERSION} -X github.com/Bistutu/AgentScreen/internal/buildinfo.Commit=${commit} -X github.com/Bistutu/AgentScreen/internal/buildinfo.BuildDate=${build_date}"
+          CGO_ENABLED=0 go vet ./cmd/... ./internal/...
+          CGO_ENABLED=0 go build -trimpath -ldflags="$ldflags" -o "${stage}/agentscreen" ./cmd/agentscreen
           chmod 755 "$stage/agentscreen"
           out="$("$stage/agentscreen" --version)"
           echo "Built: $out"
@@ -166,28 +169,28 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
         with:
-          go-version-file: platforms/go.mod
+          go-version-file: go.mod
           cache: true
-          cache-dependency-path: platforms/go.sum
+          cache-dependency-path: go.sum
       - name: Build binary and package zip
         env:
           AGENTSCREEN_EXPECTED_GOARCH: ${{ matrix.arch }}
           RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
+          CGO_ENABLED: '0'
         run: |
           if ((go env GOOS) -ne 'windows' -or (go env GOARCH) -ne $env:AGENTSCREEN_EXPECTED_GOARCH) {
             throw 'Go is targeting a different OS or architecture.'
           }
           $stage = "dist/agentscreen-$($env:RELEASE_VERSION)-windows-$($env:AGENTSCREEN_EXPECTED_GOARCH)"
           $null = New-Item -ItemType Directory -Force $stage
-          Push-Location platforms
-          try {
-            go vet ./...
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-            go build -trimpath -ldflags="-s -w -X main.version=$($env:RELEASE_VERSION)" -o "../$stage/agentscreen.exe" ./cmd/agentscreen
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          } finally {
-            Pop-Location
-          }
+          $commit = (git rev-parse --short HEAD 2>$null)
+          if (-not $commit) { $commit = 'dev' }
+          $buildDate = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')
+          $ldflags = "-s -w -X github.com/Bistutu/AgentScreen/internal/buildinfo.Version=$($env:RELEASE_VERSION) -X github.com/Bistutu/AgentScreen/internal/buildinfo.Commit=$commit -X github.com/Bistutu/AgentScreen/internal/buildinfo.BuildDate=$buildDate"
+          go vet ./cmd/... ./internal/...
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          go build -trimpath -ldflags="$ldflags" -o "$stage/agentscreen.exe" ./cmd/agentscreen
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $out = & "./$stage/agentscreen.exe" --version
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           Write-Host "Built: $out"
@@ -207,12 +210,24 @@ jobs:
     name: Build macOS (universal .zip + .dmg)
     needs: prepare
     runs-on: macos-15
-    timeout-minutes: 45
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           ref: ${{ needs.prepare.outputs.ref }}
           persist-credentials: false
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+        with:
+          go-version-file: go.mod
+          cache: true
+          cache-dependency-path: go.sum
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: '22'
+      - name: Install frontend dependencies & build
+        run: |
+          npm --prefix frontend ci --no-audit --no-fund
+          npm --prefix frontend run build
       - name: Configure optional Apple Developer signing & notarization
         env:
           CERT_B64: ${{ secrets.MACOS_CERTIFICATE_BASE64 }}
@@ -251,16 +266,15 @@ jobs:
           RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
           DRY_RUN: ${{ needs.prepare.outputs.dry_run }}
           BUILD_NUMBER: ${{ github.run_number }}
-          AGENTSCREEN_SKIP_TESTS: '1'
         run: |
           if [[ "$DRY_RUN" != "true" ]]; then
-            plist_version=$(/usr/libexec/PlistBuddy -c 'Print CFBundleShortVersionString' brand/Info.plist)
-            if [[ "$plist_version" != "$RELEASE_VERSION" ]]; then
-              echo "Version mismatch: tag ($RELEASE_VERSION) vs brand/Info.plist ($plist_version)" >&2
+            mygo_ver=$(node -p 'JSON.parse(require("fs").readFileSync("mygo.json","utf8")).version')
+            if [[ "$mygo_ver" != "$RELEASE_VERSION" ]]; then
+              echo "Version mismatch: tag ($RELEASE_VERSION) vs mygo.json ($mygo_ver)" >&2
               exit 1
             fi
           fi
-          bash scripts/package-macos.sh dist --version "$RELEASE_VERSION" --build-number "$BUILD_NUMBER" --dmg
+          bash scripts/package-macos.sh dist --version "$RELEASE_VERSION" --build-number "$BUILD_NUMBER" --dmg --skip-frontend --skip-tests
       - name: Clean up temporary signing credentials
         if: always()
         run: |

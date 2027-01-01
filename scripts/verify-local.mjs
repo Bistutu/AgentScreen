@@ -37,7 +37,7 @@ try {
         throw new Error(`Unexpected UDS EPERM in CI: ${doctorRes.stdout}`);
       }
       report.skippedInSandbox = true;
-      report.sandboxNote = 'AF_UNIX connect blocked by Seatbelt sandbox; full mock E2E runs in Swift Testing via socketpair.';
+      report.sandboxNote = 'AF_UNIX connect blocked by Seatbelt sandbox; full mock E2E runs in Go tests via socketpair.';
       return;
     }
 

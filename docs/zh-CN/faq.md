@@ -9,6 +9,9 @@
 - 需要复用宿主机真实 GPU / WebGL / ColorSync / 音频，但不想启动数 GB 虚拟机。
 - 人机并行协作的本地 AI Agent QA，不能抢占鼠标焦点或弄乱主屏。
 
+### 为什么 v0.2.0 从 Swift/ObjC 重构为纯 Go + MyGo + Vue 3？
+将 macOS 桌面应用、CLI、MCP 服务、Linux X11 抓帧与 Windows 显示器后端统一到单个 `CGO_ENABLED=0` Go 模块后，消除了多工具链割裂与 Swift/ObjC/CGO 维护负担，支持 6 目标一键交叉编译，并可通过 `--headless-bridge` + Playwright 对真实控制台 UI 进行硬件安全的端到端回归测试。
+
 ### AgentScreen 能绕过反爬虫或 CAPTCHA 吗？
 **不能。** 在 `Xvfb` 或 `CGVirtualDisplay` 中运行浏览器并不能躲避风控检测，AgentScreen 也不面向反检测场景。
 
@@ -16,7 +19,7 @@
 `playwright-cli`、`chrome-devtools-mcp`、`cua-driver` 和 `agent-desktop` 已经把操控层做得非常好。AgentScreen 专注做好**虚拟屏生命周期、焦点保护、HITL 输入租约与可核验证据清单（`agentscreen.evidence/v1`）**，与任意驱动工具自由组合。
 
 ### 和 `Fanzzzd/agent-screen`、`carleft/AgentScreen` 是什么关系？
-它们是彼此独立的开源项目，恰好同名。本仓库 **`Bistutu/AgentScreen`**（Apache-2.0）聚焦跨操作系统统一契约（macOS + 纯 Go Linux `MIT-SHM` + Windows 实验性 x64）、落盘优先证据清单与精简 MCP 工具面。
+它们是彼此独立的开源项目，恰好同名。本仓库 **`Bistutu/AgentScreen`**（Apache-2.0）聚焦跨操作系统统一契约（纯 Go macOS `purego` + Linux `MIT-SHM` + Windows 实验性 x64）、落盘优先证据清单与精简 MCP 工具面。
 
 ## 安全与信任
 
@@ -24,7 +27,7 @@
 **不是。** 虚拟屏上的进程仍以你的系统用户身份运行，共享文件系统、环境变量、SSH 密钥、钥匙串与剪贴板。运行不可信代码请使用 Docker、`tart` 或 MicroVM。
 
 ### 为什么强调签名、公证、非 `/tmp` 目录和 `input_lease`？
-2026-12-10 Malwarebytes 披露了利用 `CGVirtualDisplay`（"HVNC Display"）隐藏恶意 Chrome 操作的 **LawfulRAT**。合法工具必须做到透明可核验：Apache-2.0 开源、正式版 Developer ID 签名与公证、用户私有 `0700`/`0600` 运行时目录、`0600` 共享内存权限，以及涉及真实输入时的显式授权边界（`input_lease`）。
+2026-12-10 Malwarebytes 披露了利用 `CGVirtualDisplay`（"HVNC Display"）隐藏恶意 Chrome 操作的 **LawfulRAT**。合法工具必须做到透明可核验：Apache-2.0 开源、正式版 Developer ID 签名与公证（`scripts/package-macos.sh` 与 CI 已集成）、用户私有 `0700`/`0600` 运行时目录、`0600` 共享内存权限，以及涉及真实输入时的显式授权边界（`input_lease`）。
 
 ## macOS
 
@@ -35,12 +38,12 @@
 不能。`CGVirtualDisplay` 属于未公开的私有 CoreGraphics SPI，不符合 App Store 审核规则（2.5.1），需采用 App Store 外直接分发。
 
 ### 为什么桌面预览正常，但 CLI `screenshot` 或 `move` 提示无权限？
-v0.1 中，先启动 `agentscreen serve` 的一方（GUI 或终端）会成为守护进程的 TCC 责任进程。建议先打开 `AgentScreen.app` 再使用 CLI；v2 路线图将统一通过 LaunchServices 唤醒宿主 App。
+先启动 `agentscreen serve` 的一方（GUI 或终端）会成为守护进程的 TCC 责任进程。建议先打开 `AgentScreen.app` 再使用 CLI。
 
 ## Linux
 
 ### 还需要安装 ImageMagick 吗？
-**不需要。** AgentScreen 已将 `import` 替换为纯 Go 零 CGO 的 `jezek/xgb` + `gen2brain/shm` 后端，使用 `0600` 共享内存并在附着后立即 `IPC_RMID`（不可用时自动回退 `GetImage`），仅需安装 `Xvfb`。
+**不需要。** AgentScreen 使用纯 Go 零 CGO 的 `jezek/xgb` + `gen2brain/shm` 后端，以 `0600` 共享内存并在附着后立即 `IPC_RMID`（不可用时自动回退 `GetImage`），仅需安装 `Xvfb`。
 
 ### 为什么 Chromium WebGL 在 `Xvfb` 下异常？
 Chromium 正在退场自动 SwiftShader WebGL 回退。请切换到 Mesa `llvmpipe` 软件渲染（2026 年基准测试比 SwiftShader 省约 49% CPU）并保留 `--ozone-platform=x11`。
