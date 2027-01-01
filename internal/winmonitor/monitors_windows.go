@@ -6,6 +6,7 @@ import (
 	"strings"
 	"sync"
 	"syscall"
+	"time"
 	"unsafe"
 )
 
@@ -233,18 +234,31 @@ func Move(monitor Monitor, pid uint32, index int) error {
 		return fmt.Errorf("virtual display changed before moving the window")
 	}
 	const flags = 0x1 | 0x4 | 0x10 // NOSIZE | NOZORDER | NOACTIVATE
-	ok, _, err = setWindowPos.Call(window, 0, uintptr(uint32(x)), uintptr(uint32(y)), 0, 0, flags)
+	// Canonical sign-extension for negative virtual-desktop coordinates on 64-bit Windows.
+	ok, _, err = setWindowPos.Call(window, 0, uintptr(x), uintptr(y), 0, 0, flags)
 	if ok == 0 {
 		if errors.Is(err, syscall.ERROR_ACCESS_DENIED) {
 			return fmt.Errorf("move window: access denied (target process may be elevated)")
 		}
 		return fmt.Errorf("move window: %w", err)
 	}
-	var movedOuter Rect
-	ok, _, _ = getWindowRect.Call(window, uintptr(unsafe.Pointer(&movedOuter)))
-	moved := visibleFrameBounds(window, movedOuter)
-	if ok == 0 || moved.Left < area.Left || moved.Right > area.Right || moved.Top < area.Top || moved.Bottom > area.Bottom {
-		_, _, _ = setWindowPos.Call(window, 0, uintptr(uint32(original.Left)), uintptr(uint32(original.Top)), 0, 0, flags)
+	// Cross-DPI settle/retry (3x25ms) to allow Per-Monitor V2 DPI frame adjustments to finish.
+	landed := false
+	for attempt := 0; attempt < 3; attempt++ {
+		var movedOuter Rect
+		ok, _, _ = getWindowRect.Call(window, uintptr(unsafe.Pointer(&movedOuter)))
+		moved := visibleFrameBounds(window, movedOuter)
+		if ok != 0 && moved.Left >= area.Left && moved.Right <= area.Right && moved.Top >= area.Top && moved.Bottom <= area.Bottom {
+			landed = true
+			break
+		}
+		if attempt < 2 {
+			time.Sleep(25 * time.Millisecond)
+			_, _, _ = setWindowPos.Call(window, 0, uintptr(x), uintptr(y), 0, 0, flags)
+		}
+	}
+	if !landed {
+		_, _, _ = setWindowPos.Call(window, 0, uintptr(original.Left), uintptr(original.Top), 0, 0, flags)
 		return fmt.Errorf("window did not move fully inside the virtual display")
 	}
 	return nil

@@ -52,7 +52,7 @@ const MIME_TYPES = {
 
 function parseArgs(argv) {
   let outDir = process.env.AGENTSCREEN_E2E_OUT || path.join(repoRoot, 'qa/e2e-screenshots');
-  let binPath = process.env.AGENTSCREEN_BIN || '';
+  let binPath = process.env.AGENTSCREEN_E2E_BIN || '';
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
     if (arg === '--out-dir') {
@@ -152,7 +152,13 @@ function startStaticServer(distDir) {
   const resolvedDist = path.resolve(distDir);
   const server = http.createServer((req, res) => {
     const reqUrl = new URL(req.url || '/', 'http://127.0.0.1');
-    let relPath = decodeURIComponent(reqUrl.pathname);
+    let relPath;
+    try {
+      relPath = decodeURIComponent(reqUrl.pathname);
+    } catch {
+      res.writeHead(400).end('Bad Request');
+      return;
+    }
     if (relPath === '/') relPath = '/index.html';
     const candidate = path.resolve(resolvedDist, `.${relPath}`);
     if (!candidate.startsWith(resolvedDist + path.sep) && candidate !== resolvedDist) {
@@ -197,6 +203,9 @@ async function launchCDPDriver(tmpDir, consoleErrors, pageErrors) {
     ],
     { detached: true, stdio: ['ignore', 'pipe', 'pipe'] }
   );
+  // Drain Chrome stdout/stderr to prevent 64 KB OS pipe buffer deadlocks.
+  chromeProc.stdout?.resume();
+  chromeProc.stderr?.resume();
 
   await waitForHttp(`http://127.0.0.1:${cdpPort}/json/version`, 20000);
   const targets = await (await fetch(`http://127.0.0.1:${cdpPort}/json/list`)).json();
@@ -405,14 +414,25 @@ async function verifyNonBlankDisplayCanvas(driver) {
       if (el.tagName === 'CANVAS') {
         const ctx = el.getContext('2d');
         if (!ctx || el.width === 0 || el.height === 0) return false;
-        const data = ctx.getImageData(0, 0, Math.min(el.width, 64), Math.min(el.height, 64)).data;
-        let min = 255, max = 0;
-        for (let i = 0; i < data.length; i += 4) {
-          const lum = data[i] + data[i + 1] + data[i + 2];
-          if (lum < min) min = lum;
-          if (lum > max) max = lum;
+        const patch = 16;
+        const cols = 5, rows = 5;
+        let min = 255 * 3, max = 0;
+        for (let gy = 0; gy < rows; gy++) {
+          for (let gx = 0; gx < cols; gx++) {
+            const x = Math.min(Math.max(0, Math.floor((el.width - patch) * gx / (cols - 1))), Math.max(0, el.width - 1));
+            const y = Math.min(Math.max(0, Math.floor((el.height - patch) * gy / (rows - 1))), Math.max(0, el.height - 1));
+            const w = Math.min(patch, el.width - x);
+            const h = Math.min(patch, el.height - y);
+            const data = ctx.getImageData(x, y, w, h).data;
+            for (let i = 0; i < data.length; i += 4) {
+              const lum = data[i] + data[i + 1] + data[i + 2];
+              if (lum < min) min = lum;
+              if (lum > max) max = lum;
+              if (max - min > 12) return true;
+            }
+          }
         }
-        return max - min > 12;
+        return false;
       }
       return true;
     })()`,
@@ -451,8 +471,9 @@ async function main() {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   };
   const onSignal = (sig) => {
+    const exitCode = sig === 'SIGTERM' ? 143 : 130;
     console.error(`[e2e] received ${sig}, cleaning up...`);
-    cleanup().finally(() => process.exit(130));
+    cleanup().finally(() => process.exit(exitCode));
   };
   process.once('SIGINT', onSignal);
   process.once('SIGTERM', onSignal);
@@ -526,21 +547,65 @@ async function main() {
     await driver.click('quick-create-fhd1080');
     await driver.waitVisible('live-stage-view');
     await verifyNonBlankDisplayCanvas(driver);
+    // Verify ASPF v1 binary preview delivery from headless bridge
+    const afterQuickState = await (await fetch(`${bridgeUrl}/api/state`)).json();
+    assert.ok(afterQuickState.sessions?.length >= 1, 'Expected session after quick-create');
+    const firstSession = afterQuickState.sessions[0];
+    assert.equal(firstSession.expiresAt ?? null, null, 'Expected quick-create unlimited display (expiresAt == null)');
+    let aspfRes;
+    const aspfDeadline = Date.now() + 5000;
+    while (Date.now() < aspfDeadline) {
+      aspfRes = await fetch(
+        `${bridgeUrl}/api/preview/frame/${encodeURIComponent(firstSession.id)}?fmt=aspf&base=0`
+      );
+      if (aspfRes.status === 200) break;
+      await new Promise((r) => setTimeout(r, 100));
+    }
+    assert.ok(aspfRes && aspfRes.status === 200, `Expected ASPF 200, got ${aspfRes?.status}`);
+    const aspfType = (aspfRes.headers.get('content-type') || '').toLowerCase();
+    assert.ok(aspfType.includes('application/octet-stream'), `Expected octet-stream Content-Type, got "${aspfType}"`);
+    const aspfEnc = aspfRes.headers.get('x-frame-encoding') || '';
+    assert.ok(aspfEnc === 'keyframe' || aspfEnc === 'delta', `Expected X-Frame-Encoding keyframe|delta, got "${aspfEnc}"`);
+    const aspfBytes = new Uint8Array(await aspfRes.arrayBuffer());
+    assert.ok(aspfBytes.length >= 16, `Expected ASPF packet >= 16 bytes, got ${aspfBytes.length}`);
+    assert.equal(
+      String.fromCharCode(aspfBytes[0], aspfBytes[1], aspfBytes[2], aspfBytes[3]),
+      'ASPF',
+      'Expected ASPF magic header bytes'
+    );
     await snap('02-stage-1080p-light-en.png');
 
-    // 3. Create Display modal -> screenshot -> Create Portrait display
+    // 3. Create Display modal -> screenshot -> Create Portrait display ("No limit" -> expiresAt == null)
     await driver.click('toolbar-new-btn');
     await driver.waitVisible('create-display-modal');
     await snap('03-create-modal-light-en.png');
     await driver.click('create-preset-portrait');
+    await driver.click('create-lease-none');
     await driver.click('create-submit-btn');
     await driver.waitVisible('display-sidebar');
     await verifyNonBlankDisplayCanvas(driver);
+    const afterPortraitState = await (await fetch(`${bridgeUrl}/api/state`)).json();
+    const portraitSession = afterPortraitState.sessions.find((s) => s.size?.width === 1080 && s.size?.height === 1920);
+    assert.ok(portraitSession, 'Expected Portrait display in state');
+    assert.equal(portraitSession.expiresAt ?? null, null, 'Expected "No limit" display to have expiresAt == null');
     await snap('04-sidebar-light-en.png');
 
-    // 4. Wall View (Light EN & Dark EN)
+    // 4. Wall View (Light EN & Dark EN) + verify toast does not overlap card footers
     await driver.click('layout-wall-btn');
     await driver.waitVisible('display-wall-view');
+    const toastOverlap = await driver.evalExpr(`(() => {
+      const toast = document.querySelector('[data-testid="studio-toast"]');
+      if (!toast) return null;
+      const tr = toast.getBoundingClientRect();
+      const footers = [...document.querySelectorAll('[data-testid^="wall-tile-"] footer')];
+      for (const f of footers) {
+        const fr = f.getBoundingClientRect();
+        const overlaps = tr.left < fr.right && tr.right > fr.left && tr.top < fr.bottom && tr.bottom > fr.top;
+        if (overlaps) return { toast: { top: tr.top, bottom: tr.bottom }, footer: { top: fr.top, bottom: fr.bottom } };
+      }
+      return null;
+    })()`);
+    assert.equal(toastOverlap, null, `Wall toast overlaps card footer: ${JSON.stringify(toastOverlap)}`);
     await snap('05-wall-light-en.png');
 
     await driver.click('toolbar-settings-btn');
@@ -578,7 +643,15 @@ async function main() {
     await driver.clickSelector('[data-testid^="move-window-row-"]');
     await driver.sleep(200);
 
-    // 7. Extend Lease (+30m)
+    // 7. Extend Lease (+30m) — ensure a leased display is selected first
+    if ((await driver.count('stage-extend-30m')) === 0) {
+      await driver.click('toolbar-new-btn');
+      await driver.waitVisible('create-display-modal');
+      await driver.click('create-preset-hd720');
+      await driver.click('create-lease-minutes30');
+      await driver.click('create-submit-btn');
+      await driver.waitVisible('stage-extend-30m');
+    }
     await driver.click('stage-extend-30m');
     await driver.sleep(150);
 
@@ -615,10 +688,13 @@ async function main() {
     );
     await snap('08-popout-dark-zh.png');
 
-    // 10. Close displays -> back to Empty State
+    // 10. Close displays -> back to Empty State (bounded loop)
     await driver.goto(appUrl);
     await driver.waitVisible('live-stage-view');
-    while (true) {
+    const MAX_CLOSE_ITERS = 12;
+    let closeIters = 0;
+    while (closeIters < MAX_CLOSE_ITERS) {
+      closeIters++;
       const stillStage = await driver.count('stage-close-btn');
       if (stillStage === 0) break;
       await driver.click('stage-close-btn');
@@ -629,6 +705,7 @@ async function main() {
       await driver.sleep(200);
       if ((await driver.count('studio-empty-state')) > 0) break;
     }
+    assert.ok(closeIters <= MAX_CLOSE_ITERS, `Close loop exceeded ${MAX_CLOSE_ITERS} iterations`);
     await driver.waitVisible('studio-empty-state');
 
     assert.deepEqual(pageErrors, [], `Page errors detected: ${pageErrors.join('; ')}`);

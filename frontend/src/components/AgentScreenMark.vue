@@ -1,15 +1,18 @@
-<script setup lang="ts">
-import { computed } from "vue";
+<script lang="ts">
+let nextMarkInstanceId = 0;
+</script>
 
-const props = withDefaults(
+<script setup lang="ts">
+withDefaults(
   defineProps<{
     size?: number;
   }>(),
   { size: 28 }
 );
 
-const gradIdBg = computed(() => `as-mark-bg-${props.size}`);
-const gradIdFg = computed(() => `as-mark-fg-${props.size}`);
+const instanceId = ++nextMarkInstanceId;
+const gradIdBg = `as-mark-bg-${instanceId}`;
+const gradIdFg = `as-mark-fg-${instanceId}`;
 </script>
 
 <template>

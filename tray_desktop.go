@@ -126,7 +126,7 @@ func (rt *desktopRuntime) buildTrayMenu(st app.TraySummary) *mygo.Menu {
 						ID:    "focus-" + sid,
 						Label: trayText(zh, "Focus", "聚焦预览"),
 						Click: func(*mygo.MenuItem, *mygo.Window) {
-							rt.showMainWindow(sid)
+							go func() { _ = rt.svc.FocusStudio(sid) }()
 						},
 					},
 					{
@@ -192,7 +192,7 @@ func (rt *desktopRuntime) buildTrayMenu(st app.TraySummary) *mygo.Menu {
 		&mygo.MenuItem{
 			ID:    "open-studio",
 			Label: trayText(zh, "Open AgentScreen", "打开 AgentScreen"),
-			Click: func(*mygo.MenuItem, *mygo.Window) { rt.showMainWindow("") },
+			Click: func(*mygo.MenuItem, *mygo.Window) { rt.showMainWindow() },
 		},
 		&mygo.MenuItem{
 			ID:    "quit",
@@ -235,24 +235,19 @@ func formatTrayToolTip(st app.TraySummary, ver string) string {
 
 func traySignature(st app.TraySummary) string {
 	var b strings.Builder
-	fmt.Fprintf(&b, "%v|%s|%d|%d|%s|%v|%s|%s",
-		st.Connected,
-		st.Backend,
-		st.ActiveCount,
-		st.MaxDisplays,
-		st.SelectedID,
-		st.Paused,
-		st.Language,
-		st.ConnectionError,
-	)
-	for _, s := range st.Sessions {
-		fmt.Fprintf(&b, "|%s:%s:%dx%d:%v:%v:%v:%v",
-			s.ID, s.Name, s.Width, s.Height, s.Online, s.HiDPI, s.Paused, s.PopoutOpen)
+	b.Grow(64)
+	if st.Connected {
+		b.WriteByte('1')
+	} else {
+		b.WriteByte('0')
 	}
-	for _, p := range st.PopoutIDs {
-		b.WriteByte('|')
-		b.WriteString(p)
-	}
+	b.WriteByte('|')
+	b.WriteString(st.Backend)
+	b.WriteByte('|')
+	fmt.Fprintf(&b, "%d|%d|", st.ActiveCount, st.MaxDisplays)
+	b.WriteString(string(st.Language))
+	b.WriteByte('|')
+	b.WriteString(st.ConnectionError)
 	return b.String()
 }
 

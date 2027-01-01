@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
+import { computed, markRaw, onBeforeUnmount, onMounted, ref, shallowRef, watch } from "vue";
 import type {
   Appearance,
   CreateDisplayRequest,
@@ -13,6 +13,7 @@ import type {
   ToastNotice,
 } from "./types/studio.ts";
 import { createStudioBridge, type StudioBridge } from "./lib/bridge.ts";
+import { frameBus } from "./lib/frameBus.ts";
 import {
   MAXIMUM_DISPLAYS,
   nextSelectedSessionId,
@@ -38,8 +39,8 @@ const urlParams =
 const isPopoutMode = urlParams.get("mode") === "popout";
 const popoutSessionId = urlParams.get("sessionId") ?? "";
 
-const bridge = ref<StudioBridge | null>(null);
-const state = ref<StudioState | null>(null);
+const bridge = shallowRef<StudioBridge | null>(null);
+const state = shallowRef<StudioState | null>(null);
 const loadError = ref<string | null>(null);
 
 const selectedSessionId = ref<string | null>(null);
@@ -55,12 +56,11 @@ const actionError = ref<string | null>(null);
 
 const creating = ref(false);
 const closing = ref(false);
-const savingIds = ref<Set<string>>(new Set());
-const movableWindows = ref<MovableWindow[]>([]);
+const savingIds = shallowRef<Set<string>>(new Set());
+const movableWindows = shallowRef<MovableWindow[]>([]);
 const loadingWindows = ref(false);
 const movingWindow = ref(false);
 
-const frameSeqs = ref<Record<string, number>>({});
 const shutterTick = ref(0);
 type ToastParam = string | number | { key: string };
 interface ToastPayload {
@@ -97,6 +97,11 @@ let clockTimer: ReturnType<typeof setInterval> | null = null;
 let unsubState: (() => void) | null = null;
 let unsubFrame: (() => void) | null = null;
 let mediaQuery: MediaQueryList | null = null;
+let unmounted = false;
+let suppressViewSync = false;
+let lastServerSelected: string | undefined;
+let lastServerLayout: LayoutMode | undefined;
+let lastServerSidebar: boolean | undefined;
 
 const appearance = computed<Appearance>(() => state.value?.appearance ?? "system");
 const languagePref = computed<Language>(() => state.value?.language ?? "system");
@@ -177,25 +182,96 @@ function showToast(
   }, 2600);
 }
 
+const hasExpiringSession = computed(() =>
+  sessions.value.some((s) => Boolean(s.expiresAt))
+);
+
+const shouldRunClock = computed(() => !isPopoutMode && hasExpiringSession.value);
+
+function syncClockTimer(): void {
+  if (shouldRunClock.value) {
+    if (!clockTimer) {
+      nowMs.value = Date.now();
+      clockTimer = setInterval(() => {
+        nowMs.value = Date.now();
+      }, 1000);
+    }
+  } else if (clockTimer) {
+    clearInterval(clockTimer);
+    clockTimer = null;
+  }
+}
+
+watch(shouldRunClock, syncClockTimer, { immediate: true });
+
 function applyState(next: StudioState, preferredSessionId?: string | null): void {
   state.value = next;
   if (next.frameSeqs) {
-    frameSeqs.value = { ...frameSeqs.value, ...next.frameSeqs };
+    frameBus.seed(next.frameSeqs);
   }
   if (!isPopoutMode) {
-    selectedSessionId.value = nextSelectedSessionId(
-      selectedSessionId.value,
+    let changedByServer = false;
+    let nextSelected = selectedSessionId.value;
+    let nextLayout = layoutMode.value;
+    let nextSidebar = showSidebar.value;
+
+    // Sync view fields from Contract C StudioState when updated by Go (Tray Focus / Popout Show in Studio)
+    if (
+      !preferredSessionId &&
+      typeof next.selectedSessionId === "string" &&
+      next.selectedSessionId !== lastServerSelected
+    ) {
+      lastServerSelected = next.selectedSessionId;
+      if (next.selectedSessionId && next.sessions.some((s) => s.id === next.selectedSessionId)) {
+        nextSelected = next.selectedSessionId;
+        changedByServer = true;
+      }
+    }
+    if (
+      (next.layoutMode === "stage" || next.layoutMode === "wall") &&
+      next.layoutMode !== lastServerLayout
+    ) {
+      lastServerLayout = next.layoutMode;
+      nextLayout = next.layoutMode;
+      changedByServer = true;
+    }
+    if (typeof next.sidebarOpen === "boolean" && next.sidebarOpen !== lastServerSidebar) {
+      lastServerSidebar = next.sidebarOpen;
+      nextSidebar = next.sidebarOpen;
+      changedByServer = true;
+    }
+
+    const resolvedSelected = nextSelectedSessionId(
+      nextSelected,
       next.sessions,
       preferredSessionId
     );
-  }
-  if (next.sessions.length < 2 && layoutMode.value === "wall") {
-    layoutMode.value = "stage";
+    if (next.sessions.length < 2 && nextLayout === "wall") {
+      nextLayout = "stage";
+    }
+
+    if (changedByServer) {
+      suppressViewSync = true;
+      selectedSessionId.value = resolvedSelected;
+      layoutMode.value = nextLayout;
+      showSidebar.value = nextSidebar;
+      queueMicrotask(() => {
+        suppressViewSync = false;
+      });
+    } else {
+      selectedSessionId.value = resolvedSelected;
+      if (nextLayout !== layoutMode.value) {
+        layoutMode.value = nextLayout;
+      }
+    }
   }
 }
 
 function syncActiveView(): void {
-  if (!bridge.value || isPopoutMode) return;
+  if (!bridge.value || isPopoutMode || suppressViewSync) return;
+  lastServerSelected = selectedSessionId.value ?? "";
+  lastServerLayout = layoutMode.value;
+  lastServerSidebar = showSidebar.value;
   void bridge.value.setActiveView(
     layoutMode.value,
     selectedSessionId.value ?? "",
@@ -229,12 +305,14 @@ async function handleReconnect(): Promise<void> {
   }
 }
 
-async function handleRefresh(): Promise<void> {
+async function handleRefreshOrThrow(): Promise<void> {
   if (!bridge.value) return;
-  await runAction(async () => {
-    const next = await bridge.value!.refresh(true, true);
-    applyState(next);
-  });
+  const next = await bridge.value.refresh(true, true);
+  applyState(next);
+}
+
+async function handleRefresh(): Promise<void> {
+  await runAction(handleRefreshOrThrow);
 }
 
 async function handleQuickCreate(size: PixelSize): Promise<void> {
@@ -245,7 +323,7 @@ async function handleQuickCreate(size: PixelSize): Promise<void> {
       name: "",
       width: size.width,
       height: size.height,
-      ttlSeconds: null,
+      persist: true,
       hiDPI: false,
     });
     const next = await bridge.value.getState();
@@ -482,13 +560,15 @@ async function handleOpenSystemSettings(kind: "screen_recording" | "accessibilit
   await bridge.value.openSystemSettings(kind).catch(() => {});
 }
 
-async function handleRestartService(): Promise<void> {
+async function handleRestartServiceOrThrow(): Promise<void> {
   if (!bridge.value) return;
-  await runAction(async () => {
-    const next = await bridge.value!.restartService();
-    applyState(next);
-    showToast("Background service restarted", "check");
-  });
+  const next = await bridge.value.restartService();
+  applyState(next);
+  showToast("Background service restarted", "check");
+}
+
+async function handleRestartService(): Promise<void> {
+  await runAction(handleRestartServiceOrThrow);
 }
 
 function handleKeyDown(evt: KeyboardEvent): void {
@@ -503,7 +583,9 @@ function handleKeyDown(evt: KeyboardEvent): void {
       return;
     }
     if (pendingCloseSession.value) {
-      pendingCloseSession.value = null;
+      if (!closing.value) {
+        pendingCloseSession.value = null;
+      }
       return;
     }
     if (showCreateModal.value && !creating.value) {
@@ -628,31 +710,42 @@ onMounted(async () => {
       mediaQuery.addEventListener("change", handleMediaChange);
     }
   }
-  clockTimer = setInterval(() => {
-    nowMs.value = Date.now();
-  }, 1000);
+  syncClockTimer();
 
   try {
-    const b = await createStudioBridge();
+    const b = markRaw(await createStudioBridge());
+    if (unmounted) {
+      b.dispose?.();
+      return;
+    }
     bridge.value = b;
-    unsubState = b.onStateUpdated((next) => applyState(next));
+    unsubState = b.onStateUpdated((next) => {
+      if (!unmounted) applyState(next);
+    });
     unsubFrame = b.onPreviewFrame((tick) => {
-      frameSeqs.value = { ...frameSeqs.value, [tick.sessionId]: tick.seq };
+      if (!unmounted) frameBus.emit(tick.sessionId, tick.seq);
     });
     const initial = await b.getState();
+    if (unmounted) return;
     applyState(initial);
   } catch (err) {
-    loadError.value = err instanceof Error ? err.message : String(err);
+    if (!unmounted) {
+      loadError.value = err instanceof Error ? err.message : String(err);
+    }
   }
 });
 
 onBeforeUnmount(() => {
+  unmounted = true;
   if (typeof window !== "undefined") {
     window.removeEventListener("keydown", handleKeyDown);
   }
   mediaQuery?.removeEventListener("change", handleMediaChange);
   if (toastTimer) clearTimeout(toastTimer);
-  if (clockTimer) clearInterval(clockTimer);
+  if (clockTimer) {
+    clearInterval(clockTimer);
+    clockTimer = null;
+  }
   unsubState?.();
   unsubFrame?.();
   bridge.value?.dispose?.();
@@ -665,10 +758,12 @@ onBeforeUnmount(() => {
     v-if="isPopoutMode && bridge"
     :session="selectedSession"
     :bridge="bridge"
-    :frame-seq="selectedSession ? (frameSeqs[selectedSession.id] ?? 1) : 0"
     :settings="streamSettings"
     :paused="isSelectedPaused"
     :screen-recording-granted="state?.localScreenRecordingGranted ?? true"
+    :toast="toast"
+    :action-error="actionError"
+    :shutter-tick="shutterTick"
     :is-desktop-chrome="isDesktopChrome"
     :t="t"
     @toggle-floating="handleSetPopoutFloating"
@@ -680,6 +775,7 @@ onBeforeUnmount(() => {
     @request-permission="handleRequestPermission('screen_recording')"
     @open-settings="handleOpenSystemSettings('screen_recording')"
     @retry="handleRefresh"
+    @dismiss-error="actionError = null"
   />
 
   <!-- Main Studio Window -->
@@ -789,6 +885,7 @@ onBeforeUnmount(() => {
         :local-accessibility-granted="state.localAccessibilityGranted"
         :has-daemon-recording-mismatch="state.hasDaemonRecordingMismatch"
         :has-daemon-accessibility-mismatch="state.hasDaemonAccessibilityMismatch"
+        :toast="toast"
         :t="t"
         @quick-create="handleQuickCreate"
         @open-custom="showCreateModal = true"
@@ -803,7 +900,6 @@ onBeforeUnmount(() => {
         :sessions="sessions"
         :selected-id="selectedSession?.id ?? null"
         :bridge="bridge"
-        :frame-seqs="frameSeqs"
         :paused-ids="pausedSet"
         :popout-ids="popoutSet"
         :saving-ids="savingIds"
@@ -830,7 +926,6 @@ onBeforeUnmount(() => {
           :sessions="sessions"
           :selected-id="selectedSession.id"
           :bridge="bridge"
-          :frame-seqs="frameSeqs"
           :paused-ids="pausedSet"
           :popout-ids="popoutSet"
           :screen-recording-granted="state.localScreenRecordingGranted"
@@ -845,7 +940,6 @@ onBeforeUnmount(() => {
         <LiveStageView
           :session="selectedSession"
           :bridge="bridge"
-          :frame-seq="frameSeqs[selectedSession.id] ?? 1"
           :settings="streamSettings"
           :paused="isSelectedPaused"
           :screen-recording-granted="state.localScreenRecordingGranted"
@@ -877,9 +971,9 @@ onBeforeUnmount(() => {
         :sessions="sessions"
         :creating="creating"
         :can-create="canCreate"
+        :on-submit="handleCreateSubmit"
         :t="t"
         @cancel="showCreateModal = false"
-        @submit="handleCreateSubmit"
       />
     </Transition>
 
@@ -893,14 +987,14 @@ onBeforeUnmount(() => {
         :has-daemon-accessibility-mismatch="state.hasDaemonAccessibilityMismatch"
         :appearance="appearance"
         :language="languagePref"
+        :on-refresh="handleRefreshOrThrow"
+        :on-restart-service="handleRestartServiceOrThrow"
         :t="t"
         @close="showPermissionsModal = false"
-        @refresh="handleRefresh"
         @set-appearance="handleSetAppearance"
         @set-language="handleSetLanguage"
         @request-permission="handleRequestPermission"
         @open-settings="handleOpenSystemSettings"
-        @restart-service="handleRestartService"
       />
     </Transition>
 

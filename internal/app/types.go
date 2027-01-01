@@ -164,6 +164,7 @@ type CreateDisplayRequest struct {
 	Width      int    `json:"width"`
 	Height     int    `json:"height"`
 	TTLSeconds *int   `json:"ttlSeconds,omitempty"`
+	Persist    bool   `json:"persist,omitempty"`
 	HiDPI      bool   `json:"hiDPI"`
 }
 
@@ -194,6 +195,9 @@ type StudioState struct {
 	FrameSeqs                      map[string]uint64 `json:"frameSeqs"`
 	Appearance                     Appearance        `json:"appearance"`
 	Language                       Language          `json:"language"`
+	SelectedSessionID              string            `json:"selectedSessionId"`
+	LayoutMode                     LayoutMode        `json:"layoutMode"`
+	SidebarOpen                    bool              `json:"sidebarOpen"`
 	ConnectionError                *ConnectionError  `json:"connectionError"`
 	Version                        string            `json:"version,omitempty"`
 	Revision                       uint64            `json:"revision"`

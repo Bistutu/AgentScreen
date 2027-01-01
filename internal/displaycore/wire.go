@@ -1,11 +1,14 @@
 package displaycore
 
 import (
+	"bufio"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"io"
 	"math"
 	"net"
+	"sync"
 	"time"
 )
 
@@ -15,7 +18,10 @@ const (
 	WireHeaderSize      = 12
 
 	// Cocoa reference date offset (2001-01-01T00:00:00Z relative to Unix epoch 1970-01-01T00:00:00Z).
-	CocoaEpochOffset = 978307200.0
+	CocoaEpochOffset      = 978307200.0
+	cocoaEpochOffsetSec   = int64(978307200)
+	maxPooledWireBufCap   = 64 * 1024
+	wireReaderBufferBytes = 4096
 
 	RequestMetaLimit        = 16 * 1024
 	ResponseMetaLimit       = 4 * 1024 * 1024
@@ -74,17 +80,93 @@ type IncomingFrame struct {
 	JSON   []byte // populated when !IsV2
 }
 
+var (
+	wireBufPool = sync.Pool{
+		New: func() any {
+			b := make([]byte, WireHeaderSize, WireHeaderSize+256)
+			return &b
+		},
+	}
+	bufioReaderPool = sync.Pool{
+		New: func() any {
+			return bufio.NewReaderSize(nil, wireReaderBufferBytes)
+		},
+	}
+)
+
+func getWireBuf(capHint int) *[]byte {
+	bp := wireBufPool.Get().(*[]byte)
+	if cap(*bp) < WireHeaderSize+capHint {
+		b := make([]byte, WireHeaderSize, WireHeaderSize+capHint)
+		*bp = b
+	} else {
+		*bp = (*bp)[:WireHeaderSize]
+	}
+	return bp
+}
+
+func putWireBuf(bp *[]byte) {
+	if bp == nil || cap(*bp) > maxPooledWireBufCap {
+		return
+	}
+	*bp = (*bp)[:WireHeaderSize]
+	wireBufPool.Put(bp)
+}
+
+func getBufioReader(r io.Reader) *bufio.Reader {
+	br := bufioReaderPool.Get().(*bufio.Reader)
+	br.Reset(r)
+	return br
+}
+
+func putBufioReader(br *bufio.Reader) {
+	if br == nil {
+		return
+	}
+	br.Reset(nil)
+	bufioReaderPool.Put(br)
+}
+
 // --- Public Encode/Decode Entry Points ---
 
-// EncodeRequestFrame encodes a DisplayRequest into a complete WireCodec v2 frame.
-func EncodeRequestFrame(req DisplayRequest, keepAlive bool) []byte {
+// EncodeRequestFrameChecked encodes a DisplayRequest into a WireCodec v2 frame,
+// returning an error if req.ID is non-empty and not a valid UUID.
+func EncodeRequestFrameChecked(req DisplayRequest, keepAlive bool) ([]byte, error) {
 	var flags WireFlags
 	if keepAlive {
 		flags |= FlagKeepAlive
 	}
 	w := newWireWriter(64)
-	writeRequest(&w, req)
-	return w.finish(MsgRequest, flags, 0)
+	if err := writeRequest(&w, req); err != nil {
+		return nil, err
+	}
+	return w.finish(MsgRequest, flags, 0), nil
+}
+
+// encodeRequestFrameBuf encodes a DisplayRequest into a pooled buffer; caller must call putWireBuf(bp).
+func encodeRequestFrameBuf(req DisplayRequest, keepAlive bool) (*[]byte, error) {
+	var flags WireFlags
+	if keepAlive {
+		flags |= FlagKeepAlive
+	}
+	bp := getWireBuf(64)
+	w := wireWriter{buf: *bp}
+	if err := writeRequest(&w, req); err != nil {
+		putWireBuf(bp)
+		return nil, err
+	}
+	*bp = w.finish(MsgRequest, flags, 0)
+	return bp, nil
+}
+
+// EncodeRequestFrame encodes a DisplayRequest into a complete WireCodec v2 frame.
+// Returns nil if req.ID is non-empty and invalid; prefer EncodeRequestFrameChecked to receive the error.
+func EncodeRequestFrame(req DisplayRequest, keepAlive bool) []byte {
+	frame, err := EncodeRequestFrameChecked(req, keepAlive)
+	if err != nil {
+		return nil
+	}
+	return frame
 }
 
 // DecodeRequestFrame parses and decodes a complete WireCodec v2 request frame.
@@ -205,57 +287,100 @@ func SplitFrame(frame []byte, expected MessageKind) (meta, binaryData []byte, er
 
 // --- Stream Framing (v2 binary + v1 length-prefixed JSON auto-detect) ---
 
+// encodeResponsePartsBuf encodes a DisplayResponse into a pooled metadata buffer;
+// caller must call putWireBuf(bp) after writing pkt.
+func encodeResponsePartsBuf(res DisplayResponse, keepAlive bool) (*[]byte, WirePacket) {
+	var flags WireFlags
+	if keepAlive {
+		flags |= FlagKeepAlive
+	}
+	binLen := uint32(len(res.PNG))
+	if binLen > 0 {
+		flags |= FlagHasBinary
+	}
+	bp := getWireBuf(256)
+	w := wireWriter{buf: *bp}
+	writeResponseMeta(&w, res)
+	*bp = w.finish(MsgResponse, flags, binLen)
+	var bin []byte
+	if binLen > 0 {
+		bin = res.PNG
+	}
+	return bp, WirePacket{HeaderAndMeta: *bp, BinaryAttachment: bin}
+}
+
+// encodeEventFrameBuf encodes a DisplayEvent into a pooled buffer; caller must call putWireBuf(bp).
+func encodeEventFrameBuf(ev DisplayEvent) *[]byte {
+	bp := getWireBuf(256)
+	w := wireWriter{buf: *bp}
+	writeEvent(&w, ev)
+	*bp = w.finish(MsgEvent, FlagKeepAlive, 0)
+	return bp
+}
+
 // ReadFrameOrEOF reads either a v2 frame or a legacy v1 4-byte BE length-prefixed JSON frame.
 // Returns (nil, nil) on clean EOF at a frame boundary.
 func ReadFrameOrEOF(r io.Reader, metaLimit, binaryLimit int) (*IncomingFrame, error) {
+	frame, ok, err := readFrameInto(r, metaLimit, binaryLimit, nil)
+	if err != nil || !ok {
+		return nil, err
+	}
+	f := frame
+	return &f, nil
+}
+
+// readFrameInto decodes a v2 or legacy v1 frame by value without heap-allocating IncomingFrame.
+// When metaScratch is non-nil and large enough for a v2 frame's metadata, it is reused.
+func readFrameInto(r io.Reader, metaLimit, binaryLimit int, metaScratch []byte) (IncomingFrame, bool, error) {
 	var prefix [4]byte
 	n, err := io.ReadFull(r, prefix[:])
 	if err == io.EOF && n == 0 {
-		return nil, nil
+		return IncomingFrame{}, false, nil
 	}
 	if err != nil {
-		if err == io.EOF || err == io.ErrUnexpectedEOF {
-			return nil, NewFailureWithOptions(CodeTransport, "AgentScreen closed the connection.", "", true)
-		}
-		return nil, NewFailureWithOptions(CodeTransport, fmt.Sprintf("Read AgentScreen reply failed: %v", err), "", true)
+		return IncomingFrame{}, false, readFrameErr(err)
 	}
 
 	if prefix[0] == WireMagic && prefix[1] == WireVersion {
 		kind := MessageKind(prefix[2])
 		if kind != MsgRequest && kind != MsgResponse && kind != MsgEvent {
-			return nil, NewFailure(CodeTransport, "Unknown AgentScreen v2 message kind.")
+			return IncomingFrame{}, false, NewFailure(CodeTransport, "Unknown AgentScreen v2 message kind.")
 		}
 		flags := WireFlags(prefix[3])
 		var lengths [8]byte
 		if _, err := io.ReadFull(r, lengths[:]); err != nil {
-			return nil, NewFailureWithOptions(CodeTransport, "AgentScreen closed the connection.", "", true)
+			return IncomingFrame{}, false, readFrameErr(err)
 		}
 		metaLen := int(binary.BigEndian.Uint32(lengths[0:4]))
 		binLen := int(binary.BigEndian.Uint32(lengths[4:8]))
 		if metaLen < 0 || metaLen > metaLimit || binLen < 0 || binLen > binaryLimit {
-			return nil, NewFailure(CodeTransport, "The AgentScreen message exceeded its size limit.")
+			return IncomingFrame{}, false, NewFailure(CodeTransport, "The AgentScreen message exceeded its size limit.")
 		}
 		var meta []byte
 		if metaLen > 0 {
-			meta = make([]byte, metaLen)
+			if cap(metaScratch) >= metaLen {
+				meta = metaScratch[:metaLen]
+			} else {
+				meta = make([]byte, metaLen)
+			}
 			if _, err := io.ReadFull(r, meta); err != nil {
-				return nil, NewFailureWithOptions(CodeTransport, "AgentScreen closed the connection.", "", true)
+				return IncomingFrame{}, false, readFrameErr(err)
 			}
 		}
 		var bin []byte
 		if binLen > 0 {
 			bin = make([]byte, binLen)
 			if _, err := io.ReadFull(r, bin); err != nil {
-				return nil, NewFailureWithOptions(CodeTransport, "AgentScreen closed the connection.", "", true)
+				return IncomingFrame{}, false, readFrameErr(err)
 			}
 		}
-		return &IncomingFrame{
+		return IncomingFrame{
 			IsV2:   true,
 			Kind:   kind,
 			Flags:  flags,
 			Meta:   meta,
 			Binary: bin,
-		}, nil
+		}, true, nil
 	}
 
 	// Legacy v1: 4-byte BE length prefix followed by UTF-8 JSON.
@@ -265,16 +390,27 @@ func ReadFrameOrEOF(r io.Reader, metaLimit, binaryLimit int) (*IncomingFrame, er
 		limit = binaryLimit
 	}
 	if length <= 0 || length > limit {
-		return nil, NewFailure(CodeTransport, "The AgentScreen message exceeded its size limit.")
+		return IncomingFrame{}, false, NewFailure(CodeTransport, "The AgentScreen message exceeded its size limit.")
 	}
 	payload := make([]byte, length)
 	if _, err := io.ReadFull(r, payload); err != nil {
-		return nil, NewFailureWithOptions(CodeTransport, "AgentScreen closed the connection.", "", true)
+		return IncomingFrame{}, false, readFrameErr(err)
 	}
-	return &IncomingFrame{
+	return IncomingFrame{
 		IsV2: false,
 		JSON: payload,
-	}, nil
+	}, true, nil
+}
+
+func readFrameErr(err error) error {
+	if err == io.EOF || err == io.ErrUnexpectedEOF {
+		return NewFailureWithOptions(CodeTransport, "AgentScreen closed the connection.", "", true)
+	}
+	var ne net.Error
+	if errors.As(err, &ne) && ne.Timeout() {
+		return NewFailureWithOptions(CodeTimeout, fmt.Sprintf("Read AgentScreen reply timed out: %v", err), "", true)
+	}
+	return NewFailureWithOptions(CodeTransport, fmt.Sprintf("Read AgentScreen reply failed: %v", err), "", true)
 }
 
 // ReadFrame reads a frame and treats EOF as a retryable transport error.
@@ -594,7 +730,7 @@ func byteToEventKind(b byte) (EventKind, error) {
 
 // --- Struct Serializers ---
 
-func writeRequest(w *wireWriter, req DisplayRequest) {
+func writeRequest(w *wireWriter, req DisplayRequest) error {
 	ver := req.Version
 	if ver < 0 {
 		ver = 0
@@ -640,15 +776,14 @@ func writeRequest(w *wireWriter, req DisplayRequest) {
 	}
 	w.writeUInt16(mask)
 	if mask == 0 {
-		return
+		return nil
 	}
 	if req.ID != "" {
-		if uuidBytes, err := ParseUUID(req.ID); err == nil {
-			w.writeBytes(uuidBytes[:])
-		} else {
-			var zero [16]byte
-			w.writeBytes(zero[:])
+		uuidBytes, err := ParseUUID(req.ID)
+		if err != nil {
+			return NewFailure(CodeInvalidInput, "Supply the session UUID from list or create.")
 		}
+		w.writeBytes(uuidBytes[:])
 	}
 	if req.Name != nil {
 		w.writeString(*req.Name)
@@ -681,6 +816,7 @@ func writeRequest(w *wireWriter, req DisplayRequest) {
 	if req.OutputPath != nil {
 		w.writeString(*req.OutputPath)
 	}
+	return nil
 }
 
 func readRequest(r *wireReader) (DisplayRequest, error) {
@@ -823,6 +959,9 @@ func writeResponseMeta(w *wireWriter, res DisplayResponse) {
 	if res.Height != nil {
 		mask |= 1 << 9
 	}
+	if res.NonUniformPixels != nil {
+		mask |= 1 << 10
+	}
 	w.writeUInt16(mask)
 	if res.Error != nil {
 		writeFailure(w, *res.Error)
@@ -856,6 +995,9 @@ func writeResponseMeta(w *wireWriter, res DisplayResponse) {
 	}
 	if res.Height != nil {
 		w.writeInt32(int32(*res.Height))
+	}
+	if res.NonUniformPixels != nil {
+		w.writeBool(*res.NonUniformPixels)
 	}
 }
 
@@ -948,6 +1090,13 @@ func readResponseMeta(r *wireReader) (DisplayResponse, error) {
 		}
 		iv := int(v)
 		res.Height = &iv
+	}
+	if mask&(1<<10) != 0 {
+		b, err := r.readBool()
+		if err != nil {
+			return DisplayResponse{}, err
+		}
+		res.NonUniformPixels = &b
 	}
 	return res, nil
 }
@@ -1416,8 +1565,7 @@ func (w *wireWriter) writeUInt64(v uint64) {
 	w.buf = append(w.buf, b[:]...)
 }
 func (w *wireWriter) writeDate(t time.Time) {
-	unixSec := float64(t.UnixNano()) / 1e9
-	cocoaSec := unixSec - CocoaEpochOffset
+	cocoaSec := float64(t.Unix()-cocoaEpochOffsetSec) + float64(t.Nanosecond())/1e9
 	w.writeUInt64(math.Float64bits(cocoaSec))
 }
 func (w *wireWriter) writeString(s string) {
@@ -1488,9 +1636,23 @@ func (r *wireReader) readDate() (time.Time, error) {
 	if err != nil {
 		return time.Time{}, err
 	}
-	unixSec := math.Float64frombits(bits) + CocoaEpochOffset
+	cocoaSec := math.Float64frombits(bits)
+	if math.IsNaN(cocoaSec) || math.IsInf(cocoaSec, 0) {
+		return time.Time{}, NewFailure(CodeTransport, "Invalid wire timestamp.")
+	}
+	unixSec := cocoaSec + CocoaEpochOffset
+	if math.IsNaN(unixSec) || math.IsInf(unixSec, 0) || math.Abs(unixSec) > 1e15 {
+		return time.Time{}, NewFailure(CodeTransport, "Invalid wire timestamp.")
+	}
 	sec, frac := math.Modf(unixSec)
 	nsec := int64(math.Round(frac * 1e9))
+	if nsec >= 1e9 {
+		sec++
+		nsec -= 1e9
+	} else if nsec <= -1e9 {
+		sec--
+		nsec += 1e9
+	}
 	return time.Unix(int64(sec), nsec).UTC(), nil
 }
 

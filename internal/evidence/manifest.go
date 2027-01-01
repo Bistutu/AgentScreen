@@ -24,6 +24,16 @@ const JournalFileName = "agentscreen-events.jsonl"
 // ManifestFileName is the compacted agentscreen.evidence/v1 JSON manifest.
 const ManifestFileName = "agentscreen-manifest.json"
 
+// maxJournalLineBytes caps a single JSONL line during ReplayJournal to prevent OOM on corrupt files.
+const maxJournalLineBytes = 4 * 1024 * 1024
+
+var casHashBufPool = sync.Pool{
+	New: func() any {
+		b := make([]byte, 64*1024)
+		return &b
+	},
+}
+
 // Artifact records a single captured screenshot, trace, or recording inside a manifest.
 type Artifact struct {
 	Kind             string `json:"kind"`
@@ -73,14 +83,15 @@ type journalEntry struct {
 	Artifact *Artifact `json:"artifact,omitempty"`
 }
 
-// Journal appends artifact records in O(1) per entry using buffered O_APPEND | O_NOFOLLOW JSONL,
+// Journal appends artifact records in O(1) per entry using direct O_APPEND | O_NOFOLLOW JSONL writes,
 // compacting once into agentscreen-manifest.json via fsync + atomic rename.
 type Journal struct {
 	mu          sync.Mutex
 	evidenceDir string
 	path        string
 	file        *os.File
-	buf         *bufio.Writer
+	scratch     bytes.Buffer
+	enc         *json.Encoder
 	closed      bool
 }
 
@@ -162,11 +173,18 @@ func (m *Manifest) AddPrehashed(evidenceDir, filePath, kind, backend, sha256Hex 
 	return nil
 }
 
-// BuildPrehashedArtifact validates containment and digest format without re-reading file contents.
+// BuildPrehashedArtifact validates containment, regular file mode, and digest format without re-reading file contents.
 func BuildPrehashedArtifact(evidenceDir, filePath, kind, backend, sha256Hex string, sizeBytes int64, width, height int, nonUniform *bool) (Artifact, error) {
-	_, relSlash, err := resolveInsideDir(evidenceDir, filePath)
+	cleanFile, relSlash, err := resolveInsideDir(evidenceDir, filePath)
 	if err != nil {
 		return Artifact{}, err
+	}
+	info, err := os.Lstat(cleanFile)
+	if err != nil {
+		return Artifact{}, err
+	}
+	if !info.Mode().IsRegular() {
+		return Artifact{}, fmt.Errorf("artifact %q must be a regular file", filePath)
 	}
 	sum := strings.ToLower(strings.TrimSpace(sha256Hex))
 	if !isValidSHA256Hex(sum) {
@@ -204,6 +222,7 @@ func isValidSHA256Hex(s string) bool {
 // PutCAS stores unique artifact bytes under blobs/<sha256><ext> inside evidenceDir (defaulting to .png
 // when extension is empty or non-alphanumeric) and returns the relative blob path so identical frames
 // are stored once without relying on hardlinks across CI artifact uploaders.
+// It hashes before creating any temp file so dedup hits perform zero writes, zero temp files, and zero unlinks.
 func PutCAS(evidenceDir, filePath string) (relPath string, sha256Hex string, sizeBytes int64, deduped bool, err error) {
 	cleanFile, _, err := resolveInsideDir(evidenceDir, filePath)
 	if err != nil {
@@ -222,8 +241,33 @@ func PutCAS(evidenceDir, filePath string) (relPath string, sha256Hex string, siz
 		return "", "", 0, false, fmt.Errorf("artifact %q must be a regular file", filePath)
 	}
 
+	bp := casHashBufPool.Get().(*[]byte)
+	buf := *bp
+	defer casHashBufPool.Put(bp)
+
+	h := sha256.New()
+	if _, err := io.CopyBuffer(h, src, buf); err != nil {
+		return "", "", 0, false, err
+	}
+	sum := hex.EncodeToString(h.Sum(nil))
 	ext := sanitizeExt(filepath.Ext(cleanFile))
+	name := sum + ext
 	blobsDir := filepath.Join(evidenceDir, "blobs")
+	dest := filepath.Join(blobsDir, name)
+	relPath = filepath.ToSlash(filepath.Join("blobs", name))
+
+	if existing, statErr := os.Lstat(dest); statErr == nil {
+		if !existing.Mode().IsRegular() {
+			return "", "", 0, false, fmt.Errorf("CAS blob %q is not a regular file", dest)
+		}
+		return relPath, sum, info.Size(), true, nil
+	} else if !os.IsNotExist(statErr) {
+		return "", "", 0, false, statErr
+	}
+
+	if _, err := src.Seek(0, io.SeekStart); err != nil {
+		return "", "", 0, false, err
+	}
 	if err := os.MkdirAll(blobsDir, 0o700); err != nil {
 		return "", "", 0, false, err
 	}
@@ -232,19 +276,15 @@ func PutCAS(evidenceDir, filePath string) (relPath string, sha256Hex string, siz
 		return "", "", 0, false, err
 	}
 	tmpName := tmp.Name()
-	cleanupTmp := true
+	renamed := false
 	defer func() {
-		if cleanupTmp {
+		if !renamed {
 			_ = os.Remove(tmpName)
 		}
 	}()
-	if err := tmp.Chmod(0o600); err != nil {
-		_ = tmp.Close()
-		return "", "", 0, false, err
-	}
 
-	h := sha256.New()
-	written, err := io.Copy(io.MultiWriter(tmp, h), src)
+	h.Reset()
+	written, err := io.CopyBuffer(io.MultiWriter(tmp, h), src, buf)
 	if err != nil {
 		_ = tmp.Close()
 		return "", "", 0, false, err
@@ -252,22 +292,106 @@ func PutCAS(evidenceDir, filePath string) (relPath string, sha256Hex string, siz
 	if err := tmp.Close(); err != nil {
 		return "", "", 0, false, err
 	}
-	sum := hex.EncodeToString(h.Sum(nil))
+	actualSum := hex.EncodeToString(h.Sum(nil))
+	if actualSum != sum {
+		name = actualSum + ext
+		dest = filepath.Join(blobsDir, name)
+		relPath = filepath.ToSlash(filepath.Join("blobs", name))
+		if existing, statErr := os.Lstat(dest); statErr == nil {
+			if !existing.Mode().IsRegular() {
+				return "", "", 0, false, fmt.Errorf("CAS blob %q is not a regular file", dest)
+			}
+			return relPath, actualSum, written, true, nil
+		}
+	}
+	if err := os.Rename(tmpName, dest); err != nil {
+		return "", "", 0, false, err
+	}
+	renamed = true
+	return relPath, actualSum, written, false, nil
+}
+
+// PutCASPrehashed stores filePath in the CAS using a caller-computed SHA-256 digest.
+// On dedup hits it only stats the destination blob without opening or copying filePath.
+func PutCASPrehashed(evidenceDir, filePath, sha256Hex string) (relPath string, sizeBytes int64, deduped bool, err error) {
+	sum := strings.ToLower(strings.TrimSpace(sha256Hex))
+	if !isValidSHA256Hex(sum) {
+		return "", 0, false, fmt.Errorf("invalid sha256 digest %q", sha256Hex)
+	}
+	cleanFile, _, err := resolveInsideDir(evidenceDir, filePath)
+	if err != nil {
+		return "", 0, false, err
+	}
+	info, err := os.Lstat(cleanFile)
+	if err != nil {
+		return "", 0, false, err
+	}
+	if !info.Mode().IsRegular() {
+		return "", 0, false, fmt.Errorf("artifact %q must be a regular file", filePath)
+	}
+	ext := sanitizeExt(filepath.Ext(cleanFile))
 	name := sum + ext
+	blobsDir := filepath.Join(evidenceDir, "blobs")
 	dest := filepath.Join(blobsDir, name)
 	relPath = filepath.ToSlash(filepath.Join("blobs", name))
 
 	if existing, statErr := os.Lstat(dest); statErr == nil {
 		if !existing.Mode().IsRegular() {
-			return "", "", 0, false, fmt.Errorf("CAS blob %q is not a regular file", dest)
+			return "", 0, false, fmt.Errorf("CAS blob %q is not a regular file", dest)
 		}
-		return relPath, sum, written, true, nil
+		return relPath, existing.Size(), true, nil
+	} else if !os.IsNotExist(statErr) {
+		return "", 0, false, statErr
+	}
+
+	src, err := openNoFollow(cleanFile, os.O_RDONLY, 0)
+	if err != nil {
+		return "", 0, false, err
+	}
+	defer src.Close()
+	srcInfo, err := src.Stat()
+	if err != nil {
+		return "", 0, false, err
+	}
+	if !srcInfo.Mode().IsRegular() {
+		return "", 0, false, fmt.Errorf("artifact %q must be a regular file", filePath)
+	}
+	if err := os.MkdirAll(blobsDir, 0o700); err != nil {
+		return "", 0, false, err
+	}
+	tmp, err := os.CreateTemp(blobsDir, ".cas-*")
+	if err != nil {
+		return "", 0, false, err
+	}
+	tmpName := tmp.Name()
+	renamed := false
+	defer func() {
+		if !renamed {
+			_ = os.Remove(tmpName)
+		}
+	}()
+
+	bp := casHashBufPool.Get().(*[]byte)
+	buf := *bp
+	defer casHashBufPool.Put(bp)
+
+	h := sha256.New()
+	written, err := io.CopyBuffer(io.MultiWriter(tmp, h), src, buf)
+	if err != nil {
+		_ = tmp.Close()
+		return "", 0, false, err
+	}
+	if err := tmp.Close(); err != nil {
+		return "", 0, false, err
+	}
+	if actual := hex.EncodeToString(h.Sum(nil)); actual != sum {
+		return "", 0, false, fmt.Errorf("sha256 mismatch for %q: got %s, want %s", filePath, actual, sum)
 	}
 	if err := os.Rename(tmpName, dest); err != nil {
-		return "", "", 0, false, err
+		return "", 0, false, err
 	}
-	cleanupTmp = false
-	return relPath, sum, written, false, nil
+	renamed = true
+	return relPath, written, false, nil
 }
 
 func sanitizeExt(ext string) string {
@@ -294,21 +418,28 @@ func OpenJournal(evidenceDir, sessionID, platform, backend string) (*Journal, er
 	if err != nil {
 		return nil, fmt.Errorf("open evidence journal: %w", err)
 	}
-	if err := f.Chmod(0o600); err != nil {
-		_ = f.Close()
-		return nil, err
-	}
 	info, err := f.Stat()
 	if err != nil {
 		_ = f.Close()
 		return nil, err
 	}
+	if !info.Mode().IsRegular() {
+		_ = f.Close()
+		return nil, fmt.Errorf("evidence journal %q must be a regular file", path)
+	}
+	if info.Mode().Perm() != 0o600 {
+		if err := f.Chmod(0o600); err != nil {
+			_ = f.Close()
+			return nil, err
+		}
+	}
 	j := &Journal{
 		evidenceDir: evidenceDir,
 		path:        path,
 		file:        f,
-		buf:         bufio.NewWriterSize(f, 16*1024),
 	}
+	j.enc = json.NewEncoder(&j.scratch)
+	j.enc.SetEscapeHTML(false)
 	if info.Size() == 0 {
 		meta := journalEntry{
 			Type:     "meta",
@@ -345,20 +476,15 @@ func (j *Journal) Append(art Artifact) error {
 }
 
 func (j *Journal) writeEntryLocked(entry journalEntry) error {
-	data, err := json.Marshal(entry)
-	if err != nil {
+	j.scratch.Reset()
+	if err := j.enc.Encode(entry); err != nil {
 		return err
 	}
-	if _, err := j.buf.Write(data); err != nil {
-		return err
-	}
-	if err := j.buf.WriteByte('\n'); err != nil {
-		return err
-	}
-	return j.buf.Flush()
+	_, err := j.file.Write(j.scratch.Bytes())
+	return err
 }
 
-// Close flushes and closes the journal file without compacting it.
+// Close closes the journal file without compacting it.
 func (j *Journal) Close() error {
 	j.mu.Lock()
 	defer j.mu.Unlock()
@@ -366,12 +492,7 @@ func (j *Journal) Close() error {
 		return nil
 	}
 	j.closed = true
-	flushErr := j.buf.Flush()
-	closeErr := j.file.Close()
-	if flushErr != nil {
-		return flushErr
-	}
-	return closeErr
+	return j.file.Close()
 }
 
 // Compact flushes the journal, replays all valid records (skipping a truncated crash tail),
@@ -415,9 +536,13 @@ func ReplayJournal(path string) (Manifest, []string, error) {
 	m := NewManifest("", "", "")
 	var warnings []string
 	reader := bufio.NewReaderSize(f, 32*1024)
+	var scratch []byte
 	lineNo := 0
 	for {
-		line, readErr := reader.ReadBytes('\n')
+		line, tooLarge, readErr := readBoundedJournalLine(reader, &scratch, maxJournalLineBytes)
+		if tooLarge {
+			return Manifest{}, warnings, fmt.Errorf("journal line %d exceeds %d bytes", lineNo+1, maxJournalLineBytes)
+		}
 		if readErr != nil && readErr != io.EOF {
 			return Manifest{}, warnings, readErr
 		}
@@ -467,6 +592,31 @@ func ReplayJournal(path string) (Manifest, []string, error) {
 	return m, warnings, nil
 }
 
+// readBoundedJournalLine reads one newline-delimited record up to limit bytes using scratch storage.
+func readBoundedJournalLine(rd *bufio.Reader, scratch *[]byte, limit int) ([]byte, bool, error) {
+	chunk, err := rd.ReadSlice('\n')
+	if err != bufio.ErrBufferFull {
+		if len(chunk) > limit {
+			return nil, true, err
+		}
+		return chunk, false, err
+	}
+	buf := (*scratch)[:0]
+	if len(chunk) > limit {
+		return nil, true, err
+	}
+	buf = append(buf, chunk...)
+	for err == bufio.ErrBufferFull {
+		chunk, err = rd.ReadSlice('\n')
+		if len(buf)+len(chunk) > limit {
+			return nil, true, err
+		}
+		buf = append(buf, chunk...)
+	}
+	*scratch = buf
+	return buf, false, err
+}
+
 // WriteAtomically writes agentscreen-manifest.json with 0600 temp, single fsync, and atomic rename.
 func (m *Manifest) WriteAtomically(evidenceDir string) (string, error) {
 	if err := os.MkdirAll(evidenceDir, 0o700); err != nil {
@@ -486,11 +636,12 @@ func (m *Manifest) WriteAtomically(evidenceDir string) (string, error) {
 		return "", err
 	}
 	tmpName := tmp.Name()
-	defer os.Remove(tmpName)
-	if err := tmp.Chmod(0o600); err != nil {
-		_ = tmp.Close()
-		return "", err
-	}
+	renamed := false
+	defer func() {
+		if !renamed {
+			_ = os.Remove(tmpName)
+		}
+	}()
 	if _, err := tmp.Write(data); err != nil {
 		_ = tmp.Close()
 		return "", err
@@ -505,5 +656,6 @@ func (m *Manifest) WriteAtomically(evidenceDir string) (string, error) {
 	if err := os.Rename(tmpName, dest); err != nil {
 		return "", err
 	}
+	renamed = true
 	return dest, nil
 }

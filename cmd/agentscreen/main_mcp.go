@@ -22,6 +22,10 @@ func runMCP(args []string, h mcp.Handler) int {
 	}
 	switch args[0] {
 	case "serve":
+		if len(args) > 1 {
+			fmt.Fprintf(os.Stderr, "agentscreen mcp serve: unexpected argument %q\n", args[1])
+			return 2
+		}
 		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 		defer stop()
 		h.Version = buildinfo.Version
@@ -31,6 +35,10 @@ func runMCP(args []string, h mcp.Handler) int {
 		}
 		return 0
 	case "status":
+		if len(args) > 1 {
+			fmt.Fprintf(os.Stderr, "agentscreen mcp status: unexpected argument %q\n", args[1])
+			return 2
+		}
 		clients := mcp.SupportedClients()
 		names := make([]string, 0, len(clients))
 		for _, c := range clients {
@@ -51,6 +59,14 @@ func runMCP(args []string, h mcp.Handler) int {
 		dryRun := flags.Bool("dry-run", false, "Preview changes without modifying config files")
 		uninstall := flags.Bool("uninstall", false, "Remove AgentScreen entries from client configs")
 		if err := flags.Parse(args[1:]); err != nil {
+			return 2
+		}
+		if flags.NArg() != 0 {
+			fmt.Fprintf(os.Stderr, "agentscreen mcp install: unexpected argument %q\n", flags.Arg(0))
+			return 2
+		}
+		if *all && strings.TrimSpace(*clientFlag) != "" {
+			fmt.Fprintln(os.Stderr, "agentscreen mcp install: specify either --all or --client, not both")
 			return 2
 		}
 		if !*all && strings.TrimSpace(*clientFlag) == "" {

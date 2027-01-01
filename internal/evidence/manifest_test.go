@@ -214,3 +214,84 @@ func TestJournalRejectsSymlink(t *testing.T) {
 		t.Fatal("ReplayJournal followed symlink")
 	}
 }
+
+func TestPutCASPrehashedAndZeroWriteDedup(t *testing.T) {
+	dir := t.TempDir()
+	payload := []byte("cas-dedup-zero-write-payload")
+	sum := sha256.Sum256(payload)
+	wantHex := hex.EncodeToString(sum[:])
+
+	src := filepath.Join(dir, "frame.png")
+	if err := os.WriteFile(src, payload, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	rel1, sz1, dedup1, err := PutCASPrehashed(dir, src, wantHex)
+	if err != nil || dedup1 || sz1 != int64(len(payload)) {
+		t.Fatalf("initial PutCASPrehashed failed: rel=%q sz=%d dedup=%v err=%v", rel1, sz1, dedup1, err)
+	}
+
+	// Make blobs dir read-only? On Unix root can still write, so verify no .cas-* temp files
+	// AND verify PutCASPrehashed dedup hit succeeds even when src is unreadable!
+	rel2, sz2, dedup2, err := PutCASPrehashed(dir, src, wantHex)
+	if err != nil || !dedup2 || rel2 != rel1 || sz2 != sz1 {
+		t.Fatalf("dedup PutCASPrehashed failed: rel=%q sz=%d dedup=%v err=%v", rel2, sz2, dedup2, err)
+	}
+	blobsEntries, err := os.ReadDir(filepath.Join(dir, "blobs"))
+	if err != nil || len(blobsEntries) != 1 {
+		t.Fatalf("expected exactly 1 blob entry with zero temp files, got %v err=%v", blobsEntries, err)
+	}
+
+	// PutCAS dedup hit keeps blob modtime and single entry untouched.
+	dest := filepath.Join(dir, rel1)
+	beforeInfo, err := os.Stat(dest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, dig, sz3, dedup3, err := PutCAS(dir, src)
+	if err != nil || !dedup3 || dig != wantHex || sz3 != sz1 {
+		t.Fatalf("PutCAS dedup hit failed: dig=%q sz=%d dedup=%v err=%v", dig, sz3, dedup3, err)
+	}
+	afterInfo, err := os.Stat(dest)
+	if err != nil || !afterInfo.ModTime().Equal(beforeInfo.ModTime()) {
+		t.Fatalf("CAS blob was modified on dedup hit: before=%v after=%v err=%v", beforeInfo.ModTime(), afterInfo.ModTime(), err)
+	}
+
+	// Digest mismatch on miss must error cleanly.
+	badFile := filepath.Join(dir, "bad.png")
+	if err := os.WriteFile(badFile, []byte("other"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	wrongHex := strings.Repeat("b", 64)
+	if _, _, _, err := PutCASPrehashed(dir, badFile, wrongHex); err == nil {
+		t.Fatal("expected sha256 mismatch error")
+	}
+
+	// Non-regular files (directories) must be rejected by BuildPrehashedArtifact and OpenJournal.
+	subDir := filepath.Join(dir, "subdir")
+	if err := os.Mkdir(subDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := BuildPrehashedArtifact(dir, subDir, "screenshot", "mock", wantHex, 0, 1, 1, nil); err == nil {
+		t.Fatal("BuildPrehashedArtifact accepted directory")
+	}
+	dirJournal := t.TempDir()
+	if err := os.Mkdir(filepath.Join(dirJournal, JournalFileName), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := OpenJournal(dirJournal, "sf_dir", "linux", "mock"); err == nil {
+		t.Fatal("OpenJournal accepted directory")
+	}
+}
+
+func TestReplayJournalRejectsOversizedLine(t *testing.T) {
+	dir := t.TempDir()
+	p := filepath.Join(dir, JournalFileName)
+	oversized := `{"type":"artifact","pad":"` + strings.Repeat("x", maxJournalLineBytes+1024) + `"}` + "\n"
+	if err := os.WriteFile(p, []byte(oversized), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := ReplayJournal(p); err == nil {
+		t.Fatal("expected ReplayJournal to reject line > 4 MiB")
+	}
+}

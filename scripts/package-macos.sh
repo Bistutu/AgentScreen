@@ -170,30 +170,14 @@ fi
 
 stage=$(mktemp -d "${TMPDIR:-/tmp}/agentscreen-pack.XXXXXX")
 app="$stage/AgentScreen.app"
+mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
 binaries=()
 
 for arch in "${go_arches[@]}"; do
   echo "==> Building AgentScreen v${version} (darwin/${arch}, commit ${commit})" >&2
-  CGO_ENABLED=0 go tool mygo build \
-    -platform "darwin/${arch}" \
-    -version "${version}" \
-    -skip-build-command \
-    -skip-dmg
-
-  built_app="build/darwin-${arch}/AgentScreen.app"
-  built_bin="${built_app}/Contents/MacOS/AgentScreen"
-  if [[ ! -d "$built_app" ]]; then
-    echo "Error: expected app bundle missing: $built_app" >&2
-    exit 1
-  fi
-
-  # Re-compile root Go binary with version/commit/date ldflags (embeds frontend/dist)
+  built_bin="$stage/AgentScreen-darwin-${arch}"
   CGO_ENABLED=0 GOOS=darwin GOARCH="${arch}" go build -trimpath -ldflags "${ldflags}" -o "${built_bin}" .
   chmod 755 "${built_bin}"
-
-  if [[ ! -d "$app" ]]; then
-    ditto "$built_app" "$app"
-  fi
   binaries+=("$built_bin")
 done
 
@@ -206,7 +190,7 @@ else
 fi
 chmod 755 "$final_bin"
 
-# Verify expected Mach-O architectures and system-only dynamic library linkage
+# Verify expected Mach-O architectures and system-only dynamic library linkage across all slices
 actual_arches=$(lipo -archs "$final_bin")
 echo "==> Binary architectures: $actual_arches" >&2
 for arch in "${go_arches[@]}"; do
@@ -220,20 +204,45 @@ for arch in "${go_arches[@]}"; do
   fi
 done
 
-non_system_dylibs=$(otool -L "$final_bin" | awk '/^\t/ {print $1}' | grep -Ev '^(/System/Library/|/usr/lib/|@rpath/|@executable_path/)' || true)
+non_system_dylibs=$(otool -arch all -L "$final_bin" | awk '/^\t/ {print $1}' | sort -u | grep -Ev '^(/System/Library/|/usr/lib/|@rpath/|@executable_path/)' || true)
 if [[ -n "$non_system_dylibs" ]]; then
   echo "Error: binary links non-system dynamic libraries:" >&2
   printf '%s\n' "$non_system_dylibs" >&2
   exit 1
 fi
 
-# Ensure icon and Info.plist metadata are complete
-mkdir -p "$app/Contents/Resources"
+# Ensure single canonical icon (no duplicate AppIcon.icns) and complete Info.plist/PkgInfo
+rm -f "$app/Contents/Resources/AppIcon.icns"
 if [[ -f "$root/assets/AgentScreen.icns" ]]; then
   cp "$root/assets/AgentScreen.icns" "$app/Contents/Resources/AgentScreen.icns"
 fi
+printf 'APPL????' > "$app/Contents/PkgInfo"
 
 plist_path="$app/Contents/Info.plist"
+cat > "$plist_path" <<'PLIST'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>CFBundleDisplayName</key>
+	<string>AgentScreen</string>
+	<key>CFBundleExecutable</key>
+	<string>AgentScreen</string>
+	<key>CFBundleInfoDictionaryVersion</key>
+	<string>6.0</string>
+	<key>CFBundleName</key>
+	<string>AgentScreen</string>
+	<key>CFBundlePackageType</key>
+	<string>APPL</string>
+	<key>LSApplicationCategoryType</key>
+	<string>public.app-category.developer-tools</string>
+	<key>LSUIElement</key>
+	<false/>
+	<key>NSPrincipalClass</key>
+	<string>NSApplication</string>
+</dict>
+</plist>
+PLIST
 set_plist() {
   local key="$1" type="$2" val="$3"
   /usr/libexec/PlistBuddy -c "Set :${key} ${val}" "$plist_path" 2>/dev/null || \
@@ -359,16 +368,9 @@ if [[ "$build_dmg" -eq 1 ]]; then
   dmg_ok=0
   dmg_err=""
   for attempt in 1 2 3; do
-    if [[ "$attempt" -eq 1 ]]; then
-      if dmg_err=$(hdiutil create -volname "AgentScreen $version" -srcfolder "$dmg_stage" -ov -format UDZO -imagekey zlib-level=9 "$dmg_tmp" 2>&1); then
-        dmg_ok=1
-        break
-      fi
-    else
-      if dmg_err=$(hdiutil create -volname "AgentScreen $version" -fs APFS -srcfolder "$dmg_stage" -ov -format UDZO "$dmg_tmp" 2>&1); then
-        dmg_ok=1
-        break
-      fi
+    if dmg_err=$(hdiutil create -volname "AgentScreen $version" -fs APFS -srcfolder "$dmg_stage" -ov -format UDZO -imagekey zlib-level=9 "$dmg_tmp" 2>&1); then
+      dmg_ok=1
+      break
     fi
     rm -f "$dmg_tmp"
     sleep 2

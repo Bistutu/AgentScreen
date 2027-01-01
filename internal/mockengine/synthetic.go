@@ -8,12 +8,55 @@ import (
 	"image"
 	"image/jpeg"
 	"image/png"
-	"io"
 	"sync"
 	"time"
 
 	"github.com/Bistutu/AgentScreen/internal/displaycore"
 )
+
+type pngBufPool struct {
+	pool sync.Pool
+}
+
+func (p *pngBufPool) Get() *png.EncoderBuffer {
+	if v := p.pool.Get(); v != nil {
+		return v.(*png.EncoderBuffer)
+	}
+	return nil
+}
+
+func (p *pngBufPool) Put(b *png.EncoderBuffer) {
+	p.pool.Put(b)
+}
+
+var (
+	sharedPNGBufPool pngBufPool
+	mockRGBASnapPool sync.Pool // *image.RGBA reused across PNG/JPEG captures
+)
+
+func acquireMockRGBASnap(w, h int) *image.RGBA {
+	need := w * h * 4
+	var img *image.RGBA
+	if v := mockRGBASnapPool.Get(); v != nil {
+		img = v.(*image.RGBA)
+		if cap(img.Pix) < need {
+			img.Pix = make([]byte, need)
+		} else {
+			img.Pix = img.Pix[:need]
+		}
+	} else {
+		img = &image.RGBA{Pix: make([]byte, need)}
+	}
+	img.Stride = w * 4
+	img.Rect = image.Rect(0, 0, w, h)
+	return img
+}
+
+func releaseMockRGBASnap(img *image.RGBA) {
+	if img != nil {
+		mockRGBASnapPool.Put(img)
+	}
+}
 
 // Studio Graphite & Mint/Teal palette in RGBA byte order matching SyntheticFrameGenerator.swift.
 var (
@@ -44,6 +87,7 @@ type SyntheticFrameGenerator struct {
 	lastWinSig   uint64
 	frameIndex   uint64
 	dirtyInited  bool
+	lastDotMint  bool
 	pngEncoder   png.Encoder
 }
 
@@ -68,7 +112,10 @@ func NewSyntheticFrameGenerator(width, height int, title string) *SyntheticFrame
 		basePixels: base,
 		workPixels: work,
 		prevBarX:   -1,
-		pngEncoder: png.Encoder{CompressionLevel: png.BestSpeed},
+		pngEncoder: png.Encoder{
+			CompressionLevel: png.BestSpeed,
+			BufferPool:       &sharedPNGBufPool,
+		},
 	}
 }
 
@@ -117,18 +164,47 @@ func (g *SyntheticFrameGenerator) UpdateWindows(windows []displaycore.WindowInfo
 }
 
 // NextFrame advances the animation tick using incremental dirty-rect updates and returns a
-// copied FrameRGBA snapshot safe for concurrent consumers.
+// copied FrameRGBA snapshot with exact DirtyRects safe for concurrent consumers.
 func (g *SyntheticFrameGenerator) NextFrame() displaycore.FrameRGBA {
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	g.advanceLocked()
+	rects, n, full := g.advanceLocked()
 	pix := make([]byte, len(g.workPixels))
 	copy(pix, g.workPixels)
+	var dirty []displaycore.DisplayRect
+	if !full && n > 0 {
+		dirty = make([]displaycore.DisplayRect, n)
+		copy(dirty, rects[:n])
+	}
+	return displaycore.FrameRGBA{
+		Width:      g.width,
+		Height:     g.height,
+		Stride:     g.stride,
+		Pix:        pix,
+		Seq:        g.frameIndex,
+		Timestamp:  time.Now(),
+		DirtyRects: dirty,
+	}
+}
+
+// NextFrameInto advances the animation tick and copies the resulting RGBA frame into dst
+// (growing dst only if needed) for zero-allocation steady-state frame generation.
+func (g *SyntheticFrameGenerator) NextFrameInto(dst []byte) displaycore.FrameRGBA {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.advanceLocked()
+	need := len(g.workPixels)
+	if cap(dst) < need {
+		dst = make([]byte, need)
+	} else {
+		dst = dst[:need]
+	}
+	copy(dst, g.workPixels)
 	return displaycore.FrameRGBA{
 		Width:     g.width,
 		Height:    g.height,
 		Stride:    g.stride,
-		Pix:       pix,
+		Pix:       dst,
 		Seq:       g.frameIndex,
 		Timestamp: time.Now(),
 	}
@@ -141,54 +217,62 @@ func (g *SyntheticFrameGenerator) NextJPEG(quality int) ([]byte, uint64, error) 
 	}
 	g.mu.Lock()
 	g.advanceLocked()
-	img := &image.RGBA{
-		Pix:    append([]byte(nil), g.workPixels...),
-		Stride: g.stride,
-		Rect:   image.Rect(0, 0, g.width, g.height),
-	}
+	w, h := g.width, g.height
+	img := acquireMockRGBASnap(w, h)
+	copy(img.Pix, g.workPixels)
 	seq := g.frameIndex
 	g.mu.Unlock()
 
 	var buf bytes.Buffer
-	buf.Grow(g.width * g.height / 8)
-	if err := jpeg.Encode(&buf, img, &jpeg.Options{Quality: quality}); err != nil {
+	buf.Grow(w * h / 8)
+	err := jpeg.Encode(&buf, img, &jpeg.Options{Quality: quality})
+	releaseMockRGBASnap(img)
+	if err != nil {
 		return nil, seq, displaycore.NewFailure(displaycore.CodeCaptureFailed, err.Error())
 	}
 	return buf.Bytes(), seq, nil
 }
 
-// CapturePNGWithMetadata encodes a full-resolution PNG while streaming SHA-256 directly.
+// CapturePNGWithMetadata encodes a full-resolution PNG using a pooled encoder buffer pool
+// and snapshot buffer, computing SHA-256 directly over the encoded bytes.
 func (g *SyntheticFrameGenerator) CapturePNGWithMetadata() (displaycore.ScreenshotData, error) {
 	g.mu.Lock()
 	g.advanceLocked()
-	img := &image.RGBA{
-		Pix:    append([]byte(nil), g.workPixels...),
-		Stride: g.stride,
-		Rect:   image.Rect(0, 0, g.width, g.height),
-	}
 	w, h := g.width, g.height
+	img := acquireMockRGBASnap(w, h)
+	copy(img.Pix, g.workPixels)
 	g.mu.Unlock()
 
 	var buf bytes.Buffer
-	hasher := sha256.New()
-	mw := io.MultiWriter(&buf, hasher)
-	if err := g.pngEncoder.Encode(mw, img); err != nil {
+	hint := w * h / 16
+	if hint < 64*1024 {
+		hint = 64 * 1024
+	}
+	buf.Grow(hint)
+	err := g.pngEncoder.Encode(&buf, img)
+	releaseMockRGBASnap(img)
+	if err != nil {
 		return displaycore.ScreenshotData{}, displaycore.NewFailure(displaycore.CodeCaptureFailed, err.Error())
 	}
+	data := buf.Bytes()
+	sum := sha256.Sum256(data)
 	return displaycore.ScreenshotData{
-		Data:   buf.Bytes(),
-		SHA256: hex.EncodeToString(hasher.Sum(nil)),
-		Width:  w,
-		Height: h,
+		Data:             data,
+		SHA256:           hex.EncodeToString(sum[:]),
+		Width:            w,
+		Height:           h,
+		NonUniformPixels: true,
 	}, nil
 }
 
-func (g *SyntheticFrameGenerator) advanceLocked() {
+func (g *SyntheticFrameGenerator) advanceLocked() (rects [3]displaycore.DisplayRect, n int, full bool) {
 	w, h, stride := g.width, g.height, g.stride
 	if !g.dirtyInited {
 		copy(g.workPixels, g.basePixels)
 		g.dirtyInited = true
 		g.prevBarX = -1
+		g.lastDotMint = false
+		full = true
 	}
 
 	barMargin := w / 16
@@ -230,21 +314,48 @@ func (g *SyntheticFrameGenerator) advanceLocked() {
 			off := row*stride + rx*4
 			copy(g.workPixels[off:off+rw*4], g.basePixels[off:off+rw*4])
 		}
+		if !full && rw > 0 && yEnd > barY {
+			rects[n] = displaycore.DisplayRect{X: rx, Y: barY, Width: rw, Height: yEnd - barY}
+			n++
+		}
 	}
 
 	// 2. Paint animated Studio Mint progress bar.
 	fillRect(g.workPixels, stride, w, h, newBarX, barY, barWidth, barHeight, colorReticle)
+	if !full {
+		x0 := clampInt(newBarX, 0, w)
+		y0 := clampInt(barY, 0, h)
+		x1 := clampInt(newBarX+barWidth, 0, w)
+		y1 := clampInt(barY+barHeight, 0, h)
+		if x1 > x0 && y1 > y0 {
+			rects[n] = displaycore.DisplayRect{X: x0, Y: y0, Width: x1 - x0, Height: y1 - y0}
+			n++
+		}
+	}
 
 	// 3. Pulse live status dot (10x10 at top-left (20, 20)).
-	dot := colorReticle
-	if (g.frameIndex/15)%2 == 0 {
-		dot = colorLiveGreen
+	dotMint := (g.frameIndex/15)%2 != 0
+	dot := colorLiveGreen
+	if dotMint {
+		dot = colorReticle
 	}
 	fillRect(g.workPixels, stride, w, h, 20, 20, 10, 10, dot)
+	if !full && dotMint != g.lastDotMint {
+		x0 := clampInt(20, 0, w)
+		y0 := clampInt(20, 0, h)
+		x1 := clampInt(30, 0, w)
+		y1 := clampInt(30, 0, h)
+		if x1 > x0 && y1 > y0 {
+			rects[n] = displaycore.DisplayRect{X: x0, Y: y0, Width: x1 - x0, Height: y1 - y0}
+			n++
+		}
+	}
 
+	g.lastDotMint = dotMint
 	g.prevBarX = newBarX
 	g.prevBarWidth = barWidth
 	g.frameIndex++
+	return rects, n, full
 }
 
 func paintStudioBackdrop(pix []byte, width, height, stride int, windows []displaycore.DisplayRect) {

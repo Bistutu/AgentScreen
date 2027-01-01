@@ -3,6 +3,7 @@
 package main
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"strings"
@@ -59,6 +60,6 @@ func runCLIMode(args []string) int {
 	svc := service.NewDisplayServiceForBackend(resolved, displaycore.SystemClock{}, displaycore.MaximumDisplays, nil)
 	defer svc.Shutdown()
 	return cli.Run(args, func(req displaycore.DisplayRequest, _ bool, _ displaycore.BackendKind) (displaycore.DisplayResponse, error) {
-		return svc.Respond(nil, req), nil
+		return svc.Respond(context.Background(), req), nil
 	})
 }

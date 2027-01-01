@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, ref } from "vue";
+import { computed, onBeforeUnmount, onMounted, ref } from "vue";
 import type { DisplaySession, StreamSettings, ToastNotice } from "../types/studio.ts";
 import type { StudioBridge } from "../lib/bridgeTypes.ts";
 import {
@@ -14,7 +14,6 @@ import StreamSettingsPopover from "./StreamSettingsPopover.vue";
 const props = defineProps<{
   session: DisplaySession;
   bridge: StudioBridge;
-  frameSeq: number;
   settings: StreamSettings;
   paused: boolean;
   screenRecordingGranted: boolean;
@@ -85,8 +84,29 @@ function onCopyId(): void {
   }, 1400);
 }
 
+function handleWindowClick(): void {
+  showLocalPopover.value = false;
+}
+
+function handleWindowKeyDown(evt: KeyboardEvent): void {
+  if (evt.key === "Escape") {
+    showLocalPopover.value = false;
+  }
+}
+
+onMounted(() => {
+  if (typeof window !== "undefined") {
+    window.addEventListener("click", handleWindowClick);
+    window.addEventListener("keydown", handleWindowKeyDown);
+  }
+});
+
 onBeforeUnmount(() => {
   if (copyTimer) clearTimeout(copyTimer);
+  if (typeof window !== "undefined") {
+    window.removeEventListener("click", handleWindowClick);
+    window.removeEventListener("keydown", handleWindowKeyDown);
+  }
 });
 </script>
 
@@ -115,7 +135,6 @@ onBeforeUnmount(() => {
         <DisplayCanvas
           :session="session"
           :bridge="bridge"
-          :frame-seq="frameSeq"
           :paused="paused"
           :shows-cursor="settings.showsCursor"
           :screen-recording-granted="screenRecordingGranted"

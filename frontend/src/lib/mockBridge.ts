@@ -255,8 +255,12 @@ export class MockBridge implements StudioBridge {
   private timer: ReturnType<typeof setInterval> | null = null;
   private seqCounter = 1;
   private revision = 1;
+  private channel: BroadcastChannel | null = null;
+  private readonly instanceId = makeUUID();
 
-  constructor(options: { seedSampleDisplays?: boolean; autoTick?: boolean } = {}) {
+  constructor(
+    options: { seedSampleDisplays?: boolean; autoTick?: boolean; channelName?: string } = {}
+  ) {
     const appearance = readStoredAppearance();
     const language = readStoredLanguage();
 
@@ -288,6 +292,9 @@ export class MockBridge implements StudioBridge {
       pausedSessionIds: [],
       popoutSessionIds: [],
       frameSeqs: {},
+      selectedSessionId: "",
+      layoutMode: "stage",
+      sidebarOpen: true,
       appearance,
       language,
       connectionError: null,
@@ -325,6 +332,25 @@ export class MockBridge implements StudioBridge {
 
     if (options.autoTick !== false && typeof window !== "undefined") {
       this.startTickLoop();
+      if (typeof BroadcastChannel !== "undefined") {
+        try {
+          const ch = new BroadcastChannel(options.channelName ?? "agentscreen-mock-state");
+          ch.onmessage = (evt) => {
+            const msg = evt.data as { sender?: string; type?: string; state?: StudioState } | null;
+            if (!msg || msg.sender === this.instanceId || msg.type !== "state" || !msg.state) {
+              return;
+            }
+            if ((msg.state.revision ?? 0) <= this.revision) return;
+            this.state = clone(msg.state);
+            this.revision = msg.state.revision ?? this.revision;
+            const snap = clone(this.state);
+            for (const listener of this.stateListeners) listener(snap);
+          };
+          this.channel = ch;
+        } catch {
+          // Ignore BroadcastChannel unavailability.
+        }
+      }
     }
   }
 
@@ -370,6 +396,11 @@ export class MockBridge implements StudioBridge {
     this.revision += 1;
     this.state.revision = this.revision;
     const snap = clone(this.state);
+    try {
+      this.channel?.postMessage({ sender: this.instanceId, type: "state", state: snap });
+    } catch {
+      // Ignore postMessage failures.
+    }
     for (const listener of this.stateListeners) {
       listener(snap);
     }
@@ -436,10 +467,17 @@ export class MockBridge implements StudioBridge {
       height: validation.size.height,
     };
     const now = Date.now();
-    const ttl =
-      typeof req.ttlSeconds === "number" && req.ttlSeconds > 0
-        ? Math.min(req.ttlSeconds, MAX_TTL_SECONDS)
-        : null;
+    let ttl: number | null;
+    if (req.persist === true) {
+      ttl = null;
+    } else if (req.ttlSeconds !== undefined && req.ttlSeconds !== null) {
+      if (typeof req.ttlSeconds !== "number" || !Number.isFinite(req.ttlSeconds) || req.ttlSeconds <= 0) {
+        throw new Error("ttlSeconds must be a positive number.");
+      }
+      ttl = Math.min(req.ttlSeconds, MAX_TTL_SECONDS);
+    } else {
+      ttl = 1800;
+    }
     const session: DisplaySession = {
       id: makeUUID(),
       name: resolvedName,
@@ -484,7 +522,7 @@ export class MockBridge implements StudioBridge {
       width: existing.size.width,
       height: existing.size.height,
       hiDPI: existing.hiDPI,
-      ttlSeconds: existing.expiresAt ? 1800 : null,
+      ...(existing.expiresAt ? { ttlSeconds: 1800 } : { persist: true }),
     });
   }
 
@@ -547,9 +585,9 @@ export class MockBridge implements StudioBridge {
     }));
   }
 
-  async moveWindow(windowId: number, _pid: number, sessionId: string): Promise<StudioState> {
+  async moveWindow(windowId: number, pid: number, sessionId: string): Promise<StudioState> {
     const session = this.state.sessions.find((s) => s.id === sessionId);
-    const win = this.windows.find((w) => w.id === windowId);
+    const win = this.windows.find((w) => w.id === windowId && w.pid === pid);
     if (!session || !session.bounds) throw new Error("Target display is offline.");
     if (!win) throw new Error("Window not found.");
     const dest = session.visibleBounds ?? session.bounds;
@@ -642,8 +680,10 @@ export class MockBridge implements StudioBridge {
     }
   }
 
-  async setActiveView(_mode: LayoutMode, _selectedSessionId: string, _sidebarOpen: boolean): Promise<void> {
-    // No-op in mock mode.
+  async setActiveView(mode: LayoutMode, selectedSessionId: string, sidebarOpen: boolean): Promise<void> {
+    this.state.layoutMode = mode;
+    this.state.selectedSessionId = selectedSessionId;
+    this.state.sidebarOpen = sidebarOpen;
   }
 
   getFrameUrl(): string | null {
@@ -677,6 +717,10 @@ export class MockBridge implements StudioBridge {
     if (this.timer) {
       clearInterval(this.timer);
       this.timer = null;
+    }
+    if (this.channel) {
+      this.channel.close();
+      this.channel = null;
     }
     this.stateListeners.clear();
     this.frameListeners.clear();

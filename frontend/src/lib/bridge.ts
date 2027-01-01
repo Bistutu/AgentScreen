@@ -44,8 +44,27 @@ function adaptCreateRequest(req: CreateDisplayRequest): GeneratedCreateDisplayRe
     width: req.width,
     height: req.height,
     hiDPI: req.hiDPI,
-    ...(typeof req.ttlSeconds === "number" ? { ttlSeconds: req.ttlSeconds } : {}),
+    ...(req.persist
+      ? { persist: true }
+      : typeof req.ttlSeconds === "number"
+        ? { ttlSeconds: req.ttlSeconds }
+        : {}),
   };
+}
+
+function buildFrameQuery(
+  seq: number,
+  options?: { fmt?: "aspf" | "jpeg"; base?: number },
+  token?: string
+): string {
+  const params = new URLSearchParams();
+  params.set("seq", String(seq));
+  if (options?.fmt) params.set("fmt", options.fmt);
+  if (typeof options?.base === "number" && options.base > 0) {
+    params.set("base", String(options.base));
+  }
+  if (token) params.set("token", token);
+  return params.toString();
 }
 
 function resolveHttpBridgeUrl(): string | null {
@@ -180,8 +199,12 @@ class MyGoBridge implements StudioBridge {
     return StudioService.setActiveView(mode, selectedSessionId, sidebarOpen);
   }
 
-  getFrameUrl(sessionId: string, seq: number): string {
-    return `preview://localhost/frame/${encodeURIComponent(sessionId)}?seq=${encodeURIComponent(String(seq))}`;
+  getFrameUrl(
+    sessionId: string,
+    seq: number,
+    options?: { fmt?: "aspf" | "jpeg"; base?: number }
+  ): string {
+    return `preview://localhost/frame/${encodeURIComponent(sessionId)}?${buildFrameQuery(seq, options)}`;
   }
 
   onStateUpdated(handler: (state: StudioState) => void): () => void {
@@ -245,7 +268,7 @@ class HttpBridge implements StudioBridge {
     const es = new EventSource(url);
     es.addEventListener("stateUpdated", (evt) => {
       try {
-        const state = JSON.parse((evt as MessageEvent).data) as StudioState;
+        const state = adaptState(JSON.parse((evt as MessageEvent).data) as GeneratedStudioState);
         for (const fn of this.stateListeners) fn(state);
       } catch {
         // Ignore malformed SSE payload.
@@ -263,7 +286,8 @@ class HttpBridge implements StudioBridge {
       try {
         const parsed = JSON.parse(evt.data) as { type?: string; data?: unknown };
         if (parsed.type === "stateUpdated" && parsed.data) {
-          for (const fn of this.stateListeners) fn(parsed.data as StudioState);
+          const state = adaptState(parsed.data as GeneratedStudioState);
+          for (const fn of this.stateListeners) fn(state);
         } else if (parsed.type === "previewFrame" && parsed.data) {
           for (const fn of this.frameListeners) fn(parsed.data as PreviewFrameTick);
         }
@@ -275,15 +299,20 @@ class HttpBridge implements StudioBridge {
   }
 
   async getState(): Promise<StudioState> {
-    return this.request<StudioState>("GET", "/api/state");
+    return adaptState(await this.request<GeneratedStudioState>("GET", "/api/state"));
   }
 
   async refresh(startIfNeeded = true, includeDoctor = true): Promise<StudioState> {
-    return this.request<StudioState>("POST", "/api/refresh", { startIfNeeded, includeDoctor });
+    return adaptState(
+      await this.request<GeneratedStudioState>("POST", "/api/refresh", {
+        startIfNeeded,
+        includeDoctor,
+      })
+    );
   }
 
   async reconnect(): Promise<StudioState> {
-    return this.request<StudioState>("POST", "/api/reconnect");
+    return adaptState(await this.request<GeneratedStudioState>("POST", "/api/reconnect"));
   }
 
   async createDisplay(req: CreateDisplayRequest): Promise<DisplaySession> {
@@ -291,7 +320,12 @@ class HttpBridge implements StudioBridge {
   }
 
   async closeDisplay(sessionId: string): Promise<StudioState> {
-    return this.request<StudioState>("DELETE", `/api/displays/${encodeURIComponent(sessionId)}`);
+    return adaptState(
+      await this.request<GeneratedStudioState>(
+        "DELETE",
+        `/api/displays/${encodeURIComponent(sessionId)}`
+      )
+    );
   }
 
   async recreateDisplay(sessionId: string): Promise<DisplaySession> {
@@ -310,14 +344,18 @@ class HttpBridge implements StudioBridge {
   }
 
   async setStreamSettings(settings: StreamSettings): Promise<StudioState> {
-    return this.request<StudioState>("POST", "/api/stream/settings", settings);
+    return adaptState(
+      await this.request<GeneratedStudioState>("POST", "/api/stream/settings", settings)
+    );
   }
 
   async setPaused(sessionId: string, paused: boolean): Promise<StudioState> {
-    return this.request<StudioState>(
-      "POST",
-      `/api/displays/${encodeURIComponent(sessionId)}/pause`,
-      { paused }
+    return adaptState(
+      await this.request<GeneratedStudioState>(
+        "POST",
+        `/api/displays/${encodeURIComponent(sessionId)}/pause`,
+        { paused }
+      )
     );
   }
 
@@ -345,17 +383,21 @@ class HttpBridge implements StudioBridge {
   }
 
   async moveWindow(windowId: number, pid: number, sessionId: string): Promise<StudioState> {
-    return this.request<StudioState>(
-      "POST",
-      `/api/displays/${encodeURIComponent(sessionId)}/move`,
-      { windowId, pid }
+    return adaptState(
+      await this.request<GeneratedStudioState>(
+        "POST",
+        `/api/displays/${encodeURIComponent(sessionId)}/move`,
+        { windowId, pid }
+      )
     );
   }
 
   async openPopout(sessionId: string): Promise<StudioState> {
-    return this.request<StudioState>(
-      "POST",
-      `/api/displays/${encodeURIComponent(sessionId)}/popout`
+    return adaptState(
+      await this.request<GeneratedStudioState>(
+        "POST",
+        `/api/displays/${encodeURIComponent(sessionId)}/popout`
+      )
     );
   }
 
@@ -372,15 +414,21 @@ class HttpBridge implements StudioBridge {
   }
 
   async setAppearance(appearance: Appearance): Promise<StudioState> {
-    return this.request<StudioState>("POST", "/api/settings/appearance", { appearance });
+    return adaptState(
+      await this.request<GeneratedStudioState>("POST", "/api/settings/appearance", { appearance })
+    );
   }
 
   async setLanguage(language: Language): Promise<StudioState> {
-    return this.request<StudioState>("POST", "/api/settings/language", { language });
+    return adaptState(
+      await this.request<GeneratedStudioState>("POST", "/api/settings/language", { language })
+    );
   }
 
   async requestPermission(kind: "screen_recording" | "accessibility"): Promise<StudioState> {
-    return this.request<StudioState>("POST", "/api/permissions/request", { kind });
+    return adaptState(
+      await this.request<GeneratedStudioState>("POST", "/api/permissions/request", { kind })
+    );
   }
 
   async openSystemSettings(kind: "screen_recording" | "accessibility"): Promise<void> {
@@ -388,7 +436,7 @@ class HttpBridge implements StudioBridge {
   }
 
   async restartService(): Promise<StudioState> {
-    return this.request<StudioState>("POST", "/api/service/restart");
+    return adaptState(await this.request<GeneratedStudioState>("POST", "/api/service/restart"));
   }
 
   async copyText(text: string): Promise<void> {
@@ -405,9 +453,12 @@ class HttpBridge implements StudioBridge {
     await this.request<void>("POST", "/api/view", { mode, selectedSessionId, sidebarOpen });
   }
 
-  getFrameUrl(sessionId: string, seq: number): string {
-    const tokenPart = this.token ? `&token=${encodeURIComponent(this.token)}` : "";
-    return `${this.baseUrl}/api/preview/frame/${encodeURIComponent(sessionId)}?seq=${encodeURIComponent(String(seq))}${tokenPart}`;
+  getFrameUrl(
+    sessionId: string,
+    seq: number,
+    options?: { fmt?: "aspf" | "jpeg"; base?: number }
+  ): string {
+    return `${this.baseUrl}/api/preview/frame/${encodeURIComponent(sessionId)}?${buildFrameQuery(seq, options, this.token)}`;
   }
 
   onStateUpdated(handler: (state: StudioState) => void): () => void {
@@ -445,15 +496,14 @@ export async function createStudioBridge(): Promise<StudioBridge> {
 
   // Probe same-origin `/api/state` when built `frontend/dist` is served directly by headless E2E bridge
   if (typeof window !== "undefined" && window.location.protocol.startsWith("http")) {
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), 600);
     try {
-      const controller = new AbortController();
-      const timeout = setTimeout(() => controller.abort(), 600);
       const res = await fetch(`${window.location.origin}/api/state`, {
         method: "GET",
         signal: controller.signal,
         headers: token ? { Authorization: `Bearer ${token}` } : undefined,
       });
-      clearTimeout(timeout);
       if (res.ok) {
         const contentType = res.headers.get("content-type") ?? "";
         if (contentType.includes("application/json")) {
@@ -462,6 +512,8 @@ export async function createStudioBridge(): Promise<StudioBridge> {
       }
     } catch {
       // Fall through to MockBridge.
+    } finally {
+      clearTimeout(timeout);
     }
   }
 

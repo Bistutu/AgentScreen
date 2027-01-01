@@ -44,6 +44,7 @@ agentscreen close (<session> | --all)
 agentscreen doctor
 agentscreen stop [--force]
 agentscreen serve [--backend <macos|mock>]
+agentscreen mcp <serve|install|status>
 
 Global options:
   --json                 Emit structured JSON output
@@ -82,7 +83,12 @@ func Execute(args []string, transport TransportFunc) CommandResult {
 		}
 		return CommandResult{ExitCode: 0, Stdout: buildinfo.Version + "\n"}
 	}
-	for _, a := range rem {
+	for i := 0; i < len(rem); i++ {
+		a := rem[i]
+		if flagTakesValue(a) {
+			i++
+			continue
+		}
 		if a == "--help" || a == "-h" {
 			return CommandResult{ExitCode: 0, Stdout: Usage() + "\n"}
 		}
@@ -137,39 +143,71 @@ func Execute(args []string, transport TransportFunc) CommandResult {
 	return CommandResult{ExitCode: 0, Stdout: formatText(reply)}
 }
 
-// ExtractGlobalFlags strips --json and --backend <macos|mock> (or --backend=...) from args.
-func ExtractGlobalFlags(args []string) (remaining []string, wantJSON bool, backend displaycore.BackendKind, err *displaycore.DisplayFailure) {
-	// Pre-scan for --json so global flag errors (e.g. invalid --backend) still emit JSON regardless of order.
-	for _, a := range args {
-		if a == "--json" {
-			wantJSON = true
-			break
-		}
+func flagTakesValue(flag string) bool {
+	switch flag {
+	case "--name", "--size", "--ttl", "--pid", "--window", "--title", "--output", "-o":
+		return true
+	default:
+		return false
 	}
+}
+
+func canonicalFlag(flag string) string {
+	if flag == "-o" {
+		return "--output"
+	}
+	return flag
+}
+
+// ExtractGlobalFlags strips --json and --backend <macos|mock> (or --backend=...) from args
+// in a single pass while leaving value tokens of known flags untouched.
+func ExtractGlobalFlags(args []string) (remaining []string, wantJSON bool, backend displaycore.BackendKind, err *displaycore.DisplayFailure) {
+	remaining = make([]string, 0, len(args))
+	var pendingErr *displaycore.DisplayFailure
 	for i := 0; i < len(args); i++ {
 		arg := args[i]
 		switch {
+		case flagTakesValue(arg):
+			remaining = append(remaining, arg)
+			if i+1 < len(args) {
+				remaining = append(remaining, args[i+1])
+				i++
+			}
 		case arg == "--json":
+			wantJSON = true
 		case arg == "--backend":
 			if i+1 >= len(args) {
-				return nil, wantJSON, "", displaycore.NewFailure(displaycore.CodeInvalidInput, "Missing value for --backend (use macos or mock).")
+				if pendingErr == nil {
+					pendingErr = displaycore.NewFailure(displaycore.CodeInvalidInput, "Missing value for --backend (use macos or mock).")
+				}
+				continue
 			}
-			parsed, ok := displaycore.ParseBackendKind(args[i+1])
+			raw := args[i+1]
+			i++
+			parsed, ok := displaycore.ParseBackendKind(raw)
 			if !ok {
-				return nil, wantJSON, "", displaycore.NewFailure(displaycore.CodeInvalidInput, fmt.Sprintf("Unknown backend “%s”. Use macos or mock.", args[i+1]))
+				if pendingErr == nil {
+					pendingErr = displaycore.NewFailure(displaycore.CodeInvalidInput, fmt.Sprintf("Unknown backend “%s”. Use macos or mock.", raw))
+				}
+				continue
 			}
 			backend = parsed
-			i++
 		case strings.HasPrefix(arg, "--backend="):
 			raw := strings.TrimPrefix(arg, "--backend=")
 			parsed, ok := displaycore.ParseBackendKind(raw)
 			if !ok {
-				return nil, wantJSON, "", displaycore.NewFailure(displaycore.CodeInvalidInput, fmt.Sprintf("Unknown backend “%s”. Use macos or mock.", raw))
+				if pendingErr == nil {
+					pendingErr = displaycore.NewFailure(displaycore.CodeInvalidInput, fmt.Sprintf("Unknown backend “%s”. Use macos or mock.", raw))
+				}
+				continue
 			}
 			backend = parsed
 		default:
 			remaining = append(remaining, arg)
 		}
+	}
+	if pendingErr != nil {
+		return nil, wantJSON, "", pendingErr
 	}
 	return remaining, wantJSON, backend, nil
 }
@@ -228,10 +266,11 @@ func Parse(args []string) (ParsedCommand, error) {
 
 	for len(cur.values) > 0 {
 		flag := cur.pop()
-		if _, dup := seen[flag]; dup {
+		canon := canonicalFlag(flag)
+		if _, dup := seen[canon]; dup {
 			return ParsedCommand{}, displaycore.NewFailure(displaycore.CodeInvalidInput, fmt.Sprintf("Repeated option %s.", flag))
 		}
-		seen[flag] = struct{}{}
+		seen[canon] = struct{}{}
 
 		switch {
 		case op == displaycore.OpCreate && flag == "--name":
@@ -285,7 +324,7 @@ func Parse(args []string) (ParsedCommand, error) {
 			b := true
 			req.FitIfNeeded = &b
 		case op == displaycore.OpScreenshot && (flag == "--output" || flag == "-o"):
-			rawPath, err := cur.value(flag)
+			rawPath, err := cur.valueRejectingShortFlag(flag)
 			if err != nil {
 				return ParsedCommand{}, err
 			}
@@ -438,6 +477,17 @@ func (c *argCursor) value(flag string) (string, error) {
 	}
 	next := c.pop()
 	if next == "" || strings.HasPrefix(next, "--") {
+		return "", displaycore.NewFailure(displaycore.CodeInvalidInput, fmt.Sprintf("Missing value for %s.", flag))
+	}
+	return next, nil
+}
+
+func (c *argCursor) valueRejectingShortFlag(flag string) (string, error) {
+	if len(c.values) == 0 {
+		return "", displaycore.NewFailure(displaycore.CodeInvalidInput, fmt.Sprintf("Missing value for %s.", flag))
+	}
+	next := c.pop()
+	if next == "" || strings.HasPrefix(next, "--") || (len(next) > 1 && strings.HasPrefix(next, "-")) {
 		return "", displaycore.NewFailure(displaycore.CodeInvalidInput, fmt.Sprintf("Missing value for %s.", flag))
 	}
 	return next, nil

@@ -7,13 +7,16 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/Bistutu/AgentScreen/internal/displaycore"
 	"github.com/Bistutu/AgentScreen/internal/protocol"
 )
 
@@ -89,12 +92,29 @@ type rpcError struct {
 	Message string `json:"message"`
 }
 
+type toolCallParams struct {
+	Name      string         `json:"name"`
+	Arguments map[string]any `json:"arguments"`
+}
+
+type sessionLockEntry struct {
+	ch   chan struct{}
+	refs int
+}
+
+type readResult struct {
+	line     []byte
+	tooLarge bool
+	err      error
+}
+
 type server struct {
 	handler   Handler
 	outMu     sync.Mutex
 	enc       *json.Encoder
 	sem       chan struct{}
-	sessMu    sync.Map // sessionID -> *sync.Mutex
+	sessM     sync.Mutex
+	sessLocks map[string]*sessionLockEntry
 	inflightM sync.Mutex
 	inflight  map[string]context.CancelFunc
 	wg        sync.WaitGroup
@@ -133,9 +153,43 @@ func (s *server) cancelRequest(idKey string) {
 	}
 }
 
-func (s *server) sessionLock(sessionID string) *sync.Mutex {
-	l, _ := s.sessMu.LoadOrStore(sessionID, &sync.Mutex{})
-	return l.(*sync.Mutex)
+// acquireSession serializes calls targeting the same sessionID with ctx cancellation and
+// evicts idle map entries as soon as the last holder/waiter releases them.
+func (s *server) acquireSession(ctx context.Context, sessionID string) (func(), error) {
+	s.sessM.Lock()
+	e, ok := s.sessLocks[sessionID]
+	if !ok {
+		e = &sessionLockEntry{ch: make(chan struct{}, 1)}
+		e.ch <- struct{}{}
+		s.sessLocks[sessionID] = e
+	}
+	e.refs++
+	s.sessM.Unlock()
+
+	select {
+	case <-e.ch:
+		var once sync.Once
+		release := func() {
+			once.Do(func() {
+				e.ch <- struct{}{}
+				s.sessM.Lock()
+				e.refs--
+				if e.refs == 0 {
+					delete(s.sessLocks, sessionID)
+				}
+				s.sessM.Unlock()
+			})
+		}
+		return release, nil
+	case <-ctx.Done():
+		s.sessM.Lock()
+		e.refs--
+		if e.refs == 0 {
+			delete(s.sessLocks, sessionID)
+		}
+		s.sessM.Unlock()
+		return nil, ctx.Err()
+	}
 }
 
 func normalizeID(raw json.RawMessage) string {
@@ -158,53 +212,103 @@ func isControlMethod(method string) bool {
 
 // Serve runs a stdio NDJSON MCP server strictly writing protocol messages to out.
 // Control-plane methods bypass the bounded 8-worker tools/call pool to prevent head-of-line blocking,
+// per-session locks are acquired before the global worker slot with ctx cancellation support,
 // and notifications/cancelled aborts matching in-flight tool contexts immediately.
 func Serve(ctx context.Context, in io.Reader, out io.Writer, h Handler) error {
 	if h.Version == "" {
 		h.Version = "0.2.0"
 	}
-	s := &server{
-		handler:  h,
-		enc:      json.NewEncoder(out),
-		sem:      make(chan struct{}, workerPoolSize),
-		inflight: make(map[string]context.CancelFunc),
-	}
-	rd := bufio.NewReaderSize(in, 64*1024)
-	var scratch []byte
+	serveCtx, serveCancel := context.WithCancel(ctx)
+	defer serveCancel()
 
+	s := &server{
+		handler:   h,
+		enc:       json.NewEncoder(out),
+		sem:       make(chan struct{}, workerPoolSize),
+		sessLocks: make(map[string]*sessionLockEntry),
+		inflight:  make(map[string]context.CancelFunc),
+	}
+
+	var writeErrOnce sync.Once
+	var firstWriteErr error
+	recordWriteErr := func(err error) {
+		if err != nil {
+			writeErrOnce.Do(func() {
+				firstWriteErr = err
+				serveCancel()
+			})
+		}
+	}
+
+	lineCh := make(chan readResult)
+	go func() {
+		defer close(lineCh)
+		rd := bufio.NewReaderSize(in, 64*1024)
+		var scratch []byte
+		for {
+			line, tooLarge, readErr := readBoundedLine(rd, &scratch, maxLineBytes)
+			var res readResult
+			res.tooLarge = tooLarge
+			res.err = readErr
+			if !tooLarge {
+				trimmed := bytes.TrimSpace(line)
+				if len(trimmed) > 0 {
+					res.line = append([]byte(nil), trimmed...)
+				} else if readErr == nil {
+					continue
+				}
+			}
+			select {
+			case lineCh <- res:
+			case <-serveCtx.Done():
+				return
+			}
+			if readErr != nil {
+				return
+			}
+		}
+	}()
+
+loop:
 	for {
+		var rr readResult
+		var ok bool
 		select {
-		case <-ctx.Done():
-			s.wg.Wait()
-			return nil
-		default:
+		case <-serveCtx.Done():
+			break loop
+		case rr, ok = <-lineCh:
+			if !ok {
+				break loop
+			}
 		}
 
-		line, tooLarge, readErr := readBoundedLine(rd, &scratch, maxLineBytes)
-		if tooLarge {
-			_ = s.write(rpcResponse{
+		if rr.tooLarge {
+			recordWriteErr(s.write(rpcResponse{
 				JSONRPC: "2.0",
 				ID:      json.RawMessage("null"),
 				Error:   &rpcError{Code: -32600, Message: "invalid request: line exceeds 4 MiB"},
-			})
-			if readErr == io.EOF {
+			}))
+			if rr.err == io.EOF {
 				break
 			}
 			continue
 		}
-		if readErr != nil && readErr != io.EOF {
+		if rr.err != nil && rr.err != io.EOF {
+			serveCancel()
 			s.wg.Wait()
-			return readErr
+			if firstWriteErr != nil {
+				return firstWriteErr
+			}
+			return rr.err
 		}
-		trimmed := bytes.TrimSpace(line)
-		if len(trimmed) > 0 {
+		if len(rr.line) > 0 {
 			var req rpcRequest
-			if err := json.Unmarshal(trimmed, &req); err != nil {
-				_ = s.write(rpcResponse{
+			if err := json.Unmarshal(rr.line, &req); err != nil {
+				recordWriteErr(s.write(rpcResponse{
 					JSONRPC: "2.0",
 					ID:      json.RawMessage("null"),
 					Error:   &rpcError{Code: -32700, Message: "invalid JSON"},
-				})
+				}))
 			} else if req.Method == "notifications/cancelled" {
 				var p struct {
 					RequestID json.RawMessage `json:"requestId"`
@@ -217,30 +321,25 @@ func Serve(ctx context.Context, in io.Reader, out io.Writer, h Handler) error {
 			} else if isControlMethod(req.Method) {
 				resp := dispatchControl(req, s.handler)
 				if err := s.write(resp); err != nil {
-					s.wg.Wait()
-					return err
+					recordWriteErr(err)
+					break loop
 				}
 			} else if req.Method == "resources/read" {
-				// Copy req.ID/Params because scratch buffer is reused on the next line.
-				idCopy := append(json.RawMessage(nil), req.ID...)
-				paramsCopy := append(json.RawMessage(nil), req.Params...)
-				reqCopy := rpcRequest{JSONRPC: req.JSONRPC, ID: idCopy, Method: req.Method, Params: paramsCopy}
-				idKey := normalizeID(idCopy)
-				rctx, cancel := context.WithCancel(ctx)
+				reqCopy := req
+				idKey := normalizeID(reqCopy.ID)
+				rctx, cancel := context.WithCancel(serveCtx)
 				s.track(idKey, cancel)
 				s.wg.Add(1)
 				go func() {
 					defer s.wg.Done()
 					defer s.untrack(idKey)
 					defer cancel()
-					_ = s.write(handleResourceRead(rctx, reqCopy, s.handler))
+					recordWriteErr(s.write(handleResourceRead(rctx, reqCopy, s.handler)))
 				}()
 			} else if req.Method == "tools/call" {
-				idCopy := append(json.RawMessage(nil), req.ID...)
-				paramsCopy := append(json.RawMessage(nil), req.Params...)
-				reqCopy := rpcRequest{JSONRPC: req.JSONRPC, ID: idCopy, Method: req.Method, Params: paramsCopy}
-				idKey := normalizeID(idCopy)
-				rctx, cancel := context.WithCancel(ctx)
+				reqCopy := req
+				idKey := normalizeID(reqCopy.ID)
+				rctx, cancel := context.WithCancel(serveCtx)
 				// Register synchronously before spawning so an immediate notifications/cancelled cannot race.
 				s.track(idKey, cancel)
 				s.wg.Add(1)
@@ -248,30 +347,44 @@ func Serve(ctx context.Context, in io.Reader, out io.Writer, h Handler) error {
 					defer s.wg.Done()
 					defer s.untrack(idKey)
 					defer cancel()
+					var params toolCallParams
+					if err := json.Unmarshal(reqCopy.Params, &params); err != nil {
+						recordWriteErr(s.write(rpcResponse{JSONRPC: "2.0", ID: reqCopy.ID, Error: &rpcError{Code: -32602, Message: "invalid tools/call params"}}))
+						return
+					}
+					// Acquire per-session lock BEFORE consuming a global worker slot to prevent head-of-line starvation.
+					if sid := strArg(params.Arguments, "sessionId"); sid != "" {
+						release, err := s.acquireSession(rctx, sid)
+						if err != nil {
+							recordWriteErr(s.write(cancelledResponse(reqCopy.ID)))
+							return
+						}
+						defer release()
+					}
 					select {
 					case s.sem <- struct{}{}:
 						defer func() { <-s.sem }()
 					case <-rctx.Done():
-						_ = s.write(cancelledResponse(reqCopy.ID))
+						recordWriteErr(s.write(cancelledResponse(reqCopy.ID)))
 						return
 					}
-					resp := s.execToolCall(rctx, reqCopy)
-					_ = s.write(resp)
+					resp := s.execToolCall(rctx, reqCopy, params)
+					recordWriteErr(s.write(resp))
 				}()
 			} else {
-				_ = s.write(rpcResponse{
+				recordWriteErr(s.write(rpcResponse{
 					JSONRPC: "2.0",
 					ID:      req.ID,
 					Error:   &rpcError{Code: -32601, Message: "method not found: " + req.Method},
-				})
+				}))
 			}
 		}
-		if readErr == io.EOF {
+		if rr.err == io.EOF {
 			break
 		}
 	}
 	s.wg.Wait()
-	return nil
+	return firstWriteErr
 }
 
 // readBoundedLine reads one newline-delimited frame using reusable scratch storage.
@@ -437,19 +550,7 @@ func dispatchControl(req rpcRequest, h Handler) rpcResponse {
 	}
 }
 
-func (s *server) execToolCall(ctx context.Context, req rpcRequest) rpcResponse {
-	var params struct {
-		Name      string         `json:"name"`
-		Arguments map[string]any `json:"arguments"`
-	}
-	if err := json.Unmarshal(req.Params, &params); err != nil {
-		return rpcResponse{JSONRPC: "2.0", ID: req.ID, Error: &rpcError{Code: -32602, Message: "invalid tools/call params"}}
-	}
-	if sid := strArg(params.Arguments, "sessionId"); sid != "" {
-		mu := s.sessionLock(sid)
-		mu.Lock()
-		defer mu.Unlock()
-	}
+func (s *server) execToolCall(ctx context.Context, req rpcRequest, params toolCallParams) rpcResponse {
 	if ctx.Err() != nil {
 		return cancelledResponse(req.ID)
 	}
@@ -475,67 +576,100 @@ func (s *server) execToolCall(ctx context.Context, req rpcRequest) rpcResponse {
 		if h.Create == nil {
 			err = unsupported(params.Name)
 		} else {
-			res, err = h.Create(ctx, strArg(params.Arguments, "name"), intArg(params.Arguments, "width", 1920), intArg(params.Arguments, "height", 1080), intArg(params.Arguments, "ttlSec", 1800))
+			var width, height, ttlSec int
+			if width, err = intArgStrict(params.Arguments, "width", 1920); err == nil {
+				if height, err = intArgStrict(params.Arguments, "height", 1080); err == nil {
+					ttlSec, err = intArgStrict(params.Arguments, "ttlSec", 1800)
+				}
+			}
+			if err == nil {
+				res, err = h.Create(ctx, strArg(params.Arguments, "name"), width, height, ttlSec)
+			}
 		}
 	case "agentscreen_renew_session":
 		if h.Renew == nil {
 			err = unsupported(params.Name)
 		} else {
-			res, err = h.Renew(ctx, strArg(params.Arguments, "sessionId"), intArg(params.Arguments, "ttlSec", 1800))
+			var ttlSec int
+			if ttlSec, err = intArgStrict(params.Arguments, "ttlSec", 1800); err == nil {
+				res, err = h.Renew(ctx, strArg(params.Arguments, "sessionId"), ttlSec)
+			}
 		}
 	case "agentscreen_move_windows":
 		if h.Move == nil {
 			err = unsupported(params.Name)
 		} else {
-			res, err = h.Move(ctx, strArg(params.Arguments, "sessionId"), intArg(params.Arguments, "pid", 0), strArg(params.Arguments, "title"))
+			var pid int
+			if pid, err = intArgStrict(params.Arguments, "pid", 0); err == nil {
+				res, err = h.Move(ctx, strArg(params.Arguments, "sessionId"), pid, strArg(params.Arguments, "title"))
+			}
 		}
 	case "agentscreen_run_and_capture":
-		args := RunAndCaptureArgs{
-			Name:        strArg(params.Arguments, "name"),
-			Width:       intArg(params.Arguments, "width", 1920),
-			Height:      intArg(params.Arguments, "height", 1080),
-			TTLSec:      intArg(params.Arguments, "ttlSec", 120),
-			Command:     strSliceArg(params.Arguments, "command"),
-			Output:      strArg(params.Arguments, "output"),
-			EvidenceDir: strArg(params.Arguments, "evidenceDir"),
-			SettleMs:    intArg(params.Arguments, "settleMs", 200),
+		var width, height, ttlSec, settleMs int
+		if width, err = intArgStrict(params.Arguments, "width", 1920); err == nil {
+			if height, err = intArgStrict(params.Arguments, "height", 1080); err == nil {
+				if ttlSec, err = intArgStrict(params.Arguments, "ttlSec", 120); err == nil {
+					settleMs, err = intArgStrict(params.Arguments, "settleMs", 200)
+				}
+			}
 		}
-		if args.Output == "" {
-			err = protocol.APIError{Code: protocol.ErrInvalidInput, Message: "output path is required"}
-		} else if args.Width < 640 || args.Width > 3840 || args.Height < 640 || args.Height > 3840 || args.Width*args.Height > 3840*2160 {
-			err = protocol.APIError{Code: protocol.ErrInvalidInput, Message: "width and height must be 640..3840 and at most 8.3M pixels"}
-		} else if args.TTLSec < 1 || args.TTLSec > 86400 {
-			err = protocol.APIError{Code: protocol.ErrInvalidInput, Message: "ttlSec must be 1..86400"}
-		} else if args.SettleMs < 0 || args.SettleMs > 10000 {
-			err = protocol.APIError{Code: protocol.ErrInvalidInput, Message: "settleMs must be 0..10000"}
-		} else if h.RunAndCapture == nil {
-			err = unsupported(params.Name)
-		} else {
-			res, err = h.RunAndCapture(ctx, args)
+		if err == nil {
+			args := RunAndCaptureArgs{
+				Name:        strArg(params.Arguments, "name"),
+				Width:       width,
+				Height:      height,
+				TTLSec:      ttlSec,
+				Command:     strSliceArg(params.Arguments, "command"),
+				Output:      strArg(params.Arguments, "output"),
+				EvidenceDir: strArg(params.Arguments, "evidenceDir"),
+				SettleMs:    settleMs,
+			}
+			if args.Output == "" {
+				err = protocol.APIError{Code: protocol.ErrInvalidInput, Message: "output path is required"}
+			} else if args.Width < 640 || args.Width > 3840 || args.Height < 640 || args.Height > 3840 || args.Width*args.Height > 3840*2160 {
+				err = protocol.APIError{Code: protocol.ErrInvalidInput, Message: "width and height must be 640..3840 and at most 8.3M pixels"}
+			} else if args.TTLSec < 1 || args.TTLSec > 86400 {
+				err = protocol.APIError{Code: protocol.ErrInvalidInput, Message: "ttlSec must be 1..86400"}
+			} else if args.SettleMs < 0 || args.SettleMs > 10000 {
+				err = protocol.APIError{Code: protocol.ErrInvalidInput, Message: "settleMs must be 0..10000"}
+			} else if h.RunAndCapture == nil {
+				err = unsupported(params.Name)
+			} else {
+				res, err = h.RunAndCapture(ctx, args)
+			}
 		}
 	case "agentscreen_assert_visual_change":
-		args := AssertChangeArgs{
-			Before:            strArg(params.Arguments, "before"),
-			After:             strArg(params.Arguments, "after"),
-			SessionID:         strArg(params.Arguments, "sessionId"),
-			Output:            strArg(params.Arguments, "output"),
-			MinChangedPercent: floatArg(params.Arguments, "minChangedPercent", 0),
-			TimeoutMs:         intArg(params.Arguments, "timeoutMs", 0),
-			PollMs:            intArg(params.Arguments, "pollMs", 100),
-		}
-		if args.Before == "" {
-			err = protocol.APIError{Code: protocol.ErrInvalidInput, Message: "before path is required"}
-		} else if args.MinChangedPercent < 0 || args.MinChangedPercent > 100 {
-			err = protocol.APIError{Code: protocol.ErrInvalidInput, Message: "minChangedPercent must be 0..100"}
-		} else if args.TimeoutMs < 0 || args.TimeoutMs > 30000 {
-			err = protocol.APIError{Code: protocol.ErrInvalidInput, Message: "timeoutMs must be 0..30000"}
-		} else {
-			if args.PollMs < 50 {
-				args.PollMs = 50
-			} else if args.PollMs > 5000 {
-				args.PollMs = 5000
+		var minChanged float64
+		var timeoutMs, pollMs int
+		if minChanged, err = floatArgStrict(params.Arguments, "minChangedPercent", 0); err == nil {
+			if timeoutMs, err = intArgStrict(params.Arguments, "timeoutMs", 0); err == nil {
+				pollMs, err = intArgStrict(params.Arguments, "pollMs", 100)
 			}
-			res, err = runAssertVisualChange(ctx, h, args)
+		}
+		if err == nil {
+			args := AssertChangeArgs{
+				Before:            strArg(params.Arguments, "before"),
+				After:             strArg(params.Arguments, "after"),
+				SessionID:         strArg(params.Arguments, "sessionId"),
+				Output:            strArg(params.Arguments, "output"),
+				MinChangedPercent: minChanged,
+				TimeoutMs:         timeoutMs,
+				PollMs:            pollMs,
+			}
+			if args.Before == "" {
+				err = protocol.APIError{Code: protocol.ErrInvalidInput, Message: "before path is required"}
+			} else if args.MinChangedPercent < 0 || args.MinChangedPercent > 100 {
+				err = protocol.APIError{Code: protocol.ErrInvalidInput, Message: "minChangedPercent must be 0..100"}
+			} else if args.TimeoutMs < 0 || args.TimeoutMs > 30000 {
+				err = protocol.APIError{Code: protocol.ErrInvalidInput, Message: "timeoutMs must be 0..30000"}
+			} else {
+				if args.PollMs < 50 {
+					args.PollMs = 50
+				} else if args.PollMs > 5000 {
+					args.PollMs = 5000
+				}
+				res, err = runAssertVisualChange(ctx, h, args)
+			}
 		}
 	case "agentscreen_close_session":
 		if h.Close == nil {
@@ -545,26 +679,24 @@ func (s *server) execToolCall(ctx context.Context, req rpcRequest) rpcResponse {
 			res, err = h.Close(ctx, strArg(params.Arguments, "sessionId"), force)
 		}
 	case "agentscreen_request_input_lease":
-		secs := intArg(params.Arguments, "seconds", 0)
-		reason := strArg(params.Arguments, "reason")
-		if secs < 10 || secs > 600 || strings.TrimSpace(reason) == "" {
-			err = protocol.APIError{Code: protocol.ErrInvalidInput, Message: "seconds must be 10..600 and reason must be non-empty"}
-		} else if h.InputReq == nil {
-			// Never silently escalate to real host input without explicit approval UI.
-			err = protocol.APIError{Code: protocol.ErrInputLeaseDenied, Message: "interactive input lease approval is not available on this host"}
-		} else {
-			res, err = h.InputReq(ctx, secs, reason)
+		var secs int
+		if secs, err = intArgStrict(params.Arguments, "seconds", 0); err == nil {
+			reason := strArg(params.Arguments, "reason")
+			if secs < 10 || secs > 600 || strings.TrimSpace(reason) == "" {
+				err = protocol.APIError{Code: protocol.ErrInvalidInput, Message: "seconds must be 10..600 and reason must be non-empty"}
+			} else if h.InputReq == nil {
+				// Never silently escalate to real host input without explicit approval UI.
+				err = protocol.APIError{Code: protocol.ErrInputLeaseDenied, Message: "interactive input lease approval is not available on this host"}
+			} else {
+				res, err = h.InputReq(ctx, secs, reason)
+			}
 		}
 	default:
 		return rpcResponse{JSONRPC: "2.0", ID: req.ID, Error: &rpcError{Code: -32602, Message: "unknown tool: " + params.Name}}
 	}
 
 	if err != nil {
-		msg := err.Error()
-		code := errorCodeOf(err)
-		if api, ok := err.(protocol.APIError); ok && api.Message != "" {
-			msg = api.Message
-		}
+		code, msg := errorDetails(err)
 		if ctx.Err() != nil && code == protocol.ErrInternal {
 			code = protocol.ErrCancelled
 			msg = "request cancelled"
@@ -577,20 +709,34 @@ func (s *server) execToolCall(ctx context.Context, req rpcRequest) rpcResponse {
 			Result: map[string]any{
 				"resultType":        "complete",
 				"isError":           true,
-				"structuredContent": env,
+				"structuredContent": json.RawMessage(payload),
 				"content":           []map[string]any{{"type": "text", "text": string(payload)}},
 			},
 		}
 	}
 	env := protocol.Success(params.Name, res)
-	payload, _ := json.Marshal(env)
+	payload, marshalErr := json.Marshal(env)
+	if marshalErr != nil {
+		failEnv := protocol.Failure(params.Name, protocol.ErrInternal, marshalErr.Error())
+		failPayload, _ := json.Marshal(failEnv)
+		return rpcResponse{
+			JSONRPC: "2.0",
+			ID:      req.ID,
+			Result: map[string]any{
+				"resultType":        "complete",
+				"isError":           true,
+				"structuredContent": json.RawMessage(failPayload),
+				"content":           []map[string]any{{"type": "text", "text": string(failPayload)}},
+			},
+		}
+	}
 	return rpcResponse{
 		JSONRPC: "2.0",
 		ID:      req.ID,
 		Result: map[string]any{
 			"resultType":        "complete",
 			"isError":           false,
-			"structuredContent": env,
+			"structuredContent": json.RawMessage(payload),
 			"content":           []map[string]any{{"type": "text", "text": string(payload)}},
 		},
 	}
@@ -605,6 +751,10 @@ func runAssertVisualChange(ctx context.Context, h Handler, args AssertChangeArgs
 	}
 	if h.Capture == nil {
 		return nil, unsupported("agentscreen_assert_visual_change")
+	}
+	before, err := PreparePNG(args.Before)
+	if err != nil {
+		return nil, err
 	}
 	afterPath := args.Output
 	cleanup := false
@@ -629,7 +779,7 @@ func runAssertVisualChange(ctx context.Context, h Handler, args AssertChangeArgs
 		if _, err := h.Capture(ctx, args.SessionID, afterPath); err != nil {
 			return nil, err
 		}
-		diff, err := ComparePNGs(args.Before, afterPath, args.MinChangedPercent)
+		diff, err := ComparePrepared(before, afterPath, args.MinChangedPercent)
 		if err != nil {
 			return nil, err
 		}
@@ -656,7 +806,7 @@ func cancelledResponse(id json.RawMessage) rpcResponse {
 		Result: map[string]any{
 			"resultType":        "complete",
 			"isError":           true,
-			"structuredContent": env,
+			"structuredContent": json.RawMessage(payload),
 			"content":           []map[string]any{{"type": "text", "text": string(payload)}},
 		},
 	}
@@ -755,10 +905,67 @@ func unsupported(name string) error {
 }
 
 func errorCodeOf(err error) protocol.ErrorCode {
-	if api, ok := err.(protocol.APIError); ok {
-		return api.Code
+	code, _ := errorDetails(err)
+	return code
+}
+
+func errorDetails(err error) (protocol.ErrorCode, string) {
+	var api protocol.APIError
+	if errors.As(err, &api) {
+		code := api.Code
+		if code == "" {
+			code = protocol.ErrInternal
+		}
+		msg := api.Message
+		if msg == "" {
+			msg = err.Error()
+		}
+		return code, msg
 	}
-	return protocol.ErrInternal
+	var df *displaycore.DisplayFailure
+	if errors.As(err, &df) && df != nil {
+		msg := df.Message
+		if msg == "" {
+			msg = err.Error()
+		}
+		return displayFailureCodeToProtocol(df.Code), msg
+	}
+	return protocol.ErrInternal, err.Error()
+}
+
+func displayFailureCodeToProtocol(code displaycore.FailureCode) protocol.ErrorCode {
+	switch code {
+	case displaycore.CodeInvalidInput:
+		return protocol.ErrInvalidInput
+	case displaycore.CodeNameInUse:
+		return protocol.ErrNameInUse
+	case displaycore.CodeBusy:
+		return protocol.ErrBusy
+	case displaycore.CodeCapacity:
+		return protocol.ErrCapacity
+	case displaycore.CodeNotFound:
+		return protocol.ErrNotFound
+	case displaycore.CodeOffline:
+		return protocol.ErrOffline
+	case displaycore.CodeUnavailable:
+		return protocol.ErrUnavailable
+	case displaycore.CodeRecordingPermission:
+		return protocol.ErrRecordingPermission
+	case displaycore.CodeAccessibilityPermission:
+		return protocol.ErrAccessibilityPermission
+	case displaycore.CodeWindowUnavailable:
+		return protocol.ErrWindowUnavailable
+	case displaycore.CodeCaptureFailed:
+		return protocol.ErrCaptureFailed
+	case displaycore.CodeTransport:
+		return protocol.ErrTransport
+	case displaycore.CodeTimeout:
+		return protocol.ErrTimeout
+	case displaycore.CodeCancelled:
+		return protocol.ErrCancelled
+	default:
+		return protocol.ErrInternal
+	}
 }
 
 func strArg(args map[string]any, key string) string {
@@ -780,25 +987,62 @@ func strSliceArg(args map[string]any, key string) []string {
 	return out
 }
 
-func intArg(args map[string]any, key string, fallback int) int {
-	switch v := args[key].(type) {
+func intArgStrict(args map[string]any, key string, fallback int) (int, error) {
+	if args == nil {
+		return fallback, nil
+	}
+	raw, exists := args[key]
+	if !exists {
+		return fallback, nil
+	}
+	switch v := raw.(type) {
 	case float64:
-		return int(v)
+		const maxSafeInt = 1 << 53
+		if math.IsNaN(v) || math.IsInf(v, 0) || math.Trunc(v) != v || v < -maxSafeInt || v > maxSafeInt {
+			return 0, protocol.APIError{Code: protocol.ErrInvalidInput, Message: fmt.Sprintf("%s must be an integer", key)}
+		}
+		return int(v), nil
 	case int:
-		return v
+		return v, nil
+	case int64:
+		return int(v), nil
+	case json.Number:
+		i, err := v.Int64()
+		if err != nil {
+			return 0, protocol.APIError{Code: protocol.ErrInvalidInput, Message: fmt.Sprintf("%s must be an integer", key)}
+		}
+		return int(i), nil
 	default:
-		return fallback
+		return 0, protocol.APIError{Code: protocol.ErrInvalidInput, Message: fmt.Sprintf("%s must be an integer", key)}
 	}
 }
 
-func floatArg(args map[string]any, key string, fallback float64) float64 {
-	switch v := args[key].(type) {
+func floatArgStrict(args map[string]any, key string, fallback float64) (float64, error) {
+	if args == nil {
+		return fallback, nil
+	}
+	raw, exists := args[key]
+	if !exists {
+		return fallback, nil
+	}
+	switch v := raw.(type) {
 	case float64:
-		return v
+		if math.IsNaN(v) || math.IsInf(v, 0) {
+			return 0, protocol.APIError{Code: protocol.ErrInvalidInput, Message: fmt.Sprintf("%s must be a finite number", key)}
+		}
+		return v, nil
 	case int:
-		return float64(v)
+		return float64(v), nil
+	case int64:
+		return float64(v), nil
+	case json.Number:
+		f, err := v.Float64()
+		if err != nil || math.IsNaN(f) || math.IsInf(f, 0) {
+			return 0, protocol.APIError{Code: protocol.ErrInvalidInput, Message: fmt.Sprintf("%s must be a finite number", key)}
+		}
+		return f, nil
 	default:
-		return fallback
+		return 0, protocol.APIError{Code: protocol.ErrInvalidInput, Message: fmt.Sprintf("%s must be a number", key)}
 	}
 }
 

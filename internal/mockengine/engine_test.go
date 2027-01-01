@@ -39,6 +39,9 @@ func TestMockEngineLifecycleAndWindowRendering(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if !before.NonUniformPixels {
+		t.Fatal("expected NonUniformPixels=true from mockengine CapturePNGWithMetadata")
+	}
 	img, err := png.Decode(bytes.NewReader(before.Data))
 	if err != nil || img.Bounds().Dx() != 1280 || img.Bounds().Dy() != 720 {
 		t.Fatalf("invalid PNG screenshot: err=%v bounds=%v", err, img.Bounds())
@@ -87,6 +90,26 @@ func TestMockFaultInjectionAndPermissions(t *testing.T) {
 	engine := NewMockDisplayEngine(cfg)
 	if _, err := engine.MakeBackend().Connect(context.Background(), "x", displaycore.PixelSize{Width: 1280, Height: 720}, false); err == nil {
 		t.Fatal("expected injected create fault")
+	}
+}
+
+func TestSyntheticDirtyRectsAndNextFrameInto(t *testing.T) {
+	gen := NewSyntheticFrameGenerator(320, 180, "Dirty")
+	f1 := gen.NextFrame()
+	if f1.DirtyRects != nil {
+		t.Fatalf("expected nil DirtyRects on initial full frame, got %+v", f1.DirtyRects)
+	}
+	f2 := gen.NextFrame()
+	if len(f2.DirtyRects) == 0 {
+		t.Fatal("expected non-empty DirtyRects on subsequent animation tick")
+	}
+	dst := make([]byte, 320*180*4)
+	f3 := gen.NextFrameInto(dst)
+	if len(f3.Pix) != len(dst) || &f3.Pix[0] != &dst[0] {
+		t.Fatal("expected NextFrameInto to reuse caller dst slice")
+	}
+	if bytes.Equal(f2.Pix, f3.Pix) {
+		t.Fatal("expected animation frame to advance pixels")
 	}
 }
 

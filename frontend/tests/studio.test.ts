@@ -26,12 +26,20 @@ import {
   validatePixelSize,
   windowFitsInRect,
   windowIsOnDisplay,
+  windowKey,
 } from "../src/lib/format.ts";
 import {
   STUDIO_SHORTCUTS,
   resolveStudioShortcut,
 } from "../src/lib/shortcuts.ts";
 import { MockBridge } from "../src/lib/mockBridge.ts";
+import {
+  ASPF_FLAG_KEYFRAME,
+  ASPF_VERSION,
+  encodeAspfFrame,
+  parseAspfFrame,
+} from "../src/lib/aspf.ts";
+import { createFrameBus } from "../src/lib/frameBus.ts";
 
 test("i18n: EN and zh-Hans have 100% key and placeholder parity (164+ keys)", () => {
   const enKeys = Object.keys(EN_MESSAGES).sort();
@@ -265,5 +273,150 @@ test("MockBridge: create, renew, pause, move window, cap at 6, and close", async
   // Close one
   const afterClose = await mock.closeDisplay(d1.id);
   assert.equal(afterClose.sessions.length, MAXIMUM_DISPLAYS - 1);
+  mock.dispose();
+});
+
+test("ASPF v1 parser: keyframe, delta, zero-copy view, and bounds validation", () => {
+  // Keyframe with 1 tile (2x2 RGBA = 16 bytes)
+  const kfPixels = new Uint8Array([
+    10, 20, 30, 255, 40, 50, 60, 255,
+    70, 80, 90, 255, 100, 110, 120, 255,
+  ]);
+  const kfBuf = encodeAspfFrame(4, 4, 42, true, [
+    { x: 0, y: 0, w: 2, h: 2, data: kfPixels },
+  ]);
+  const kf = parseAspfFrame(kfBuf);
+  assert.equal(kf.version, ASPF_VERSION);
+  assert.equal(kf.flags, ASPF_FLAG_KEYFRAME);
+  assert.equal(kf.isKeyframe, true);
+  assert.equal(kf.width, 4);
+  assert.equal(kf.height, 4);
+  assert.equal(kf.seq32, 42);
+  assert.equal(kf.tileCount, 1);
+  assert.equal(kf.tiles[0].data.byteLength, 16);
+  // Zero-copy guarantee: tile view shares the exact underlying ArrayBuffer
+  assert.equal(kf.tiles[0].data.buffer, kfBuf);
+  assert.deepEqual(Array.from(kf.tiles[0].data.slice(0, 4)), [10, 20, 30, 255]);
+
+  // Delta with 2 non-overlapping tiles
+  const t1 = new Uint8Array(2 * 1 * 4).fill(0xaa);
+  const t2 = new Uint8Array(1 * 2 * 4).fill(0xbb);
+  const deltaBuf = encodeAspfFrame(8, 6, 43, false, [
+    { x: 2, y: 1, w: 2, h: 1, data: t1 },
+    { x: 7, y: 4, w: 1, h: 2, data: t2 },
+  ]);
+  const delta = parseAspfFrame(deltaBuf);
+  assert.equal(delta.isKeyframe, false);
+  assert.equal(delta.tileCount, 2);
+  assert.equal(delta.tiles[0].x, 2);
+  assert.equal(delta.tiles[0].data[0], 0xaa);
+  assert.equal(delta.tiles[1].y, 4);
+  assert.equal(delta.tiles[1].data[0], 0xbb);
+
+  // Bounds / corruption rejections
+  assert.throws(() => parseAspfFrame(new ArrayBuffer(8)), /too short/);
+
+  const badMagic = kfBuf.slice(0);
+  new Uint8Array(badMagic)[0] = 0x58; // 'X'
+  assert.throws(() => parseAspfFrame(badMagic), /invalid magic/);
+
+  const badVer = kfBuf.slice(0);
+  new Uint8Array(badVer)[4] = 99;
+  assert.throws(() => parseAspfFrame(badVer), /Unsupported ASPF version/);
+
+  const truncated = kfBuf.slice(0, kfBuf.byteLength - 1);
+  assert.throws(() => parseAspfFrame(truncated), /truncated/);
+
+  const trailing = new ArrayBuffer(kfBuf.byteLength + 2);
+  new Uint8Array(trailing).set(new Uint8Array(kfBuf));
+  assert.throws(() => parseAspfFrame(trailing), /trailing bytes/);
+
+  const outOfBounds = encodeAspfFrame(4, 4, 1, false, [
+    { x: 3, y: 0, w: 2, h: 1, data: new Uint8Array(8) },
+  ]);
+  assert.throws(() => parseAspfFrame(outOfBounds), /exceeds frame bounds/);
+
+  const emptyTile = encodeAspfFrame(4, 4, 1, false, [
+    { x: 0, y: 0, w: 0, h: 1, data: new Uint8Array(0) },
+  ]);
+  assert.throws(() => parseAspfFrame(emptyTile), /empty dimensions/);
+});
+
+test("frameBus: non-reactive emit, subscribe, unsubscribe, seed, and clear", () => {
+  const bus = createFrameBus();
+  const seenA: number[] = [];
+  const seenB: number[] = [];
+
+  const unsubA = bus.subscribe("s1", (seq) => seenA.push(seq));
+  const unsubB = bus.subscribe("s2", (seq) => seenB.push(seq));
+
+  assert.equal(bus.latest("s1"), 0);
+  bus.emit("s1", 5);
+  bus.emit("s1", 6);
+  bus.emit("s2", 10);
+  assert.equal(bus.latest("s1"), 6);
+  assert.deepEqual(seenA, [5, 6]);
+  assert.deepEqual(seenB, [10]);
+
+  // Seed ignores older seqs and emits newer ones
+  bus.seed({ s1: 3, s2: 12 });
+  assert.deepEqual(seenA, [5, 6]);
+  assert.deepEqual(seenB, [10, 12]);
+
+  // Unsubscribe is idempotent and stops delivery
+  unsubA();
+  unsubA();
+  bus.emit("s1", 7);
+  assert.deepEqual(seenA, [5, 6]);
+  assert.equal(bus.latest("s1"), 7);
+
+  bus.clear("s1");
+  assert.equal(bus.latest("s1"), 0);
+  unsubB();
+  bus.clear();
+});
+
+test("format: windowKey distinguishes identical window IDs across different PIDs", () => {
+  const k1 = windowKey({ pid: 1001, id: 42 });
+  const k2 = windowKey({ pid: 1002, id: 42 });
+  assert.equal(k1, "1001-42");
+  assert.equal(k2, "1002-42");
+  assert.notEqual(k1, k2);
+});
+
+test("MockBridge: persist=true creates unlimited display; default gets 1800s; wrong pid rejected", async () => {
+  const mock = new MockBridge({ autoTick: false });
+
+  const unlimited = await mock.createDisplay({
+    name: "Persistent",
+    width: 1920,
+    height: 1080,
+    persist: true,
+    hiDPI: false,
+  });
+  assert.equal(unlimited.expiresAt, null);
+
+  const defaultLease = await mock.createDisplay({
+    name: "DefaultTTL",
+    width: 1280,
+    height: 720,
+    hiDPI: false,
+  });
+  assert.ok(defaultLease.expiresAt !== null, "Expected default 1800s lease when persist is omitted");
+
+  await assert.rejects(() =>
+    mock.createDisplay({
+      name: "BadTTL",
+      width: 1280,
+      height: 720,
+      ttlSeconds: 0,
+      hiDPI: false,
+    })
+  );
+
+  const windows = await mock.listMovableWindows(unlimited.id);
+  await assert.rejects(() =>
+    mock.moveWindow(windows[0].id, windows[0].pid + 999, unlimited.id)
+  );
   mock.dispose();
 });

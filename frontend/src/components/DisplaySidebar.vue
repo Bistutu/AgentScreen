@@ -1,10 +1,12 @@
 <script setup lang="ts">
+import { computed } from "vue";
 import type { DisplaySession } from "../types/studio.ts";
 import type { StudioBridge } from "../lib/bridgeTypes.ts";
 import {
   MAXIMUM_DISPLAYS,
   formatResolution,
   remainingLeaseLabel,
+  type LeaseCountdown,
 } from "../lib/format.ts";
 import DisplayCanvas from "./DisplayCanvas.vue";
 import StudioIcon from "./StudioIcon.vue";
@@ -13,7 +15,6 @@ const props = defineProps<{
   sessions: DisplaySession[];
   selectedId: string | null;
   bridge: StudioBridge;
-  frameSeqs: Record<string, number>;
   pausedIds: Set<string>;
   popoutIds: Set<string>;
   screenRecordingGranted: boolean;
@@ -34,10 +35,15 @@ function statusColor(session: DisplaySession): string {
   return session.id === props.selectedId ? "var(--accent-ink)" : "var(--status-live)";
 }
 
-function leaseInfo(session: DisplaySession) {
-  if (!session.expiresAt) return null;
-  return remainingLeaseLabel(session.expiresAt, props.nowMs);
-}
+const leaseInfoMap = computed<Record<string, LeaseCountdown | null>>(() => {
+  const out: Record<string, LeaseCountdown | null> = {};
+  for (const session of props.sessions) {
+    out[session.id] = session.expiresAt
+      ? remainingLeaseLabel(session.expiresAt, props.nowMs)
+      : null;
+  }
+  return out;
+});
 </script>
 
 <template>
@@ -71,11 +77,11 @@ function leaseInfo(session: DisplaySession) {
           <DisplayCanvas
             :session="session"
             :bridge="bridge"
-            :frame-seq="frameSeqs[session.id] ?? 1"
             :paused="pausedIds.has(session.id)"
             :shows-cursor="false"
             :screen-recording-granted="screenRecordingGranted"
             :compact="true"
+            :mirror-selected="session.id === selectedId"
             :t="t"
           />
 
@@ -115,11 +121,11 @@ function leaseInfo(session: DisplaySession) {
               {{ formatResolution(session.size) }}
             </span>
             <span
-              v-if="leaseInfo(session)"
+              v-if="leaseInfoMap[session.id]"
               class="font-mono-metric text-[10.5px]"
-              :style="{ color: leaseInfo(session)!.isWarning ? 'var(--status-warning)' : 'var(--ink-secondary)' }"
+              :style="{ color: leaseInfoMap[session.id]!.isWarning ? 'var(--status-warning)' : 'var(--ink-secondary)' }"
             >
-              {{ leaseInfo(session)!.isExpiring ? t("Expiring…") : leaseInfo(session)!.text }}
+              {{ leaseInfoMap[session.id]!.isExpiring ? t("Expiring…") : leaseInfoMap[session.id]!.text }}
             </span>
             <span
               v-else-if="!session.online"

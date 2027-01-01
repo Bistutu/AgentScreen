@@ -49,6 +49,102 @@ func TestAppKitVisibleToCG(t *testing.T) {
 			t.Fatalf("got %+v, want %+v", got, want)
 		}
 	})
+
+	t.Run("rounds_fractional_dimensions", func(t *testing.T) {
+		cg := Rect{X: 0, Y: 0, Width: 1440, Height: 900}
+		got := appKitVisibleToCG(cg, 0, 900, 0.6, 874.4, 1439.6, 815.7)
+		want := Rect{X: 1, Y: 26, Width: 1440, Height: 816}
+		if got != want {
+			t.Fatalf("got %+v, want %+v", got, want)
+		}
+	})
+}
+
+func TestResolveMovableWindowID(t *testing.T) {
+	ax := axWindowCandidate{index: 2, title: "Editor"}
+	matched := windowMatchPair{
+		cg: cgWindowCandidate{ordinal: 7, windowNumber: 9001, hasNumber: true},
+		ax: &ax,
+	}
+	if got := resolveMovableWindowID(matched); got != 2 {
+		t.Fatalf("matched resolveMovableWindowID = %d, want 2", got)
+	}
+	unmatched := windowMatchPair{
+		cg: cgWindowCandidate{ordinal: 0, windowNumber: 42, hasNumber: true},
+		ax: nil,
+	}
+	if got := resolveMovableWindowID(unmatched); got != -1 {
+		t.Fatalf("unmatched resolveMovableWindowID = %d, want -1 (must not leak CG windowNumber)", got)
+	}
+}
+
+func TestSWAR64BGRAToRGBAAndProbeParity(t *testing.T) {
+	for _, dims := range [][2]int{{0, 0}, {1, 1}, {3, 1}, {7, 5}, {9, 3}, {33, 19}} {
+		w, h := dims[0], dims[1]
+		if w == 0 || h == 0 {
+			out, nu := bgraToRGBAAndProbe(nil, nil, w, h, 0, false)
+			if len(out) != 0 || nu {
+				t.Fatalf("0x0 bgraToRGBAAndProbe = (%d,%v)", len(out), nu)
+			}
+			continue
+		}
+		bpr := w*4 + 12 // padded stride
+		src := make([]byte, bpr*h)
+		for y := 0; y < h; y++ {
+			for x := 0; x < w; x++ {
+				o := y*bpr + x*4
+				src[o], src[o+1], src[o+2], src[o+3] = 10, 20, 30, 128
+			}
+		}
+		out, nu := bgraToRGBAAndProbe(nil, src, w, h, bpr, false)
+		if nu {
+			t.Fatalf("%dx%d uniform reported non-uniform", w, h)
+		}
+		for i := 0; i < w*h*4; i += 4 {
+			if out[i] != 30 || out[i+1] != 20 || out[i+2] != 10 || out[i+3] != 128 {
+				t.Fatalf("%dx%d pixel %d = %v", w, h, i/4, out[i:i+4])
+			}
+		}
+
+		// Flip alpha only on last pixel: forceOpaque=false detects it, forceOpaque=true ignores it and writes 0xff.
+		last := (h-1)*bpr + (w-1)*4
+		if w*h > 1 {
+			src[last+3] = 200
+			if _, nu := bgraToRGBAAndProbe(nil, src, w, h, bpr, false); !nu {
+				t.Fatalf("%dx%d alpha-only tail diff missed (forceOpaque=false)", w, h)
+			}
+			opaqueOut, nu := bgraToRGBAAndProbe(nil, src, w, h, bpr, true)
+			if nu {
+				t.Fatalf("%dx%d alpha-only diff should be ignored (forceOpaque=true)", w, h)
+			}
+			if opaqueOut[w*h*4-1] != 0xff {
+				t.Fatalf("%dx%d forceOpaque alpha = %d, want 255", w, h, opaqueOut[w*h*4-1])
+			}
+
+			// Flip RGB on last pixel.
+			src[last+2] = 99
+			out2, nu := bgraToRGBAAndProbe(nil, src, w, h, bpr, true)
+			if !nu || !nonUniformPixels(out2) {
+				t.Fatalf("%dx%d RGB tail diff missed", w, h)
+			}
+			if out2[w*h*4-4] != 99 || out2[w*h*4-1] != 0xff {
+				t.Fatalf("%dx%d RGB tail pixel wrong: %v", w, h, out2[w*h*4-4:])
+			}
+		}
+
+		// copyRGBAAndProbe in-place forceOpaque parity.
+		inPlace := make([]byte, w*h*4)
+		for i := 0; i < len(inPlace); i += 4 {
+			inPlace[i], inPlace[i+1], inPlace[i+2], inPlace[i+3] = 11, 22, 33, 0
+		}
+		if w*h > 1 {
+			inPlace[len(inPlace)-4] = 44
+		}
+		gotIP, nuIP := copyRGBAAndProbe(inPlace, inPlace, w, h, w*4, true)
+		if gotIP[3] != 0xff || (w*h > 1 && !nuIP) || (w*h == 1 && nuIP) {
+			t.Fatalf("%dx%d in-place copyRGBAAndProbe failed: alpha=%d nu=%v", w, h, gotIP[3], nuIP)
+		}
+	}
 }
 
 func TestMatchCGAndAXWindowsThreePass(t *testing.T) {

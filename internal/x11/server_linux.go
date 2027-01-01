@@ -339,6 +339,7 @@ func waitSimple(process *exec.Cmd) <-chan error {
 func waitNoWait(pid int) <-chan struct{} {
 	done := make(chan struct{}, 1)
 	go func() {
+		defer close(done)
 		var siginfo [16]uint64
 		for {
 			_, _, errno := syscall.Syscall6(
@@ -350,13 +351,38 @@ func waitNoWait(pid int) <-chan struct{} {
 				0,
 				0,
 			)
-			if errno != syscall.EINTR {
-				break
+			if errno == syscall.EINTR {
+				continue
 			}
+			if errno == 0 || errno == syscall.ECHILD {
+				return
+			}
+			// Non-EINTR errors (e.g. ENOSYS/EPERM/EACCES under seccomp) must not prematurely
+			// kill the running command; fall back to non-reaping /proc/<pid>/stat polling.
+			waitForExitProcStat(pid)
+			return
 		}
-		close(done)
 	}()
 	return done
+}
+
+func waitForExitProcStat(pid int) {
+	statPath := fmt.Sprintf("/proc/%d/stat", pid)
+	ticker := time.NewTicker(20 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		raw, err := os.ReadFile(statPath)
+		if err != nil {
+			return
+		}
+		if idx := strings.LastIndexByte(string(raw), ')'); idx >= 0 && idx+2 < len(raw) {
+			state := raw[idx+2]
+			if state == 'Z' || state == 'X' || state == 'x' {
+				return
+			}
+		}
+		<-ticker.C
+	}
 }
 
 func terminateGroup(pid int, exited <-chan struct{}, reap func() error) {

@@ -5,6 +5,7 @@ package macos
 import (
 	"context"
 	"fmt"
+	"math"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -396,7 +397,7 @@ func placeDisplayBeside(displayID uint32, neighbor cgRect) error {
 	if status := cgBeginDisplayConfiguration(&cfg); status != kCGErrorSuccess || cfg == 0 {
 		return displaycore.NewFailure(displaycore.CodeUnavailable, "Could not start the virtual display arrangement.")
 	}
-	if status := cgConfigureDisplayOrigin(cfg, displayID, int32(neighbor.maxX()), int32(neighbor.minY())); status != kCGErrorSuccess {
+	if status := cgConfigureDisplayOrigin(cfg, displayID, int32(math.Round(neighbor.maxX())), int32(math.Round(neighbor.minY()))); status != kCGErrorSuccess {
 		_ = cgCancelDisplayConfiguration(cfg)
 		return displaycore.NewFailure(displaycore.CodeUnavailable, fmt.Sprintf("Could not place the virtual display (%d).", status))
 	}
@@ -528,10 +529,10 @@ func (c *MacDisplayConnection) refreshGeometryCache() {
 
 	cgB := cgDisplayBounds(c.displayID)
 	rect := Rect{
-		X:      int(cgB.Origin.X),
-		Y:      int(cgB.Origin.Y),
-		Width:  int(cgB.Size.Width),
-		Height: int(cgB.Size.Height),
+		X:      int(math.Round(cgB.Origin.X)),
+		Y:      int(math.Round(cgB.Origin.Y)),
+		Width:  int(math.Round(cgB.Size.Width)),
+		Height: int(math.Round(cgB.Size.Height)),
 	}
 	visible := rect
 
@@ -540,12 +541,12 @@ func (c *MacDisplayConnection) refreshGeometryCache() {
 		if screens == 0 {
 			return
 		}
-		key := nsString("NSScreenNumber")
+		key := cfKeyNSScreenNumber
 		count := sendInt(screens, "count")
 		for i := int64(0); i < count; i++ {
 			scr := send(screens, "objectAtIndex:", uintptr(i))
 			desc := send(scr, "deviceDescription")
-			num := send(desc, "objectForKey:", uintptr(key))
+			num := send(desc, "objectForKey:", key)
 			if num == 0 {
 				continue
 			}

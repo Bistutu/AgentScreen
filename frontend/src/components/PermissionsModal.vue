@@ -12,17 +12,17 @@ const props = defineProps<{
   hasDaemonAccessibilityMismatch: boolean;
   appearance: Appearance;
   language: Language;
+  onRefresh: () => Promise<void>;
+  onRestartService: () => Promise<void>;
   t: (key: string, params?: Record<string, string | number> | readonly (string | number)[]) => string;
 }>();
 
 const emit = defineEmits<{
   (e: "close"): void;
-  (e: "refresh"): Promise<void> | void;
   (e: "set-appearance", next: Appearance): void;
   (e: "set-language", next: Language): void;
   (e: "request-permission", kind: "screen_recording" | "accessibility"): void;
   (e: "open-settings", kind: "screen_recording" | "accessibility"): void;
-  (e: "restart-service"): Promise<void> | void;
 }>();
 
 const refreshing = ref(false);
@@ -101,21 +101,25 @@ function badgeInfo(status: PermissionStatus, isRequired: boolean): {
 const recBadge = computed(() => badgeInfo(recordingStatus.value, true));
 const axBadge = computed(() => badgeInfo(accessibilityStatus.value, false));
 
-async function onRefresh(): Promise<void> {
+async function handleRefreshClick(): Promise<void> {
+  if (refreshing.value || restarting.value) return;
   refreshing.value = true;
   localError.value = null;
   try {
-    await emit("refresh");
+    await props.onRefresh();
+  } catch (err) {
+    localError.value = err instanceof Error ? err.message : String(err);
   } finally {
     refreshing.value = false;
   }
 }
 
-async function onRestart(): Promise<void> {
+async function handleRestartClick(): Promise<void> {
+  if (restarting.value) return;
   restarting.value = true;
   localError.value = null;
   try {
-    await emit("restart-service");
+    await props.onRestartService();
   } catch (err) {
     localError.value = err instanceof Error ? err.message : String(err);
   } finally {
@@ -176,7 +180,7 @@ async function onRestart(): Promise<void> {
             type="button"
             class="btn-primary btn-compact"
             :disabled="restarting"
-            @click="onRestart"
+            @click="handleRestartClick"
           >
             {{ t("Restart service") }}
           </button>
@@ -233,7 +237,7 @@ async function onRestart(): Promise<void> {
             type="button"
             class="btn-primary btn-compact"
             :disabled="restarting"
-            @click="onRestart"
+            @click="handleRestartClick"
           >
             {{ t("Restart service") }}
           </button>
@@ -371,7 +375,7 @@ async function onRestart(): Promise<void> {
           class="btn-secondary btn-compact"
           :disabled="refreshing || restarting"
           data-testid="permissions-refresh-btn"
-          @click="onRefresh"
+          @click="handleRefreshClick"
         >
           <StudioIcon name="refresh" :size="11" :class="refreshing ? 'studio-spinner' : ''" />
           <span>{{ t("Refresh") }}</span>

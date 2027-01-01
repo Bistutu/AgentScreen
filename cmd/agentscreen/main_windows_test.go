@@ -1,9 +1,12 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
+	"math"
 	"os"
+	"strconv"
 	"testing"
 
 	"github.com/Bistutu/AgentScreen/internal/winmonitor"
@@ -16,8 +19,14 @@ func TestWindowsCLIBasicFlagsAndValidation(t *testing.T) {
 	if code := run([]string{"--version"}); code != 0 {
 		t.Fatalf("--version exited %d, want 0", code)
 	}
-	if code := run([]string{"unknown"}); code != 1 {
-		t.Fatalf("unknown command exited %d, want 1", code)
+	if code := run([]string{"unknown"}); code != 2 {
+		t.Fatalf("unknown command exited %d, want 2", code)
+	}
+	if code := run([]string{"mcp", "install", "--all", "--client", "cursor"}); code != 2 {
+		t.Fatalf("conflicting --all --client exited %d, want 2", code)
+	}
+	if code := run([]string{"mcp", "install", "--client", "cursor", "extra"}); code != 2 {
+		t.Fatalf("trailing positional arg exited %d, want 2", code)
 	}
 }
 
@@ -67,11 +76,11 @@ func TestWindowsScreenshotIncompleteRequestJSON(t *testing.T) {
 	}
 	orig := os.Stdout
 	os.Stdout = w
-	code := run([]string{"screenshot", "--display", "missing"})
+	code := run([]string{"screenshot", "--json", "--display", "missing"})
 	_ = w.Close()
 	os.Stdout = orig
-	if code != 1 {
-		t.Fatalf("incomplete screenshot exited %d, want 1", code)
+	if code != 2 {
+		t.Fatalf("incomplete screenshot exited %d, want 2", code)
 	}
 	var payload struct {
 		OK    bool   `json:"ok"`
@@ -83,5 +92,21 @@ func TestWindowsScreenshotIncompleteRequestJSON(t *testing.T) {
 	_ = r.Close()
 	if payload.OK || payload.Error == "" {
 		t.Fatalf("unexpected error payload: %+v", payload)
+	}
+}
+
+func TestWindowsMCPMoveValidation(t *testing.T) {
+	h := windowsMCPHandler()
+	if _, err := h.Move(context.Background(), `\\.\DISPLAY2`, 0, ""); err == nil {
+		t.Fatal("expected error for pid=0")
+	}
+	if strconv.IntSize == 64 {
+		over := int64(math.MaxUint32) + 1
+		if _, err := h.Move(context.Background(), `\\.\DISPLAY2`, int(over), ""); err == nil {
+			t.Fatal("expected error for pid > MaxUint32")
+		}
+	}
+	if _, err := h.Move(context.Background(), `\\.\DISPLAY2`, 1234, "My Window"); err == nil {
+		t.Fatal("expected error for unsupported title filtering")
 	}
 }

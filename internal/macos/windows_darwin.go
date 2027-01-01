@@ -131,26 +131,56 @@ func ListMovableWindows(excludingPID int32) []displaycore.MovableWindow {
 	canInspectAX := axIsProcessTrusted()
 	axDeadline := time.Now().Add(450 * time.Millisecond)
 
+	axByPID := make(map[int32][]axWindowCandidate, len(entriesByPID))
+	if canInspectAX && len(entriesByPID) > 0 {
+		pids := make([]int32, 0, len(entriesByPID))
+		for pid := range entriesByPID {
+			pids = append(pids, pid)
+		}
+		workers := 4
+		if len(pids) < workers {
+			workers = len(pids)
+		}
+		pidCh := make(chan int32, len(pids))
+		for _, pid := range pids {
+			pidCh <- pid
+		}
+		close(pidCh)
+		var (
+			wg   sync.WaitGroup
+			axMu sync.Mutex
+		)
+		wg.Add(workers)
+		for w := 0; w < workers; w++ {
+			go func() {
+				defer wg.Done()
+				for pid := range pidCh {
+					if !time.Now().Before(axDeadline) {
+						return
+					}
+					cands := queryAXWindowCandidates(pid)
+					if len(cands) > 0 {
+						axMu.Lock()
+						axByPID[pid] = cands
+						axMu.Unlock()
+					}
+				}
+			}()
+		}
+		wg.Wait()
+	}
+
 	var results []displaycore.MovableWindow
 	var sortKeys []windowSortEntry
 	for pid, cands := range entriesByPID {
 		app := regularApps[pid]
-		var axCands []axWindowCandidate
-		if canInspectAX && time.Now().Before(axDeadline) {
-			axCands = queryAXWindowCandidates(pid)
-		}
-		pairs := matchCGAndAXWindows(cgsCopy(cands), axCands)
+		pairs := matchCGAndAXWindows(cgsCopy(cands), axByPID[pid])
 		for _, pair := range pairs {
 			title := pair.cg.title
-			idNum := pair.cg.ordinal
-			if pair.ax != nil {
-				if pair.ax.title != "" {
-					title = pair.ax.title
-				}
-				idNum = pair.ax.index
-			} else if pair.cg.hasNumber {
-				idNum = pair.cg.windowNumber
+			if pair.ax != nil && pair.ax.title != "" {
+				title = pair.ax.title
 			}
+			idNum := resolveMovableWindowID(pair)
 			frame := displaycore.DisplayRect{
 				X:      pair.cg.bounds.X,
 				Y:      pair.cg.bounds.Y,
@@ -216,34 +246,20 @@ func queryAXWindowCandidates(pid int32) []axWindowCandidate {
 	defer cfRelease(app)
 	_ = axUIElementSetMessagingTimeout(app, 0.15)
 
-	kWindows := cfString("AXWindows")
-	defer cfRelease(kWindows)
 	var val uintptr
-	if axUIElementCopyAttributeValue(app, kWindows, &val) != kAXErrorSuccess || val == 0 {
+	if axUIElementCopyAttributeValue(app, axAttrWindows, &val) != kAXErrorSuccess || val == 0 {
 		return nil
 	}
 	defer cfRelease(val)
 
+	arrTypeID := cfArrayGetTypeID()
+	if cfGetTypeID(val) != arrTypeID {
+		return nil
+	}
 	n := cfArrayGetCount(val)
-	if n <= 0 {
+	if n <= 0 || axCandAttrsArray == 0 {
 		return nil
 	}
-
-	kMin := cfString("AXMinimized")
-	kTitle := cfString("AXTitle")
-	kPos := cfString("AXPosition")
-	kSize := cfString("AXSize")
-	defer cfRelease(kMin)
-	defer cfRelease(kTitle)
-	defer cfRelease(kPos)
-	defer cfRelease(kSize)
-
-	attrs := [4]uintptr{kMin, kTitle, kPos, kSize}
-	attrArr := cfArrayCreate(0, &attrs[0], 4, cfTypeArrayCallBacksAddr)
-	if attrArr == 0 {
-		return nil
-	}
-	defer cfRelease(attrArr)
 
 	axValTypeID := axValueGetTypeID()
 	boolTypeID := cfBooleanGetTypeID()
@@ -256,10 +272,10 @@ func queryAXWindowCandidates(pid int32) []axWindowCandidate {
 			continue
 		}
 		var vals uintptr
-		if axUIElementCopyMultipleAttrValues(elem, attrArr, 0, &vals) != kAXErrorSuccess || vals == 0 {
+		if axUIElementCopyMultipleAttrValues(elem, axCandAttrsArray, 0, &vals) != kAXErrorSuccess || vals == 0 {
 			continue
 		}
-		if cfArrayGetCount(vals) == 4 {
+		if cfGetTypeID(vals) == arrTypeID && cfArrayGetCount(vals) == 4 {
 			minRef := cfArrayGetValueAtIndex(vals, 0)
 			if minRef != 0 {
 				tid := cfGetTypeID(minRef)
@@ -326,6 +342,26 @@ func NewWindowManager() displaycore.WindowManaging {
 	}
 }
 
+// Close releases all cached AXUIElementRef handles outside cacheMu.
+func (m *MacWindowManager) Close() {
+	m.cacheMu.Lock()
+	if len(m.appCache) == 0 {
+		m.cacheMu.Unlock()
+		return
+	}
+	toRelease := make([]uintptr, 0, len(m.appCache))
+	for k, v := range m.appCache {
+		if v.elem != 0 {
+			toRelease = append(toRelease, v.elem)
+		}
+		delete(m.appCache, k)
+	}
+	m.cacheMu.Unlock()
+	for _, elem := range toRelease {
+		cfRelease(elem)
+	}
+}
+
 // ListWindows implements displaycore.WindowManaging.
 func (m *MacWindowManager) ListWindows(_ context.Context, pid int32) ([]displaycore.WindowInfo, error) {
 	loadFrameworks()
@@ -351,10 +387,10 @@ func (m *MacWindowManager) ListWindows(_ context.Context, pid int32) ([]displayc
 				PID:   pid,
 				Title: attrs.title,
 				Frame: displaycore.DisplayRect{
-					X:      int(attrs.pos.X),
-					Y:      int(attrs.pos.Y),
-					Width:  int(attrs.size.Width),
-					Height: int(attrs.size.Height),
+					X:      int(math.Round(attrs.pos.X)),
+					Y:      int(math.Round(attrs.pos.Y)),
+					Width:  int(math.Round(attrs.size.Width)),
+					Height: int(math.Round(attrs.size.Height)),
 				},
 				Minimized: attrs.minimized,
 			})
@@ -417,7 +453,7 @@ func (m *MacWindowManager) Move(_ context.Context, pid int32, index *int, title 
 			}
 		}
 
-		app, err := m.validatedAXApp(pid)
+		app, err := m.getOrCreateAXApp(pid)
 		if err != nil {
 			return err
 		}
@@ -466,7 +502,6 @@ func (m *MacWindowManager) Move(_ context.Context, pid int32, index *int, title 
 			)
 		}
 
-		_ = axUIElementSetMessagingTimeout(app, 1.0)
 		if !selectedAttrs.hasPos || !selectedAttrs.hasSize || selectedAttrs.size.Width <= 0 || selectedAttrs.size.Height <= 0 {
 			return displaycore.NewFailure(displaycore.CodeWindowUnavailable, "The selected window is minimized or does not expose its frame.")
 		}
@@ -475,10 +510,8 @@ func (m *MacWindowManager) Move(_ context.Context, pid int32, index *int, title 
 		prevSize := selectedAttrs.size
 		targetSize := prevSize
 		needsResize := targetSize.Width > float64(destRect.Width) || targetSize.Height > float64(destRect.Height)
-		kPos := cfString("AXPosition")
-		kSize := cfString("AXSize")
-		defer cfRelease(kPos)
-		defer cfRelease(kSize)
+		kPos := axAttrPosition
+		kSize := axAttrSize
 
 		if needsResize {
 			if !fitIfNeeded {
@@ -586,48 +619,67 @@ func (m *MacWindowManager) validatedAXApp(pid int32) (uintptr, error) {
 			false,
 		)
 	}
+	return m.getOrCreateAXApp(pid)
+}
 
+func (m *MacWindowManager) getOrCreateAXApp(pid int32) (uintptr, error) {
 	now := time.Now()
+	var expired []uintptr
 	m.cacheMu.Lock()
-	if entry, ok := m.appCache[pid]; ok && entry.expiresAt.After(now) {
+	for k, v := range m.appCache {
+		if !v.expiresAt.After(now) {
+			expired = append(expired, v.elem)
+			delete(m.appCache, k)
+		}
+	}
+	if entry, ok := m.appCache[pid]; ok {
 		elem := cfRetain(entry.elem)
 		m.cacheMu.Unlock()
+		for _, old := range expired {
+			cfRelease(old)
+		}
 		return elem, nil
 	}
 	m.cacheMu.Unlock()
+	for _, old := range expired {
+		cfRelease(old)
+	}
 
 	app := axUIElementCreateApplication(pid)
 	if app == 0 {
 		return 0, displaycore.NewFailure(displaycore.CodeWindowUnavailable, "Could not connect to the application's Accessibility element.")
 	}
+	// Configure messaging timeout strictly before inserting into the shared cache.
 	_ = axUIElementSetMessagingTimeout(app, 0.5)
 
+	var toRelease []uintptr
 	m.cacheMu.Lock()
-	if len(m.appCache) > 32 {
+	if len(m.appCache) >= 32 {
 		for k, v := range m.appCache {
-			cfRelease(v.elem)
+			toRelease = append(toRelease, v.elem)
 			delete(m.appCache, k)
 		}
 	}
 	if old, ok := m.appCache[pid]; ok {
-		cfRelease(old.elem)
+		toRelease = append(toRelease, old.elem)
 	}
 	m.appCache[pid] = cachedAXApp{
 		elem:      cfRetain(app),
 		expiresAt: now.Add(250 * time.Millisecond),
 	}
 	m.cacheMu.Unlock()
+	for _, old := range toRelease {
+		cfRelease(old)
+	}
 	return app, nil
 }
 
 func copyAXWindowsArray(app uintptr) (uintptr, error) {
-	kWindows := cfString("AXWindows")
-	defer cfRelease(kWindows)
 	var windows uintptr
-	if axUIElementCopyAttributeValue(app, kWindows, &windows) != kAXErrorSuccess || windows == 0 {
+	if axUIElementCopyAttributeValue(app, axAttrWindows, &windows) != kAXErrorSuccess || windows == 0 {
 		return 0, displaycore.NewFailure(displaycore.CodeWindowUnavailable, "The application has no accessible windows.")
 	}
-	if cfArrayGetCount(windows) <= 0 {
+	if cfGetTypeID(windows) != cfArrayGetTypeID() || cfArrayGetCount(windows) <= 0 {
 		cfRelease(windows)
 		return 0, displaycore.NewFailure(displaycore.CodeWindowUnavailable, "The application has no accessible windows.")
 	}
@@ -694,31 +746,16 @@ type batchedAXAttrs struct {
 
 func readBatchedAXAttrs(win uintptr) batchedAXAttrs {
 	var out batchedAXAttrs
-	if win == 0 {
+	if win == 0 || axBatchedAttrsArray == 0 {
 		return out
 	}
-	kTitle := cfString("AXTitle")
-	kPos := cfString("AXPosition")
-	kSize := cfString("AXSize")
-	kMin := cfString("AXMinimized")
-	defer cfRelease(kTitle)
-	defer cfRelease(kPos)
-	defer cfRelease(kSize)
-	defer cfRelease(kMin)
-
-	attrs := [4]uintptr{kTitle, kPos, kSize, kMin}
-	arr := cfArrayCreate(0, &attrs[0], 4, cfTypeArrayCallBacksAddr)
-	if arr == 0 {
-		return out
-	}
-	defer cfRelease(arr)
 
 	var vals uintptr
-	if axUIElementCopyMultipleAttrValues(win, arr, 0, &vals) != kAXErrorSuccess || vals == 0 {
+	if axUIElementCopyMultipleAttrValues(win, axBatchedAttrsArray, 0, &vals) != kAXErrorSuccess || vals == 0 {
 		return out
 	}
 	defer cfRelease(vals)
-	if cfArrayGetCount(vals) != 4 {
+	if cfGetTypeID(vals) != cfArrayGetTypeID() || cfArrayGetCount(vals) != 4 {
 		return out
 	}
 

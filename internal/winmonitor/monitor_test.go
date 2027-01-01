@@ -69,3 +69,60 @@ func TestSelectVirtual(t *testing.T) {
 		})
 	}
 }
+
+func TestAssertVirtualMonitor(t *testing.T) {
+	valid := Monitor{Device: `\\.\DISPLAY2`, RecognizedVirtual: true, Primary: false, Bounds: Rect{-1920, 0, 0, 1080}}
+	if err := assertVirtualMonitor(valid); err != nil {
+		t.Fatalf("valid virtual monitor rejected: %v", err)
+	}
+	primary := valid
+	primary.Primary = true
+	if err := assertVirtualMonitor(primary); err == nil {
+		t.Fatal("primary monitor accepted")
+	}
+	physical := valid
+	physical.RecognizedVirtual = false
+	if err := assertVirtualMonitor(physical); err == nil {
+		t.Fatal("non-virtual monitor accepted")
+	}
+	empty := valid
+	empty.Bounds = Rect{0, 0, 0, 0}
+	if err := assertVirtualMonitor(empty); err == nil {
+		t.Fatal("invalid bounds accepted")
+	}
+}
+
+func TestSwizzleBGRAToRGBAInPlaceSWAR64(t *testing.T) {
+	for _, nPx := range []int{0, 1, 2, 3, 7, 8, 9, 15, 16, 17, 65} {
+		raw := make([]byte, nPx*4)
+		for i := 0; i < nPx; i++ {
+			o := i * 4
+			raw[o], raw[o+1], raw[o+2], raw[o+3] = 0x68, 0x8E, 0x26, 0x00
+		}
+		if swizzleBGRAToRGBAInPlaceSWAR64(raw) {
+			t.Fatalf("nPx=%d uniform reported non-uniform", nPx)
+		}
+		for i := 0; i < nPx; i++ {
+			o := i * 4
+			if raw[o] != 0x26 || raw[o+1] != 0x8E || raw[o+2] != 0x68 || raw[o+3] != 0xff {
+				t.Fatalf("nPx=%d px %d = %v", nPx, i, raw[o:o+4])
+			}
+		}
+
+		if nPx > 1 {
+			raw = make([]byte, nPx*4)
+			for i := 0; i < nPx; i++ {
+				o := i * 4
+				raw[o], raw[o+1], raw[o+2], raw[o+3] = 0x68, 0x8E, 0x26, 0x10
+			}
+			last := (nPx - 1) * 4
+			raw[last], raw[last+1], raw[last+2], raw[last+3] = 0x11, 0x22, 0x33, 0x99
+			if !swizzleBGRAToRGBAInPlaceSWAR64(raw) {
+				t.Fatalf("nPx=%d tail flip missed", nPx)
+			}
+			if raw[last] != 0x33 || raw[last+1] != 0x22 || raw[last+2] != 0x11 || raw[last+3] != 0xff {
+				t.Fatalf("nPx=%d tail pixel = %v", nPx, raw[last:last+4])
+			}
+		}
+	}
+}

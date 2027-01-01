@@ -17,6 +17,7 @@ import (
 	"strings"
 	"sync"
 	"syscall"
+	"time"
 	"unsafe"
 
 	"github.com/gen2brain/shm"
@@ -119,6 +120,10 @@ type memfdSHMClient struct {
 	data      []byte
 	byteSize  int
 	closed    bool
+
+	reqBuf [32]byte
+	repBuf [32]byte
+	detBuf [8]byte
 }
 
 func openMemfdSHMClient(display, authorityPath string, byteSize int) (*memfdSHMClient, error) {
@@ -237,7 +242,7 @@ func (m *memfdSHMClient) handshake(cookie []byte) error {
 
 func (m *memfdSHMClient) readReply() ([]byte, error) {
 	for {
-		pkt := make([]byte, 32)
+		pkt := m.repBuf[:]
 		if _, err := io.ReadFull(m.uc, pkt); err != nil {
 			return nil, err
 		}
@@ -247,8 +252,7 @@ func (m *memfdSHMClient) readReply() ([]byte, error) {
 		case 1: // Reply
 			extra := int(binary.LittleEndian.Uint32(pkt[4:8])) * 4
 			if extra > 0 {
-				discard := make([]byte, extra)
-				if _, err := io.ReadFull(m.uc, discard); err != nil {
+				if _, err := io.CopyN(io.Discard, m.uc, int64(extra)); err != nil {
 					return nil, err
 				}
 			}
@@ -305,7 +309,7 @@ func (m *memfdSHMClient) getImage(drawable xproto.Drawable, rect image.Rectangle
 	if need <= 0 || need > m.byteSize {
 		return nil, fmt.Errorf("rect %v (%d bytes) exceeds memfd buffer %d", rect, need, m.byteSize)
 	}
-	gi := make([]byte, 32)
+	gi := m.reqBuf[:]
 	gi[0] = m.shmOpcode
 	gi[1] = 4 // MIT-SHM GetImage
 	binary.LittleEndian.PutUint16(gi[2:4], 8)
@@ -316,6 +320,7 @@ func (m *memfdSHMClient) getImage(drawable xproto.Drawable, rect image.Rectangle
 	binary.LittleEndian.PutUint16(gi[14:16], uint16(rect.Dy()))
 	binary.LittleEndian.PutUint32(gi[16:20], 0xffffffff)
 	gi[20] = xproto.ImageFormatZPixmap
+	gi[21], gi[22], gi[23] = 0, 0, 0
 	binary.LittleEndian.PutUint32(gi[24:28], m.seg)
 	binary.LittleEndian.PutUint32(gi[28:32], 0)
 	if _, err := m.uc.Write(gi); err != nil {
@@ -327,6 +332,12 @@ func (m *memfdSHMClient) getImage(drawable xproto.Drawable, rect image.Rectangle
 	return m.data[:need], nil
 }
 
+func (m *memfdSHMClient) setDeadline(deadline time.Time) {
+	if m.uc != nil {
+		_ = m.uc.SetDeadline(deadline)
+	}
+}
+
 func (m *memfdSHMClient) Close() error {
 	if m.closed {
 		return nil
@@ -335,7 +346,8 @@ func (m *memfdSHMClient) Close() error {
 	var firstErr error
 	if m.uc != nil {
 		if m.seg != 0 {
-			det := make([]byte, 8)
+			_ = m.uc.SetDeadline(time.Now().Add(2 * time.Second))
+			det := m.detBuf[:]
 			det[0] = m.shmOpcode
 			det[1] = 2 // Detach
 			binary.LittleEndian.PutUint16(det[2:4], 2)
@@ -437,7 +449,7 @@ type CaptureSession struct {
 	conn    *xgb.Conn
 	root    xproto.Window
 	w, h    int
-	msb     bool
+	pf      x11PixelFormat
 	backend string
 
 	memfd *memfdSHMClient
@@ -446,10 +458,12 @@ type CaptureSession struct {
 	sysvData []byte
 	sysvOpen bool
 
-	hasDamage bool
-	dmg       damage.Damage
-	parts     xfixes.Region
-	seeded    bool
+	hasDamage        bool
+	dmg              damage.Damage
+	parts            xfixes.Region
+	seeded           bool
+	mirrorRefRGB     uint32
+	mirrorNonUniform bool
 
 	mirror *image.RGBA
 	closed bool
@@ -514,6 +528,11 @@ func OpenCaptureSession(display, authorityPath string) (*CaptureSession, error) 
 		conn.Close()
 		return nil, fmt.Errorf("invalid X11 screen dimensions %dx%d", w, h)
 	}
+	pf, err := inspectX11PixelFormat(setup, scr)
+	if err != nil {
+		conn.Close()
+		return nil, err
+	}
 	byteSize := w * h * 4
 
 	s := &CaptureSession{
@@ -521,7 +540,7 @@ func OpenCaptureSession(display, authorityPath string) (*CaptureSession, error) 
 		root:   scr.Root,
 		w:      w,
 		h:      h,
-		msb:    setup.ImageByteOrder == xproto.ImageOrderMSBFirst,
+		pf:     pf,
 		mirror: image.NewRGBA(image.Rect(0, 0, w, h)),
 	}
 
@@ -653,6 +672,60 @@ func (s *CaptureSession) grabRect(rect image.Rectangle) ([]byte, error) {
 	return rep.Data[:need], nil
 }
 
+// coalesceRects clamps rects to bounds and merges overlapping or nearby rectangles
+// to cut X11 GetImage round-trips (collapsing to a single bounding box if > maxRects remain).
+func coalesceRects(raw []image.Rectangle, bounds image.Rectangle, maxRects int) []image.Rectangle {
+	if len(raw) == 0 || bounds.Empty() {
+		return nil
+	}
+	out := make([]image.Rectangle, 0, len(raw))
+	for _, r := range raw {
+		clamped := r.Intersect(bounds)
+		if !clamped.Empty() {
+			out = append(out, clamped)
+		}
+	}
+	if len(out) <= 1 {
+		return out
+	}
+
+	const gap = 4
+	const wasteBudget = 4096
+	merged := true
+	for merged {
+		merged = false
+		for i := 0; i < len(out); i++ {
+			a := out[i]
+			aArea := int64(a.Dx()) * int64(a.Dy())
+			for j := i + 1; j < len(out); {
+				b := out[j]
+				near := a.Min.X-gap <= b.Max.X && b.Min.X-gap <= a.Max.X &&
+					a.Min.Y-gap <= b.Max.Y && b.Min.Y-gap <= a.Max.Y
+				u := a.Union(b)
+				uArea := int64(u.Dx()) * int64(u.Dy())
+				bArea := int64(b.Dx()) * int64(b.Dy())
+				if near || uArea <= aArea+bArea+wasteBudget {
+					a = u
+					aArea = uArea
+					out[i] = a
+					out = append(out[:j], out[j+1:]...)
+					merged = true
+					continue
+				}
+				j++
+			}
+		}
+	}
+	if maxRects > 0 && len(out) > maxRects {
+		bb := out[0]
+		for _, r := range out[1:] {
+			bb = bb.Union(r)
+		}
+		return []image.Rectangle{bb}
+	}
+	return out
+}
+
 // CaptureDelta atomically subtracts accumulated DAMAGE into an XFixes region and fetches only changed rectangles.
 // Because Subtract(dmg, 0, parts) runs atomically before FetchRegion.Reply(), concurrent draws during GetImage
 // stay recorded in dmg and cannot be lost.
@@ -665,6 +738,12 @@ func (s *CaptureSession) CaptureDelta(ctx context.Context, forceFull bool) (Capt
 	if s.closed {
 		return CaptureDelta{}, errors.New("capture session closed")
 	}
+	if s.memfd != nil {
+		if deadline, ok := ctx.Deadline(); ok {
+			s.memfd.setDeadline(deadline)
+			defer s.memfd.setDeadline(time.Time{})
+		}
+	}
 	fullRect := image.Rect(0, 0, s.w, s.h)
 
 	if !s.seeded || forceFull || !s.hasDamage {
@@ -676,8 +755,10 @@ func (s *CaptureSession) CaptureDelta(ctx context.Context, forceFull bool) (Capt
 		if err != nil {
 			return CaptureDelta{}, err
 		}
-		nonUniform := swizzleAndProbeUniform(raw, s.mirror, s.w, s.h, s.msb)
+		nonUniform := swizzleFormatAndProbeUniform(raw, s.mirror, s.w, s.h, s.pf)
 		s.seeded = true
+		s.mirrorRefRGB = binary.LittleEndian.Uint32(s.mirror.Pix[0:4]) & 0x00ffffff
+		s.mirrorNonUniform = nonUniform
 		s.drainEvents()
 		return CaptureDelta{
 			Changed:          true,
@@ -696,29 +777,61 @@ func (s *CaptureSession) CaptureDelta(ctx context.Context, forceFull bool) (Capt
 		return CaptureDelta{}, fmt.Errorf("xfixes fetch region: %w", err)
 	}
 	if len(region.Rectangles) == 0 {
-		return CaptureDelta{Changed: false, Image: s.mirror}, nil
+		return CaptureDelta{Changed: false, Image: s.mirror, NonUniformPixels: s.mirrorNonUniform}, nil
 	}
-	rects := make([]image.Rectangle, 0, len(region.Rectangles))
+	rawRects := make([]image.Rectangle, 0, len(region.Rectangles))
 	for _, r := range region.Rectangles {
-		rect := image.Rect(int(r.X), int(r.Y), int(r.X)+int(r.Width), int(r.Y)+int(r.Height)).Intersect(fullRect)
-		if rect.Empty() {
-			continue
+		rawRects = append(rawRects, image.Rect(int(r.X), int(r.Y), int(r.X)+int(r.Width), int(r.Y)+int(r.Height)))
+	}
+	rects := coalesceRects(rawRects, fullRect, 16)
+	if len(rects) == 0 {
+		return CaptureDelta{Changed: false, Image: s.mirror, NonUniformPixels: s.mirrorNonUniform}, nil
+	}
+
+	anyDiffRef := false
+	anyLocalNonUniform := false
+	touchedOrigin := false
+	for _, rect := range rects {
+		if err := ctx.Err(); err != nil {
+			return CaptureDelta{}, err
 		}
 		raw, err := s.grabRect(rect)
 		if err != nil {
 			return CaptureDelta{}, err
 		}
-		swizzleRectInto(raw, s.mirror, rect, s.msb)
-		rects = append(rects, rect)
+		diffRef, localNU := swizzleRectIntoFormat(raw, s.mirror, rect, s.pf, s.mirrorRefRGB)
+		if diffRef {
+			anyDiffRef = true
+		}
+		if localNU {
+			anyLocalNonUniform = true
+		}
+		if rect.Min.X == 0 && rect.Min.Y == 0 {
+			touchedOrigin = true
+		}
 	}
-	if len(rects) == 0 {
-		return CaptureDelta{Changed: false, Image: s.mirror}, nil
+	if touchedOrigin {
+		s.mirrorRefRGB = binary.LittleEndian.Uint32(s.mirror.Pix[0:4]) & 0x00ffffff
+	}
+	// Incremental uniformity tracking: avoid scanning the entire framebuffer on tiny dirty rects.
+	if anyLocalNonUniform {
+		s.mirrorNonUniform = true
+	} else if !s.mirrorNonUniform {
+		if anyDiffRef || touchedOrigin {
+			s.mirrorNonUniform = anyDiffRef
+			if touchedOrigin {
+				s.mirrorNonUniform = probeUniformRGBA(s.mirror)
+			}
+		}
+	} else if !anyDiffRef {
+		// Previously non-uniform image received a uniform rect matching refRGB; re-verify in case it erased the last differing pixel.
+		s.mirrorNonUniform = probeUniformRGBA(s.mirror)
 	}
 	return CaptureDelta{
 		Changed:          true,
 		Rects:            rects,
 		Image:            s.mirror,
-		NonUniformPixels: probeUniformRGBA(s.mirror),
+		NonUniformPixels: s.mirrorNonUniform,
 	}, nil
 }
 

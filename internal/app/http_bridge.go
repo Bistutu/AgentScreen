@@ -23,6 +23,9 @@ const (
 	maxBridgeBodyBytes = 1 << 20 // 1 MiB
 	maxSSEClients      = 32
 	ssePingInterval    = 20 * time.Second
+	jsonRequestTimeout = 30 * time.Second
+	previewFormatASPF  = "aspf"
+	previewFormatJPEG  = "jpeg"
 )
 
 // BridgeOptions configures the loopback HTTP/SSE bridge server.
@@ -34,7 +37,7 @@ type BridgeOptions struct {
 type bridgeContext struct {
 	svc         *StudioService
 	bridgeToken string
-	staticDir   string
+	staticDir   string // pre-resolved canonical absolute path (empty if disabled)
 	shutdownCh  <-chan struct{}
 	sseCount    atomic.Int32
 }
@@ -52,10 +55,20 @@ func NewHTTPBridgeHandlerWithOptions(svc *StudioService, opts BridgeOptions) htt
 }
 
 func newHTTPBridgeHandlerInternal(svc *StudioService, opts BridgeOptions, shutdownCh <-chan struct{}) http.Handler {
+	var resolvedStatic string
+	if raw := strings.TrimSpace(opts.StaticDir); raw != "" {
+		if abs, err := filepath.Abs(raw); err == nil {
+			if eval, err := filepath.EvalSymlinks(abs); err == nil {
+				resolvedStatic = eval
+			} else {
+				resolvedStatic = abs
+			}
+		}
+	}
 	bc := &bridgeContext{
 		svc:         svc,
 		bridgeToken: strings.TrimSpace(opts.Token),
-		staticDir:   strings.TrimSpace(opts.StaticDir),
+		staticDir:   resolvedStatic,
 		shutdownCh:  shutdownCh,
 	}
 	mux := http.NewServeMux()
@@ -107,8 +120,9 @@ func (bc *bridgeContext) wrapSecurityMiddleware(next http.Handler) http.Handler 
 		}
 		if r.URL.Path != "/api/events" {
 			rc := http.NewResponseController(w)
-			_ = rc.SetReadDeadline(time.Now().Add(15 * time.Second))
-			_ = rc.SetWriteDeadline(time.Now().Add(15 * time.Second))
+			deadline := time.Now().Add(jsonRequestTimeout)
+			_ = rc.SetReadDeadline(deadline)
+			_ = rc.SetWriteDeadline(deadline)
 		}
 		next.ServeHTTP(w, r)
 	})
@@ -185,7 +199,7 @@ func (bc *bridgeContext) handleDisplaysRoot(w http.ResponseWriter, r *http.Reque
 }
 
 func (bc *bridgeContext) handleDisplaysSubpath(w http.ResponseWriter, r *http.Request) {
-	rest := strings.TrimPrefix(r.URL.Path, "/api/displays/")
+	rest := strings.TrimPrefix(r.URL.EscapedPath(), "/api/displays/")
 	rest = strings.Trim(rest, "/")
 	if rest == "" {
 		writeJSON(w, http.StatusNotFound, map[string]string{"error": "missing session id"})
@@ -425,31 +439,76 @@ func (bc *bridgeContext) handleSetActiveView(w http.ResponseWriter, r *http.Requ
 }
 
 func (bc *bridgeContext) handlePreviewFrame(w http.ResponseWriter, r *http.Request) {
-	if !requireMethod(w, r, http.MethodGet) {
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed; use GET or HEAD"})
 		return
 	}
-	rawID := strings.TrimPrefix(r.URL.Path, "/api/preview/frame/")
-	sessionID, err := url.PathUnescape(strings.Trim(rawID, "/"))
-	if err != nil || sessionID == "" {
+	rawID := strings.TrimPrefix(r.URL.EscapedPath(), "/api/preview/frame/")
+	rawID = strings.Trim(rawID, "/")
+	if rawID == "" || strings.Contains(rawID, "/") {
+		w.Header().Set("Cache-Control", "no-store")
 		w.WriteHeader(http.StatusBadRequest)
 		return
 	}
-	data, meta, ok := LatestPreviewFrame(bc.svc, sessionID)
-	if !ok || len(data) == 0 {
+	sessionID, err := url.PathUnescape(rawID)
+	if err != nil || strings.TrimSpace(sessionID) == "" {
+		w.Header().Set("Cache-Control", "no-store")
+		w.WriteHeader(http.StatusBadRequest)
+		return
+	}
+	format, baseSeq := ParsePreviewQuery(r.URL.Query())
+	data, meta, encoding, unchanged, release, ok := LatestPreviewPacketPinned(bc.svc, sessionID, baseSeq, format)
+	if release != nil {
+		defer release()
+	}
+	if !ok {
 		w.Header().Set("Cache-Control", "no-store")
 		w.WriteHeader(http.StatusNotFound)
 		return
 	}
-	ct := meta.ContentType
-	if ct == "" {
-		ct = "image/jpeg"
-	}
-	w.Header().Set("Content-Type", ct)
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("X-Frame-Seq", strconv.FormatUint(meta.Seq, 10))
+	if unchanged {
+		w.WriteHeader(http.StatusNoContent)
+		return
+	}
+	if len(data) == 0 {
+		w.WriteHeader(http.StatusNotFound)
+		return
+	}
+	ct := meta.ContentType
+	if encoding == "keyframe" || encoding == "delta" {
+		ct = "application/octet-stream"
+	} else if ct == "" {
+		ct = "image/jpeg"
+	}
+	if encoding != "" {
+		w.Header().Set("X-Frame-Encoding", encoding)
+	}
+	w.Header().Set("Content-Type", ct)
 	w.Header().Set("Content-Length", strconv.Itoa(len(data)))
 	w.WriteHeader(http.StatusOK)
-	_, _ = w.Write(data)
+	if r.Method == http.MethodGet {
+		_, _ = w.Write(data)
+	}
+}
+
+// ParsePreviewQuery parses optional fmt ("aspf" | "jpeg") and base (uint64) query parameters.
+func ParsePreviewQuery(q url.Values) (format string, baseSeq uint64) {
+	switch strings.ToLower(strings.TrimSpace(q.Get("fmt"))) {
+	case previewFormatASPF:
+		format = previewFormatASPF
+	case previewFormatJPEG:
+		format = previewFormatJPEG
+	default:
+		format = previewFormatJPEG
+	}
+	if rawBase := strings.TrimSpace(q.Get("base")); rawBase != "" {
+		if parsed, err := strconv.ParseUint(rawBase, 10, 64); err == nil {
+			baseSeq = parsed
+		}
+	}
+	return format, baseSeq
 }
 
 func (bc *bridgeContext) handleSSEEvents(w http.ResponseWriter, r *http.Request) {
@@ -522,18 +581,17 @@ func (bc *bridgeContext) handleStatic(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusMethodNotAllowed)
 		return
 	}
+	if bc.staticDir == "" {
+		http.NotFound(w, r)
+		return
+	}
 	cleaned := path.Clean("/" + r.URL.Path)
 	rel := strings.TrimPrefix(cleaned, "/")
 	if rel == "" {
 		rel = "index.html"
 	}
-	absBase, err := filepath.Abs(bc.staticDir)
-	if err != nil {
-		http.Error(w, "invalid static dir", http.StatusInternalServerError)
-		return
-	}
-	candidate := filepath.Join(absBase, filepath.FromSlash(rel))
-	if !strings.HasPrefix(candidate, absBase+string(os.PathSeparator)) && candidate != absBase {
+	candidate := filepath.Join(bc.staticDir, filepath.FromSlash(rel))
+	if !isWithinDir(bc.staticDir, candidate) {
 		http.Error(w, "forbidden", http.StatusForbidden)
 		return
 	}
@@ -541,13 +599,35 @@ func (bc *bridgeContext) handleStatic(w http.ResponseWriter, r *http.Request) {
 	if statErr != nil || info.IsDir() {
 		// SPA fallback to index.html for client-side routes without file extensions.
 		if path.Ext(rel) == "" {
-			http.ServeFile(w, r, filepath.Join(absBase, "index.html"))
+			idx := filepath.Join(bc.staticDir, "index.html")
+			resolvedIdx, err := filepath.EvalSymlinks(idx)
+			if err != nil || !isWithinDir(bc.staticDir, resolvedIdx) {
+				http.NotFound(w, r)
+				return
+			}
+			http.ServeFile(w, r, resolvedIdx)
 			return
 		}
 		http.NotFound(w, r)
 		return
 	}
-	http.ServeFile(w, r, candidate)
+	resolved, err := filepath.EvalSymlinks(candidate)
+	if err != nil || !isWithinDir(bc.staticDir, resolved) {
+		http.Error(w, "forbidden", http.StatusForbidden)
+		return
+	}
+	http.ServeFile(w, r, resolved)
+}
+
+func isWithinDir(base, target string) bool {
+	if target == base {
+		return true
+	}
+	sep := string(os.PathSeparator)
+	if !strings.HasSuffix(base, sep) {
+		base += sep
+	}
+	return strings.HasPrefix(target, base)
 }
 
 // ServeHTTPBridge serves StudioService over loopback HTTP/SSE until ctx is cancelled.
@@ -647,6 +727,15 @@ func applyBridgeOriginCheck(w http.ResponseWriter, r *http.Request) bool {
 	return true
 }
 
+func isLoopbackHost(host string) bool {
+	h := strings.ToLower(strings.Trim(strings.TrimSpace(host), "[]"))
+	if h == "localhost" {
+		return true
+	}
+	ip := net.ParseIP(h)
+	return ip != nil && ip.IsLoopback()
+}
+
 func isLoopbackHostHeader(hostHeader string) bool {
 	h := strings.TrimSpace(hostHeader)
 	if h == "" {
@@ -655,12 +744,7 @@ func isLoopbackHostHeader(hostHeader string) bool {
 	if parsedHost, _, err := net.SplitHostPort(h); err == nil {
 		h = parsedHost
 	}
-	h = strings.ToLower(strings.Trim(h, "[]"))
-	if h == "localhost" {
-		return true
-	}
-	ip := net.ParseIP(h)
-	return ip != nil && ip.IsLoopback()
+	return isLoopbackHost(h)
 }
 
 func isAllowedLocalOrigin(origin string) bool {
@@ -671,8 +755,7 @@ func isAllowedLocalOrigin(origin string) bool {
 	if u.Scheme != "http" && u.Scheme != "https" {
 		return false
 	}
-	host := strings.ToLower(u.Hostname())
-	return host == "localhost" || host == "127.0.0.1" || host == "::1"
+	return isLoopbackHost(u.Hostname())
 }
 
 func isLoopbackAddr(addr string) bool {
@@ -680,12 +763,7 @@ func isLoopbackAddr(addr string) bool {
 	if err != nil {
 		return false
 	}
-	host = strings.ToLower(strings.Trim(host, "[]"))
-	if host == "localhost" {
-		return true
-	}
-	ip := net.ParseIP(host)
-	return ip != nil && ip.IsLoopback()
+	return isLoopbackHost(host)
 }
 
 func checkBridgeToken(r *http.Request, expected string) bool {
@@ -722,7 +800,8 @@ func decodeJSON(w http.ResponseWriter, r *http.Request, method string, dst any) 
 	r.Body = http.MaxBytesReader(w, r.Body, maxBridgeBodyBytes)
 	if err := json.NewDecoder(r.Body).Decode(dst); err != nil {
 		if errors.Is(err, io.EOF) {
-			return true
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "request body is required"})
+			return false
 		}
 		var maxErr *http.MaxBytesError
 		if errors.As(err, &maxErr) {

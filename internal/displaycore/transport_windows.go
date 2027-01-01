@@ -32,6 +32,13 @@ func NewConnectedClientPool(conn net.Conn) *LocalClientPool {
 func (p *LocalClientPool) CloseAll() {}
 
 func (p *LocalClientPool) Call(req DisplayRequest, startIfNeeded bool) (DisplayResponse, error) {
+	return p.CallContext(context.Background(), req, startIfNeeded)
+}
+
+func (p *LocalClientPool) CallContext(ctx context.Context, req DisplayRequest, startIfNeeded bool) (DisplayResponse, error) {
+	_ = ctx
+	_ = req
+	_ = startIfNeeded
 	return DisplayResponse{}, NewFailure(CodeUnavailable, "Local Unix domain socket transport is not supported on Windows.")
 }
 

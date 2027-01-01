@@ -35,9 +35,110 @@ type CaptureResult struct {
 	Bytes            int64  `json:"bytes,omitempty"`
 }
 
+type x11PixelLayout uint8
+
+const (
+	x11LayoutBGRX x11PixelLayout = iota // LSB-first: B,G,R,X -> RedMask 0x00ff0000, Green 0x0000ff00, Blue 0x000000ff
+	x11LayoutRGBX                       // LSB-first: R,G,B,X -> RedMask 0x000000ff, Green 0x0000ff00, Blue 0x00ff0000
+	x11LayoutXRGB                       // MSB-first: X,R,G,B -> RedMask 0x00ff0000, Green 0x0000ff00, Blue 0x000000ff
+)
+
+type x11PixelFormat struct {
+	layout      x11PixelLayout
+	msb         bool
+	scanlinePad int
+}
+
+func inspectX11PixelFormat(setup *xproto.SetupInfo, scr *xproto.ScreenInfo) (x11PixelFormat, error) {
+	if setup == nil || scr == nil {
+		return x11PixelFormat{}, fmt.Errorf("missing X11 setup metadata")
+	}
+	var (
+		foundFormat bool
+		bpp         byte
+		pad         byte
+	)
+	for _, pf := range setup.PixmapFormats {
+		if pf.Depth == scr.RootDepth {
+			foundFormat = true
+			bpp = pf.BitsPerPixel
+			pad = pf.ScanlinePad
+			break
+		}
+	}
+	if !foundFormat {
+		return x11PixelFormat{}, fmt.Errorf("X11 setup missing pixmap format for root depth %d", scr.RootDepth)
+	}
+	if bpp != 32 {
+		return x11PixelFormat{}, fmt.Errorf("unsupported X11 root pixmap format: depth=%d bitsPerPixel=%d (only 32bpp supported)", scr.RootDepth, bpp)
+	}
+	if pad != 8 && pad != 16 && pad != 32 {
+		return x11PixelFormat{}, fmt.Errorf("unsupported X11 scanline pad: %d (expected 8, 16, or 32)", pad)
+	}
+
+	var (
+		foundVisual bool
+		rMask       uint32
+		gMask       uint32
+		bMask       uint32
+	)
+	for _, d := range scr.AllowedDepths {
+		if d.Depth != scr.RootDepth {
+			continue
+		}
+		for _, v := range d.Visuals {
+			if v.VisualId == scr.RootVisual {
+				foundVisual = true
+				rMask, gMask, bMask = v.RedMask, v.GreenMask, v.BlueMask
+				break
+			}
+		}
+		if foundVisual {
+			break
+		}
+	}
+	if !foundVisual {
+		return x11PixelFormat{}, fmt.Errorf("X11 setup missing visual info for root visual %#x", scr.RootVisual)
+	}
+
+	msb := setup.ImageByteOrder == xproto.ImageOrderMSBFirst
+	if msb {
+		if rMask == 0x00ff0000 && gMask == 0x0000ff00 && bMask == 0x000000ff {
+			return x11PixelFormat{layout: x11LayoutXRGB, msb: true, scanlinePad: int(pad)}, nil
+		}
+		return x11PixelFormat{}, fmt.Errorf("unsupported MSB-first X11 visual masks: R=%#x G=%#x B=%#x", rMask, gMask, bMask)
+	}
+	switch {
+	case rMask == 0x00ff0000 && gMask == 0x0000ff00 && bMask == 0x000000ff:
+		return x11PixelFormat{layout: x11LayoutBGRX, msb: false, scanlinePad: int(pad)}, nil
+	case rMask == 0x000000ff && gMask == 0x0000ff00 && bMask == 0x00ff0000:
+		return x11PixelFormat{layout: x11LayoutRGBX, msb: false, scanlinePad: int(pad)}, nil
+	default:
+		return x11PixelFormat{}, fmt.Errorf("unsupported LSB-first X11 visual masks: R=%#x G=%#x B=%#x", rMask, gMask, bMask)
+	}
+}
+
+type x11PNGBufPool struct {
+	pool sync.Pool
+}
+
+func (p *x11PNGBufPool) Get() *png.EncoderBuffer {
+	if b, ok := p.pool.Get().(*png.EncoderBuffer); ok {
+		return b
+	}
+	return nil
+}
+
+func (p *x11PNGBufPool) Put(b *png.EncoderBuffer) {
+	if b != nil {
+		p.pool.Put(b)
+	}
+}
+
 var (
-	umaskOnce   sync.Once
-	cachedUmask os.FileMode = 0o022
+	umaskOnce        sync.Once
+	cachedUmask      os.FileMode           = 0o022
+	x11PNGBufferPool png.EncoderBufferPool = &x11PNGBufPool{}
 )
 
 // Screenshot captures the leased X11 root window using pure-Go MIT-SHM (0600 perms, immediate IPC_RMID)
@@ -101,9 +202,12 @@ func captureDisplay(ctx context.Context, display, path string) (CaptureResult, e
 		return CaptureResult{}, err
 	}
 
-	msb := setup.ImageByteOrder == xproto.ImageOrderMSBFirst
+	pf, err := inspectX11PixelFormat(setup, scr)
+	if err != nil {
+		return CaptureResult{}, err
+	}
 	img := image.NewRGBA(image.Rect(0, 0, w, h))
-	backend, nonUniform, err := captureRootIntoRGBA(conn, scr.Root, w, h, img, msb)
+	backend, nonUniform, err := captureRootIntoRGBA(conn, scr.Root, w, h, img, pf)
 	if err != nil {
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return CaptureResult{}, ctxErr
@@ -163,9 +267,9 @@ func queryRandRSize(conn *xgb.Conn, root xproto.Window) (int, int, error) {
 }
 
 // captureRootIntoRGBA swizzles directly from the MIT-SHM mapping into dst, eliminating the redundant full-frame copy.
-func captureRootIntoRGBA(conn *xgb.Conn, root xproto.Window, w, h int, dst *image.RGBA, msb bool) (string, bool, error) {
+func captureRootIntoRGBA(conn *xgb.Conn, root xproto.Window, w, h int, dst *image.RGBA, pf x11PixelFormat) (string, bool, error) {
 	if ext, err := xproto.QueryExtension(conn, uint16(len("MIT-SHM")), "MIT-SHM").Reply(); err == nil && ext.Present {
-		if nonUniform, err := captureWithMITSHMInto(conn, root, w, h, dst, msb); err == nil {
+		if nonUniform, err := captureWithMITSHMInto(conn, root, w, h, dst, pf); err == nil {
 			return "mit-shm", nonUniform, nil
 		}
 	}
@@ -177,12 +281,12 @@ func captureRootIntoRGBA(conn *xgb.Conn, root xproto.Window, w, h int, dst *imag
 	if len(reply.Data) < byteSize {
 		return "", false, fmt.Errorf("unexpected X11 image buffer size: got %d, want at least %d", len(reply.Data), byteSize)
 	}
-	return "getimage", swizzleAndProbeUniform(reply.Data[:byteSize], dst, w, h, msb), nil
+	return "getimage", swizzleFormatAndProbeUniform(reply.Data[:byteSize], dst, w, h, pf), nil
 }
 
 // captureWithMITSHMInto copies root pixels via a private 0600 SysV shared-memory segment and swizzles
 // straight into dst before detaching. IPC_RMID runs immediately after AttachChecked so SIGKILL cannot leak it.
-func captureWithMITSHMInto(conn *xgb.Conn, root xproto.Window, w, h int, dst *image.RGBA, msb bool) (bool, error) {
+func captureWithMITSHMInto(conn *xgb.Conn, root xproto.Window, w, h int, dst *image.RGBA, pf x11PixelFormat) (bool, error) {
 	if err := mshm.Init(conn); err != nil {
 		return false, err
 	}
@@ -225,7 +329,49 @@ func captureWithMITSHMInto(conn *xgb.Conn, root xproto.Window, w, h int, dst *im
 	if len(data) < byteSize {
 		return false, fmt.Errorf("unexpected MIT-SHM buffer size: got %d, want at least %d", len(data), byteSize)
 	}
-	return swizzleAndProbeUniform(data[:byteSize], dst, w, h, msb), nil
+	return swizzleFormatAndProbeUniform(data[:byteSize], dst, w, h, pf), nil
+}
+
+// swizzleFormatAndProbeUniform converts 32-bpp ZPixmap rows matching pf into RGBA (alpha=0xff)
+// and reports whether any two pixels differ in RGB.
+func swizzleFormatAndProbeUniform(src []byte, dst *image.RGBA, w, h int, pf x11PixelFormat) bool {
+	if pf.layout == x11LayoutRGBX {
+		return copyRGBXAndProbeUniform(src, dst, w, h)
+	}
+	return swizzleAndProbeUniform(src, dst, w, h, pf.msb)
+}
+
+func copyRGBXAndProbeUniform(src []byte, dst *image.RGBA, w, h int) bool {
+	if w <= 0 || h <= 0 {
+		return false
+	}
+	stride := w * 4
+	if len(src) < stride*h || len(dst.Pix) < dst.Stride*(h-1)+stride {
+		return false
+	}
+	ref := binary.LittleEndian.Uint32(src[0:4]) & 0x00ffffff
+	ref64 := uint64(ref) | (uint64(ref) << 32)
+	const (
+		rgbMask64 = uint64(0x00ffffff00ffffff)
+		alpha64   = uint64(0xff000000ff000000)
+	)
+	var diff uint64
+	for y := 0; y < h; y++ {
+		srow := src[y*stride : (y+1)*stride]
+		drow := dst.Pix[y*dst.Stride : y*dst.Stride+stride]
+		i := 0
+		for ; i+8 <= stride; i += 8 {
+			v := binary.LittleEndian.Uint64(srow[i : i+8])
+			diff |= (v & rgbMask64) ^ ref64
+			binary.LittleEndian.PutUint64(drow[i:i+8], v|alpha64)
+		}
+		for ; i+4 <= stride; i += 4 {
+			v := binary.LittleEndian.Uint32(srow[i : i+4])
+			diff |= uint64((v & 0x00ffffff) ^ ref)
+			binary.LittleEndian.PutUint32(drow[i:i+4], v|0xff000000)
+		}
+	}
+	return diff != 0
 }
 
 // swizzleAndProbeUniform converts 32-bpp ZPixmap rows into RGBA (alpha=0xff) without unsafe pointer casts
@@ -293,23 +439,71 @@ func swizzleRowLSBSWAR64(srow, drow []byte, ref uint32, ref64, rgbMask64, alpha6
 	return diff
 }
 
-func swizzleRectInto(src []byte, dst *image.RGBA, rect image.Rectangle, msb bool) {
+// swizzleRectIntoFormat writes a dirty rect into dst while tracking whether any pixel differs
+// from refRGB (stored in packed RGBA little-endian RGB24 format: R | G<<8 | B<<16).
+// Returns (diffFromRef, rectHasMultipleColors).
+func swizzleRectIntoFormat(src []byte, dst *image.RGBA, rect image.Rectangle, pf x11PixelFormat, refRGB uint32) (bool, bool) {
 	rw, rh := rect.Dx(), rect.Dy()
 	if rw <= 0 || rh <= 0 {
-		return
+		return false, false
 	}
 	srcStride := rw * 4
-	if msb {
+	if len(src) < srcStride*rh {
+		return false, false
+	}
+	if pf.layout == x11LayoutRGBX {
+		ref64 := uint64(refRGB) | (uint64(refRGB) << 32)
+		localRef := binary.LittleEndian.Uint32(src[0:4]) & 0x00ffffff
+		localRef64 := uint64(localRef) | (uint64(localRef) << 32)
+		const (
+			rgbMask64 = uint64(0x00ffffff00ffffff)
+			alpha64   = uint64(0xff000000ff000000)
+		)
+		var diffRef, diffLocal uint64
+		for y := 0; y < rh; y++ {
+			srow := src[y*srcStride : (y+1)*srcStride]
+			o := dst.PixOffset(rect.Min.X, rect.Min.Y+y)
+			drow := dst.Pix[o : o+srcStride]
+			i := 0
+			for ; i+8 <= srcStride; i += 8 {
+				v := binary.LittleEndian.Uint64(srow[i : i+8])
+				masked := v & rgbMask64
+				diffRef |= masked ^ ref64
+				diffLocal |= masked ^ localRef64
+				binary.LittleEndian.PutUint64(drow[i:i+8], v|alpha64)
+			}
+			for ; i+4 <= srcStride; i += 4 {
+				v := binary.LittleEndian.Uint32(srow[i : i+4])
+				masked := v & 0x00ffffff
+				diffRef |= uint64(masked ^ refRGB)
+				diffLocal |= uint64(masked ^ localRef)
+				binary.LittleEndian.PutUint32(drow[i:i+4], v|0xff000000)
+			}
+		}
+		return diffRef != 0, diffLocal != 0
+	}
+	if pf.msb {
+		r0, g0, b0 := byte(refRGB), byte(refRGB>>8), byte(refRGB>>16)
+		lr, lg, lb := src[1], src[2], src[3]
+		var diffRef, diffLocal byte
 		for y := 0; y < rh; y++ {
 			srow := src[y*srcStride : (y+1)*srcStride]
 			o := dst.PixOffset(rect.Min.X, rect.Min.Y+y)
 			drow := dst.Pix[o : o+srcStride]
 			for i := 0; i < srcStride; i += 4 {
-				drow[i], drow[i+1], drow[i+2], drow[i+3] = srow[i+1], srow[i+2], srow[i+3], 0xff
+				r, g, b := srow[i+1], srow[i+2], srow[i+3]
+				drow[i], drow[i+1], drow[i+2], drow[i+3] = r, g, b, 0xff
+				diffRef |= (r ^ r0) | (g ^ g0) | (b ^ b0)
+				diffLocal |= (r ^ lr) | (g ^ lg) | (b ^ lb)
 			}
 		}
-		return
+		return diffRef != 0, diffLocal != 0
 	}
+	// LSB BGRX: convert refRGB (0x00BBGGRR) to source BGRX order (0x00RRGGBB).
+	srcRef := ((refRGB & 0x00ff0000) >> 16) | ((refRGB & 0x000000ff) << 16) | (refRGB & 0x0000ff00)
+	srcRef64 := uint64(srcRef) | (uint64(srcRef) << 32)
+	localRef := binary.LittleEndian.Uint32(src[0:4]) & 0x00ffffff
+	localRef64 := uint64(localRef) | (uint64(localRef) << 32)
 	const (
 		rgbMask64 = uint64(0x00ffffff00ffffff)
 		alpha64   = uint64(0xff000000ff000000)
@@ -317,12 +511,40 @@ func swizzleRectInto(src []byte, dst *image.RGBA, rect image.Rectangle, msb bool
 		bMask64   = uint64(0x000000ff000000ff)
 		gMask64   = uint64(0x0000ff000000ff00)
 	)
+	var diffRef, diffLocal uint64
 	for y := 0; y < rh; y++ {
 		srow := src[y*srcStride : (y+1)*srcStride]
 		o := dst.PixOffset(rect.Min.X, rect.Min.Y+y)
 		drow := dst.Pix[o : o+srcStride]
-		_ = swizzleRowLSBSWAR64(srow, drow, 0, 0, rgbMask64, alpha64, rMask64, bMask64, gMask64)
+		i := 0
+		for ; i+8 <= srcStride; i += 8 {
+			v := binary.LittleEndian.Uint64(srow[i : i+8])
+			masked := v & rgbMask64
+			diffRef |= masked ^ srcRef64
+			diffLocal |= masked ^ localRef64
+			out := ((v & rMask64) >> 16) | ((v & bMask64) << 16) | (v & gMask64) | alpha64
+			binary.LittleEndian.PutUint64(drow[i:i+8], out)
+		}
+		for ; i+4 <= srcStride; i += 4 {
+			v := binary.LittleEndian.Uint32(srow[i : i+4])
+			masked := v & 0x00ffffff
+			diffRef |= uint64(masked ^ srcRef)
+			diffLocal |= uint64(masked ^ localRef)
+			drow[i] = byte(v >> 16)
+			drow[i+1] = byte(v >> 8)
+			drow[i+2] = byte(v)
+			drow[i+3] = 0xff
+		}
 	}
+	return diffRef != 0, diffLocal != 0
+}
+
+func swizzleRectInto(src []byte, dst *image.RGBA, rect image.Rectangle, msb bool) {
+	pf := x11PixelFormat{layout: x11LayoutBGRX, msb: msb, scanlinePad: 32}
+	if msb {
+		pf.layout = x11LayoutXRGB
+	}
+	_, _ = swizzleRectIntoFormat(src, dst, rect, pf, 0)
 }
 
 func probeUniformRGBA(img *image.RGBA) bool {
@@ -376,7 +598,7 @@ func atomicWritePNG(absPath string, img *image.RGBA) (string, int64, error) {
 	hasher := sha256.New()
 	cw := &countingWriter{w: io.MultiWriter(temp, hasher)}
 	bw := bufio.NewWriterSize(cw, 64*1024)
-	encoder := png.Encoder{CompressionLevel: png.BestSpeed}
+	encoder := png.Encoder{CompressionLevel: png.BestSpeed, BufferPool: x11PNGBufferPool}
 	if err := encoder.Encode(bw, img); err != nil {
 		_ = temp.Close()
 		return "", 0, fmt.Errorf("encode screenshot PNG: %w", err)

@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, ref } from "vue";
+import { computed, onBeforeUnmount, onMounted, ref } from "vue";
 import type {
   ConnectionError,
   DisplayDoctor,
@@ -88,6 +88,30 @@ function closeMenus(): void {
   showSwitcherMenu.value = false;
   showScreenshotMenu.value = false;
 }
+
+function handleWindowClick(): void {
+  closeMenus();
+}
+
+function handleWindowKeyDown(evt: KeyboardEvent): void {
+  if (evt.key === "Escape") {
+    closeMenus();
+  }
+}
+
+onMounted(() => {
+  if (typeof window !== "undefined") {
+    window.addEventListener("click", handleWindowClick);
+    window.addEventListener("keydown", handleWindowKeyDown);
+  }
+});
+
+onBeforeUnmount(() => {
+  if (typeof window !== "undefined") {
+    window.removeEventListener("click", handleWindowClick);
+    window.removeEventListener("keydown", handleWindowKeyDown);
+  }
+});
 </script>
 
 <template>

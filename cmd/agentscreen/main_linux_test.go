@@ -12,6 +12,7 @@ import (
 
 	"github.com/Bistutu/AgentScreen/internal/evidence"
 	"github.com/Bistutu/AgentScreen/internal/mcp"
+	"github.com/Bistutu/AgentScreen/internal/x11"
 )
 
 func TestLinuxCLIBasicFlagsAndValidation(t *testing.T) {
@@ -146,5 +147,32 @@ func TestLinuxMCPRunAndCaptureAndAssertVisualChange(t *testing.T) {
 	}
 	if !strings.Contains(diffOut.String(), `"changed":true`) || !strings.Contains(diffOut.String(), `"changedPixels":409600`) {
 		t.Fatalf("unexpected visual change result: %s", diffOut.String())
+	}
+}
+
+func TestLinuxCappedBufferAndEvidenceValidation(t *testing.T) {
+	b := &cappedBuffer{max: 16}
+	_, _ = b.Write([]byte("0123456789"))
+	_, _ = b.Write([]byte("abcdefghijkl"))
+	got := b.String()
+	if !strings.HasPrefix(got, "[truncated] ") || !strings.HasSuffix(got, "abcdefghijkl") || len(b.buf) != 16 {
+		t.Fatalf("unexpected cappedBuffer: %q len=%d", got, len(b.buf))
+	}
+
+	evDir := t.TempDir()
+	outside := filepath.Join(t.TempDir(), "out.png")
+	if err := validateOutputInsideEvidenceDir(evDir, outside); err == nil {
+		t.Fatal("expected outside output rejected")
+	}
+	if err := validateOutputInsideEvidenceDir(evDir, filepath.Join(evDir, "shot.png")); err != nil {
+		t.Fatalf("expected inside output allowed, got %v", err)
+	}
+
+	leasePath := filepath.Join(evDir, "nested", "dir", "lease.json")
+	if err := writeLeaseFile(leasePath, x11.Lease{Display: ":99"}); err != nil {
+		t.Fatalf("writeLeaseFile failed to create parent dirs: %v", err)
+	}
+	if _, err := os.Stat(leasePath); err != nil {
+		t.Fatal(err)
 	}
 }

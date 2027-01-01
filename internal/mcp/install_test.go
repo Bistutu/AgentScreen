@@ -162,3 +162,31 @@ func TestInstallAllSkipsMissingClientsInEmptyHome(t *testing.T) {
 		t.Fatalf("explicit --client failed: %+v err=%v", exp, err)
 	}
 }
+
+func TestUninstallTOMLUntouchedFileNotRewritten(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("CODEX_HOME", filepath.Join(home, ".codex"))
+	codexPath := filepath.Join(home, ".codex", "config.toml")
+	if err := os.MkdirAll(filepath.Dir(codexPath), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	// Deliberately includes extra blank lines and no trailing newline.
+	orig := "[other]\nkey = \"val\"\n\n\n[another]\nenabled = true"
+	if err := os.WriteFile(codexPath, []byte(orig), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	res, err := Install(home, "/bin/agentscreen", []string{"codex"}, false, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res[0].Action != "skipped" {
+		t.Fatalf("expected untouched config.toml skipped on --uninstall, got %+v", res[0])
+	}
+	after, err := os.ReadFile(codexPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(after) != orig {
+		t.Fatalf("untouched config.toml was rewritten:\ngot:  %q\nwant: %q", string(after), orig)
+	}
+}

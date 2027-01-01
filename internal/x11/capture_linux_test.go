@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/Bistutu/AgentScreen/internal/geometry"
+	"github.com/jezek/xgb/xproto"
 )
 
 func refScalarSwizzle(src []byte, dst *image.RGBA, w, h int, msb bool) bool {
@@ -282,5 +283,135 @@ func TestLiveMITSHMAndStreamingHash(t *testing.T) {
 	if captured.SHA256 != hex.EncodeToString(sum[:]) || captured.Bytes != int64(len(raw)) {
 		t.Fatalf("CaptureResult digest/bytes mismatch: got (%s,%d) want (%s,%d)",
 			captured.SHA256, captured.Bytes, hex.EncodeToString(sum[:]), len(raw))
+	}
+}
+
+func makeTestSetup(order byte, bpp, pad byte, rMask, gMask, bMask uint32) (*xproto.SetupInfo, *xproto.ScreenInfo) {
+	setup := &xproto.SetupInfo{
+		ImageByteOrder: order,
+		PixmapFormats: []xproto.Format{
+			{Depth: 24, BitsPerPixel: bpp, ScanlinePad: pad},
+		},
+	}
+	scr := &xproto.ScreenInfo{
+		RootDepth:  24,
+		RootVisual: 0x21,
+		AllowedDepths: []xproto.DepthInfo{
+			{
+				Depth: 24,
+				Visuals: []xproto.VisualInfo{
+					{VisualId: 0x21, RedMask: rMask, GreenMask: gMask, BlueMask: bMask},
+				},
+			},
+		},
+	}
+	return setup, scr
+}
+
+func TestInspectX11PixelFormat(t *testing.T) {
+	// Valid LSB BGRX.
+	setup, scr := makeTestSetup(xproto.ImageOrderLSBFirst, 32, 32, 0x00ff0000, 0x0000ff00, 0x000000ff)
+	pf, err := inspectX11PixelFormat(setup, scr)
+	if err != nil || pf.layout != x11LayoutBGRX || pf.msb {
+		t.Fatalf("BGRX got (%+v, %v)", pf, err)
+	}
+
+	// Valid LSB RGBX.
+	setup, scr = makeTestSetup(xproto.ImageOrderLSBFirst, 32, 32, 0x000000ff, 0x0000ff00, 0x00ff0000)
+	pf, err = inspectX11PixelFormat(setup, scr)
+	if err != nil || pf.layout != x11LayoutRGBX || pf.msb {
+		t.Fatalf("RGBX got (%+v, %v)", pf, err)
+	}
+
+	// Valid MSB XRGB.
+	setup, scr = makeTestSetup(xproto.ImageOrderMSBFirst, 32, 32, 0x00ff0000, 0x0000ff00, 0x000000ff)
+	pf, err = inspectX11PixelFormat(setup, scr)
+	if err != nil || pf.layout != x11LayoutXRGB || !pf.msb {
+		t.Fatalf("XRGB got (%+v, %v)", pf, err)
+	}
+
+	// Reject non-32bpp.
+	setup, scr = makeTestSetup(xproto.ImageOrderLSBFirst, 24, 32, 0x00ff0000, 0x0000ff00, 0x000000ff)
+	if _, err := inspectX11PixelFormat(setup, scr); err == nil {
+		t.Fatal("expected error for 24bpp format")
+	}
+
+	// Reject unsupported scanline pad.
+	setup, scr = makeTestSetup(xproto.ImageOrderLSBFirst, 32, 64, 0x00ff0000, 0x0000ff00, 0x000000ff)
+	if _, err := inspectX11PixelFormat(setup, scr); err == nil {
+		t.Fatal("expected error for 64-bit scanline pad")
+	}
+
+	// Reject 10-bit visual masks.
+	setup, scr = makeTestSetup(xproto.ImageOrderLSBFirst, 32, 32, 0x3ff00000, 0x000ffc00, 0x000003ff)
+	if _, err := inspectX11PixelFormat(setup, scr); err == nil {
+		t.Fatal("expected error for 10-bit visual masks")
+	}
+}
+
+func TestCoalesceRects(t *testing.T) {
+	bounds := image.Rect(0, 0, 1920, 1080)
+
+	// Overlapping and adjacent rects merge into 1; far rect stays separate.
+	in := []image.Rectangle{
+		image.Rect(10, 10, 50, 50),
+		image.Rect(52, 12, 90, 60),        // within 4px gap
+		image.Rect(1800, 900, 1999, 1200), // clamped to bounds
+		image.Rect(-5, -5, 0, 0),          // empty after clamp
+	}
+	got := coalesceRects(in, bounds, 16)
+	if len(got) != 2 {
+		t.Fatalf("coalesceRects len = %d, want 2: %v", len(got), got)
+	}
+	if got[0] != image.Rect(10, 10, 90, 60) || got[1] != image.Rect(1800, 900, 1920, 1080) {
+		t.Fatalf("coalesceRects got %v", got)
+	}
+
+	// Pathological > maxRects collapses to single bounding box.
+	var many []image.Rectangle
+	for i := 0; i < 25; i++ {
+		x := i * 70
+		y := (i % 5) * 200
+		many = append(many, image.Rect(x, y, x+10, y+10))
+	}
+	collapsed := coalesceRects(many, bounds, 16)
+	if len(collapsed) != 1 {
+		t.Fatalf("expected collapse to 1 bbox, got %d: %v", len(collapsed), collapsed)
+	}
+}
+
+func TestSwizzleRGBXAndIncrementalUniformity(t *testing.T) {
+	dst := image.NewRGBA(image.Rect(0, 0, 4, 2))
+	src := []byte{
+		0x11, 0x22, 0x33, 0x00, 0x11, 0x22, 0x33, 0x00,
+		0x11, 0x22, 0x33, 0x00, 0x11, 0x22, 0x33, 0x00,
+		0x11, 0x22, 0x33, 0x00, 0x11, 0x22, 0x33, 0x00,
+		0x11, 0x22, 0x33, 0x00, 0x11, 0x22, 0x33, 0x00,
+	}
+	if copyRGBXAndProbeUniform(src, dst, 4, 2) {
+		t.Fatal("uniform RGBX reported non-uniform")
+	}
+	if got := dst.Pix[:4]; !bytes.Equal(got, []byte{0x11, 0x22, 0x33, 0xff}) {
+		t.Fatalf("RGBX copy got %v", got)
+	}
+	pfBGRX := x11PixelFormat{layout: x11LayoutBGRX}
+	refRGB := uint32(0x11) | (uint32(0x22) << 8) | (uint32(0x33) << 16)
+	// Same color in BGRX order -> diffRef=false, localNU=false.
+	sameBGRX := []byte{0x33, 0x22, 0x11, 0x00, 0x33, 0x22, 0x11, 0x00}
+	diffRef, localNU := swizzleRectIntoFormat(sameBGRX, dst, image.Rect(1, 0, 3, 1), pfBGRX, refRGB)
+	if diffRef || localNU {
+		t.Fatalf("same-color rect got diffRef=%v localNU=%v", diffRef, localNU)
+	}
+	// Uniform different color -> diffRef=true, localNU=false.
+	altBGRX := []byte{0xAA, 0xBB, 0xCC, 0x00, 0xAA, 0xBB, 0xCC, 0x00}
+	diffRef, localNU = swizzleRectIntoFormat(altBGRX, dst, image.Rect(1, 0, 3, 1), pfBGRX, refRGB)
+	if !diffRef || localNU {
+		t.Fatalf("alt uniform rect got diffRef=%v localNU=%v", diffRef, localNU)
+	}
+	// Multi-color rect -> diffRef=true, localNU=true.
+	mixedBGRX := []byte{0xAA, 0xBB, 0xCC, 0x00, 0x33, 0x22, 0x11, 0x00}
+	diffRef, localNU = swizzleRectIntoFormat(mixedBGRX, dst, image.Rect(1, 0, 3, 1), pfBGRX, refRGB)
+	if !diffRef || !localNU {
+		t.Fatalf("mixed rect got diffRef=%v localNU=%v", diffRef, localNU)
 	}
 }

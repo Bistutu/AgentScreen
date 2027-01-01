@@ -98,6 +98,7 @@ export interface CreateDisplayRequest {
   width: number;
   height: number;
   ttlSeconds?: number | null;
+  persist?: boolean;
   hiDPI: boolean;
 }
 
@@ -124,6 +125,9 @@ export interface StudioState {
   pausedSessionIds: string[];
   popoutSessionIds: string[];
   frameSeqs: Record<string, number>;
+  selectedSessionId?: string;
+  layoutMode?: LayoutMode;
+  sidebarOpen?: boolean;
   appearance: Appearance;
   language: Language;
   connectionError: ConnectionError | null;

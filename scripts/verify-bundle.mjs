@@ -40,6 +40,7 @@ try {
     execFileSync('/usr/bin/plutil', ['-lint', plistPath], { stdio: 'pipe' });
     assert.ok(existsSync(appBinary), `Missing executable at ${appBinary}`);
     assert.ok(existsSync(join(app, 'Contents', 'Resources', 'AgentScreen.icns')), 'Missing AgentScreen.icns');
+    assert.ok(!existsSync(join(app, 'Contents', 'Resources', 'AppIcon.icns')), 'Duplicate AppIcon.icns found alongside AgentScreen.icns');
 
     const bundleID = readPlistKey(plistPath, 'CFBundleIdentifier');
     const plistVersion = readPlistKey(plistPath, 'CFBundleShortVersionString');
@@ -61,10 +62,12 @@ try {
     const archs = execFileSync('/usr/bin/lipo', ['-archs', appBinary], { encoding: 'utf8' }).trim();
     assert.ok(archs.length > 0, 'lipo returned no architectures');
     report.archs = archs.split(/\s+/);
-    const dylibs = execFileSync('/usr/bin/otool', ['-L', appBinary], { encoding: 'utf8' })
-      .split('\n')
-      .filter(line => line.startsWith('\t'))
-      .map(line => line.trim().split(/\s+/)[0]);
+    const dylibs = [...new Set(
+      execFileSync('/usr/bin/otool', ['-arch', 'all', '-L', appBinary], { encoding: 'utf8' })
+        .split('\n')
+        .filter(line => line.startsWith('\t'))
+        .map(line => line.trim().split(/\s+/)[0])
+    )];
     const disallowed = dylibs.filter(lib => !/^(\/System\/Library\/|\/usr\/lib\/|@rpath\/|@executable_path\/)/.test(lib));
     assert.deepEqual(disallowed, [], `Binary links non-system dylibs: ${disallowed.join(', ')}`);
     report.checks.push(`binary architectures (${archs}) and clean system framework linkage`);

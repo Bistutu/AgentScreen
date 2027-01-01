@@ -3,7 +3,7 @@ import type { DisplaySession } from "../types/studio.ts";
 import { formatResolution } from "../lib/format.ts";
 import StudioIcon from "./StudioIcon.vue";
 
-defineProps<{
+const props = defineProps<{
   session: DisplaySession;
   busy?: boolean;
   t: (key: string, params?: Record<string, string | number> | readonly (string | number)[]) => string;
@@ -22,7 +22,7 @@ const emit = defineEmits<{
     role="dialog"
     aria-modal="true"
     data-testid="confirm-close-modal"
-    @click.self="emit('cancel')"
+    @click.self="!props.busy && emit('cancel')"
   >
     <div class="studio-modal w-full max-w-[360px] p-5 flex flex-col gap-4">
       <div class="flex items-start gap-3">

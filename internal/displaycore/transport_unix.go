@@ -3,6 +3,7 @@
 package displaycore
 
 import (
+	"bufio"
 	"context"
 	"encoding/json"
 	"errors"
@@ -19,10 +20,13 @@ import (
 )
 
 const (
-	defaultSocketTimeout = 16 * time.Second
-	defaultMaxPoolSize   = 4
-	defaultMaxConns      = 24
-	launchTimeout        = 5 * time.Second
+	defaultSocketTimeout     = 16 * time.Second
+	defaultEventWriteTimeout = 5 * time.Second
+	defaultIdleTTL           = 10 * time.Second
+	defaultMaxPoolSize       = 4
+	defaultMaxConns          = 24
+	defaultMaxSubs           = 16
+	launchTimeout            = 5 * time.Second
 )
 
 // LocalEndpoint locates the private per-user runtime directory and Unix domain socket.
@@ -52,9 +56,13 @@ func NewLocalEndpoint(dir string) (LocalEndpoint, error) {
 		}
 		resolved = fmt.Sprintf("%s/agentscreen-%d", tmp, os.Geteuid())
 	}
+	if !strings.HasPrefix(resolved, "/") || strings.ContainsRune(resolved, '\x00') {
+		return LocalEndpoint{}, NewFailure(CodeTransport, "Use a short, absolute AgentScreen runtime directory.")
+	}
+	// Clean trailing slashes before Lstat so symlinked directories are never dereferenced.
+	resolved = filepath.Clean(resolved)
 	ep := LocalEndpoint{Directory: resolved}
-	if !strings.HasPrefix(resolved, "/") || strings.ContainsRune(resolved, '\x00') ||
-		len(ep.SocketPath()) >= maxUnixSunPath {
+	if len(ep.SocketPath()) >= maxUnixSunPath {
 		return LocalEndpoint{}, NewFailure(CodeTransport, "Use a short, absolute AgentScreen runtime directory.")
 	}
 	if err := os.Mkdir(resolved, 0o700); err != nil && !errors.Is(err, os.ErrExist) {
@@ -70,20 +78,39 @@ func NewLocalEndpoint(dir string) (LocalEndpoint, error) {
 	return ep, nil
 }
 
-// LocalClientPool maintains up to 4 warm keep-alive UDS connections with transparent stale-FD retry
-// and flock-coordinated daemon auto-launch.
+type pooledConn struct {
+	conn     net.Conn
+	br       *bufio.Reader
+	lastUsed time.Time
+}
+
+func (pc *pooledConn) close() {
+	if pc.br != nil {
+		putBufioReader(pc.br)
+		pc.br = nil
+	}
+	if pc.conn != nil {
+		_ = pc.conn.Close()
+		pc.conn = nil
+	}
+}
+
+// LocalClientPool maintains up to 4 warm keep-alive UDS connections with idle TTL eviction,
+// idempotent stale-FD retry, and flock-coordinated daemon auto-launch.
 type LocalClientPool struct {
 	endpoint        LocalEndpoint
 	backendOverride BackendKind
 	maxPoolSize     int
+	idleTTL         time.Duration
 	connectedOnly   bool
 
-	mu      sync.Mutex
-	idle    []net.Conn
-	closed  bool
-	single  net.Conn
-	callMu  sync.Mutex // serializes calls on a single pre-connected net.Conn
-	exePath string     // optional override for tests
+	mu       sync.Mutex
+	idle     []pooledConn
+	closed   bool
+	single   net.Conn
+	singleBR *bufio.Reader
+	callMu   sync.Mutex // serializes calls on a single pre-connected net.Conn
+	exePath  string     // optional override for tests
 }
 
 // NewLocalClientPool creates a pooled UDS client for endpoint.
@@ -95,6 +122,7 @@ func NewLocalClientPool(endpoint LocalEndpoint, backendOverride BackendKind, max
 		endpoint:        endpoint,
 		backendOverride: backendOverride,
 		maxPoolSize:     maxPoolSize,
+		idleTTL:         defaultIdleTTL,
 	}
 }
 
@@ -104,6 +132,7 @@ func NewConnectedClientPool(conn net.Conn) *LocalClientPool {
 		connectedOnly: true,
 		maxPoolSize:   1,
 		single:        conn,
+		singleBR:      getBufioReader(conn),
 	}
 }
 
@@ -114,10 +143,15 @@ func (p *LocalClientPool) CloseAll() {
 	toClose := p.idle
 	p.idle = nil
 	single := p.single
+	singleBR := p.singleBR
 	p.single = nil
+	p.singleBR = nil
 	p.mu.Unlock()
-	for _, c := range toClose {
-		_ = c.Close()
+	for i := range toClose {
+		toClose[i].close()
+	}
+	if singleBR != nil {
+		putBufioReader(singleBR)
 	}
 	if single != nil {
 		_ = single.Close()
@@ -126,54 +160,86 @@ func (p *LocalClientPool) CloseAll() {
 
 // Call executes a single DisplayRequest over WireCodec v2 (transparently accepting legacy v1 replies).
 func (p *LocalClientPool) Call(req DisplayRequest, startIfNeeded bool) (DisplayResponse, error) {
+	return p.CallContext(context.Background(), req, startIfNeeded)
+}
+
+// CallContext executes a single DisplayRequest respecting ctx cancellation and deadlines.
+func (p *LocalClientPool) CallContext(ctx context.Context, req DisplayRequest, startIfNeeded bool) (DisplayResponse, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if ctx.Err() != nil {
+		return DisplayResponse{}, contextFailure(ctx)
+	}
 	if p.connectedOnly {
 		p.callMu.Lock()
 		defer p.callMu.Unlock()
 		p.mu.Lock()
 		conn := p.single
+		br := p.singleBR
 		p.mu.Unlock()
 		if conn == nil {
 			return DisplayResponse{}, NewFailure(CodeTransport, "Connected socket is closed.")
 		}
-		return exchangeV2(conn, req, true)
+		pc := pooledConn{conn: conn, br: br}
+		return exchangeV2(ctx, &pc, req, true)
 	}
 
 	// 1. Try reusing a warm keep-alive connection first.
-	if warm := p.borrow(); warm != nil {
-		res, err := exchangeV2(warm, req, req.Operation != OpStop)
+	if warm, ok := p.borrow(); ok {
+		keepAlive := req.Operation != OpStop
+		res, err := exchangeV2(ctx, &warm, req, keepAlive)
 		if err == nil {
-			if req.Operation != OpStop {
+			if keepAlive {
 				p.release(warm)
 			} else {
-				_ = warm.Close()
+				warm.close()
 			}
 			return res, nil
 		}
-		_ = warm.Close()
-		// Transparent single retry on stale keep-alive connection.
+		warm.close()
+		// Retry warm failures ONLY for idempotent read operations when ctx is still live.
+		if ctx.Err() != nil || !isIdempotentRead(req.Operation) {
+			return DisplayResponse{}, err
+		}
 	}
 
 	// 2. Open fresh connection (auto-launching daemon if requested).
-	conn, err := p.connectOrLaunch(startIfNeeded)
+	conn, err := p.connectOrLaunch(ctx, startIfNeeded)
 	if err != nil {
 		return DisplayResponse{}, err
 	}
+	pc := pooledConn{conn: conn, br: getBufioReader(conn)}
 	keepAlive := req.Operation != OpStop
-	res, err := exchangeV2(conn, req, keepAlive)
+	res, err := exchangeV2(ctx, &pc, req, keepAlive)
 	if err != nil {
-		_ = conn.Close()
+		pc.close()
 		return DisplayResponse{}, err
 	}
 	if keepAlive {
-		p.release(conn)
+		p.release(pc)
 	} else {
-		_ = conn.Close()
+		pc.close()
 	}
 	return res, nil
 }
 
+func isIdempotentRead(op Operation) bool {
+	return op == OpDoctor || op == OpList
+}
+
+func contextFailure(ctx context.Context) error {
+	if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+		return NewFailureWithOptions(CodeTimeout, "The request timed out.", "", true)
+	}
+	return NewFailure(CodeCancelled, "The request was cancelled.")
+}
+
 // OpenEventStream opens a dedicated push-event subscription connection over the endpoint.
 func (p *LocalClientPool) OpenEventStream(ctx context.Context, startIfNeeded bool) (<-chan DisplayEvent, <-chan error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	events := make(chan DisplayEvent, 32)
 	errs := make(chan error, 1)
 	if p.connectedOnly {
@@ -182,7 +248,7 @@ func (p *LocalClientPool) OpenEventStream(ctx context.Context, startIfNeeded boo
 		close(errs)
 		return events, errs
 	}
-	conn, err := p.connectOrLaunch(startIfNeeded)
+	conn, err := p.connectOrLaunch(ctx, startIfNeeded)
 	if err != nil {
 		errs <- err
 		close(events)
@@ -195,43 +261,64 @@ func (p *LocalClientPool) OpenEventStream(ctx context.Context, startIfNeeded boo
 // EventStreamOverConn sends OpSubscribe on conn and streams decoded DisplayEvents until EOF,
 // EventStopping, error, or ctx cancellation. Always closes conn when exiting.
 func EventStreamOverConn(ctx context.Context, conn net.Conn) (<-chan DisplayEvent, <-chan error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	events := make(chan DisplayEvent, 32)
 	errs := make(chan error, 1)
 
 	go func() {
 		defer close(events)
 		defer close(errs)
+		br := getBufioReader(conn)
+		defer putBufioReader(br)
 		defer func() { _ = conn.Close() }()
 
 		// Cancel blocking reads promptly when ctx is done.
-		stopWatch := make(chan struct{})
-		defer close(stopWatch)
-		go func() {
-			select {
-			case <-ctx.Done():
-				_ = conn.SetDeadline(time.Now())
-			case <-stopWatch:
-			}
-		}()
+		if ctx.Done() != nil {
+			stopWatch := make(chan struct{})
+			watchDone := make(chan struct{})
+			go func() {
+				defer close(watchDone)
+				select {
+				case <-ctx.Done():
+					_ = conn.SetDeadline(time.Now())
+				case <-stopWatch:
+				}
+			}()
+			defer func() {
+				close(stopWatch)
+				<-watchDone
+			}()
+		}
 
 		_ = conn.SetDeadline(time.Time{})
-		frame := EncodeRequestFrame(NewRequest(OpSubscribe), true)
-		if err := WriteRawFrame(conn, frame); err != nil {
+		bp, err := encodeRequestFrameBuf(NewRequest(OpSubscribe), true)
+		if err != nil {
+			if ctx.Err() == nil {
+				errs <- err
+			}
+			return
+		}
+		err = WriteRawFrame(conn, *bp)
+		putWireBuf(bp)
+		if err != nil {
 			if ctx.Err() == nil {
 				errs <- err
 			}
 			return
 		}
 
+		var scratch [512]byte
 		for {
-			incoming, err := ReadFrameOrEOF(conn, ResponseMetaLimit, 0)
+			incoming, ok, err := readFrameInto(br, ResponseMetaLimit, 0, scratch[:])
 			if err != nil {
 				if ctx.Err() == nil {
 					errs <- err
 				}
 				return
 			}
-			if incoming == nil {
+			if !ok {
 				return
 			}
 			if incoming.IsV2 {
@@ -287,31 +374,53 @@ func EventStreamOverConn(ctx context.Context, conn net.Conn) (<-chan DisplayEven
 	return events, errs
 }
 
-func (p *LocalClientPool) borrow() net.Conn {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	if p.closed || len(p.idle) == 0 {
-		return nil
+func (p *LocalClientPool) borrow() (pooledConn, bool) {
+	now := time.Now()
+	idleTTL := p.idleTTL
+	if idleTTL <= 0 {
+		idleTTL = defaultIdleTTL
 	}
-	last := len(p.idle) - 1
-	c := p.idle[last]
-	p.idle = p.idle[:last]
-	return c
+	var stale []pooledConn
+	p.mu.Lock()
+	var found pooledConn
+	var ok bool
+	for !p.closed && len(p.idle) > 0 {
+		last := len(p.idle) - 1
+		pc := p.idle[last]
+		p.idle[last] = pooledConn{}
+		p.idle = p.idle[:last]
+		if !pc.lastUsed.IsZero() && now.Sub(pc.lastUsed) > idleTTL {
+			stale = append(stale, pc)
+			continue
+		}
+		found = pc
+		ok = true
+		break
+	}
+	p.mu.Unlock()
+	for i := range stale {
+		stale[i].close()
+	}
+	return found, ok
 }
 
-func (p *LocalClientPool) release(c net.Conn) {
+func (p *LocalClientPool) release(pc pooledConn) {
+	pc.lastUsed = time.Now()
 	p.mu.Lock()
 	if p.closed || len(p.idle) >= p.maxPoolSize {
 		p.mu.Unlock()
-		_ = c.Close()
+		pc.close()
 		return
 	}
-	p.idle = append(p.idle, c)
+	p.idle = append(p.idle, pc)
 	p.mu.Unlock()
 }
 
-func (p *LocalClientPool) connectOrLaunch(startIfNeeded bool) (net.Conn, error) {
-	if c, err := connectOnce(p.endpoint); err != nil {
+func (p *LocalClientPool) connectOrLaunch(ctx context.Context, startIfNeeded bool) (net.Conn, error) {
+	if ctx.Err() != nil {
+		return nil, contextFailure(ctx)
+	}
+	if c, err := connectOnce(ctx, p.endpoint); err != nil {
 		return nil, err
 	} else if c != nil {
 		return c, nil
@@ -327,16 +436,26 @@ func (p *LocalClientPool) connectOrLaunch(startIfNeeded bool) (net.Conn, error) 
 
 	// Serialize cold-start daemon launches using launch.lock.
 	lockFD, err := syscall.Open(p.endpoint.LaunchLockPath(), syscall.O_RDWR|syscall.O_CREAT|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0o600)
-	if err == nil {
-		_ = syscall.Flock(lockFD, syscall.LOCK_EX)
-		defer func() {
-			_ = syscall.Flock(lockFD, syscall.LOCK_UN)
-			_ = syscall.Close(lockFD)
-		}()
+	if err != nil {
+		return nil, NewFailure(CodeTransport, fmt.Sprintf("Open AgentScreen launch lock failed: %v", err))
 	}
+	for {
+		if fErr := syscall.Flock(lockFD, syscall.LOCK_EX); fErr != nil {
+			if errors.Is(fErr, syscall.EINTR) {
+				continue
+			}
+			_ = syscall.Close(lockFD)
+			return nil, NewFailure(CodeTransport, fmt.Sprintf("Lock AgentScreen launch lock failed: %v", fErr))
+		}
+		break
+	}
+	defer func() {
+		_ = syscall.Flock(lockFD, syscall.LOCK_UN)
+		_ = syscall.Close(lockFD)
+	}()
 
 	// Re-check in case another process already launched the daemon.
-	if c, err := connectOnce(p.endpoint); err != nil {
+	if c, err := connectOnce(ctx, p.endpoint); err != nil {
 		return nil, err
 	} else if c != nil {
 		return c, nil
@@ -363,6 +482,7 @@ func (p *LocalClientPool) connectOrLaunch(startIfNeeded bool) (net.Conn, error) 
 	cmd.Stdin = nil
 	cmd.Stdout = nil
 	cmd.Stderr = nil
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
 	if startErr := cmd.Start(); startErr != nil {
 		return nil, NewFailure(CodeTransport, fmt.Sprintf("Could not start AgentScreen service: %v", startErr))
 	}
@@ -372,7 +492,7 @@ func (p *LocalClientPool) connectOrLaunch(startIfNeeded bool) (net.Conn, error) 
 	deadline := time.Now().Add(launchTimeout)
 	wait := 5 * time.Millisecond
 	for {
-		if c, err := connectOnce(p.endpoint); err != nil {
+		if c, err := connectOnce(ctx, p.endpoint); err != nil {
 			return nil, err
 		} else if c != nil {
 			return c, nil
@@ -380,7 +500,19 @@ func (p *LocalClientPool) connectOrLaunch(startIfNeeded bool) (net.Conn, error) 
 		if time.Now().After(deadline) {
 			break
 		}
-		time.Sleep(wait)
+		if ctx.Done() != nil {
+			timer := time.NewTimer(wait)
+			select {
+			case <-ctx.Done():
+				if !timer.Stop() {
+					<-timer.C
+				}
+				return nil, contextFailure(ctx)
+			case <-timer.C:
+			}
+		} else {
+			time.Sleep(wait)
+		}
 		wait = time.Duration(float64(wait) * 1.6)
 		if wait > 50*time.Millisecond {
 			wait = 50 * time.Millisecond
@@ -395,9 +527,14 @@ func (p *LocalClientPool) connectOrLaunch(startIfNeeded bool) (net.Conn, error) 
 	)
 }
 
-func connectOnce(endpoint LocalEndpoint) (net.Conn, error) {
-	conn, err := net.DialTimeout("unix", endpoint.SocketPath(), 2*time.Second)
+func connectOnce(ctx context.Context, endpoint LocalEndpoint) (net.Conn, error) {
+	var d net.Dialer
+	d.Timeout = 2 * time.Second
+	conn, err := d.DialContext(ctx, "unix", endpoint.SocketPath())
 	if err != nil {
+		if ctx.Err() != nil {
+			return nil, contextFailure(ctx)
+		}
 		if errors.Is(err, syscall.ENOENT) || errors.Is(err, syscall.ECONNREFUSED) {
 			return nil, nil
 		}
@@ -410,15 +547,56 @@ func connectOnce(endpoint LocalEndpoint) (net.Conn, error) {
 	return conn, nil
 }
 
-func exchangeV2(conn net.Conn, req DisplayRequest, keepAlive bool) (DisplayResponse, error) {
-	_ = conn.SetDeadline(time.Now().Add(defaultSocketTimeout))
-	frame := EncodeRequestFrame(req, keepAlive)
-	if err := WriteRawFrame(conn, frame); err != nil {
-		return DisplayResponse{}, err
+func exchangeV2(ctx context.Context, pc *pooledConn, req DisplayRequest, keepAlive bool) (DisplayResponse, error) {
+	deadline := time.Now().Add(defaultSocketTimeout)
+	if ctxDeadline, ok := ctx.Deadline(); ok && ctxDeadline.Before(deadline) {
+		deadline = ctxDeadline
 	}
-	incoming, err := ReadFrame(conn, ResponseMetaLimit, BinaryAttachmentLimit)
+	_ = pc.conn.SetDeadline(deadline)
+
+	if ctx.Done() != nil {
+		stopWatch := make(chan struct{})
+		watchDone := make(chan struct{})
+		go func() {
+			defer close(watchDone)
+			select {
+			case <-ctx.Done():
+				_ = pc.conn.SetDeadline(time.Now())
+			case <-stopWatch:
+			}
+		}()
+		defer func() {
+			close(stopWatch)
+			<-watchDone
+		}()
+	}
+
+	bp, err := encodeRequestFrameBuf(req, keepAlive)
 	if err != nil {
 		return DisplayResponse{}, err
+	}
+	err = WriteRawFrame(pc.conn, *bp)
+	putWireBuf(bp)
+	if err != nil {
+		if ctx.Err() != nil {
+			return DisplayResponse{}, contextFailure(ctx)
+		}
+		return DisplayResponse{}, err
+	}
+
+	var scratch [512]byte
+	incoming, ok, err := readFrameInto(pc.br, ResponseMetaLimit, BinaryAttachmentLimit, scratch[:])
+	if err != nil {
+		if ctx.Err() != nil {
+			return DisplayResponse{}, contextFailure(ctx)
+		}
+		return DisplayResponse{}, err
+	}
+	if !ok {
+		if ctx.Err() != nil {
+			return DisplayResponse{}, contextFailure(ctx)
+		}
+		return DisplayResponse{}, NewFailureWithOptions(CodeTransport, "AgentScreen closed the connection.", "", true)
 	}
 	if incoming.IsV2 {
 		if incoming.Kind != MsgResponse {
@@ -475,6 +653,9 @@ type LocalServer struct {
 	handler          RequestHandler
 	subscribeHandler SubscribeHandler
 	slots            chan struct{}
+	subSlots         chan struct{}
+	baseCtx          context.Context
+	baseCancel       context.CancelFunc
 
 	mu       sync.Mutex
 	listener net.Listener
@@ -511,12 +692,16 @@ func NewLocalServer(endpoint LocalEndpoint, maxConns int, handle RequestHandler,
 		_ = syscall.Close(lockFD)
 		return nil, NewFailure(CodeTransport, fmt.Sprintf("Secure the AgentScreen socket failed: %v", err))
 	}
+	baseCtx, baseCancel := context.WithCancel(context.Background())
 	ep := endpoint
 	return &LocalServer{
 		endpoint:         &ep,
 		handler:          handle,
 		subscribeHandler: sub,
 		slots:            make(chan struct{}, maxConns),
+		subSlots:         make(chan struct{}, defaultMaxSubs),
+		baseCtx:          baseCtx,
+		baseCancel:       baseCancel,
 		listener:         ln,
 		lockFD:           lockFD,
 		conns:            make(map[net.Conn]struct{}),
@@ -528,10 +713,14 @@ func NewHeadlessServer(maxConns int, handle RequestHandler, sub SubscribeHandler
 	if maxConns < 4 {
 		maxConns = defaultMaxConns
 	}
+	baseCtx, baseCancel := context.WithCancel(context.Background())
 	return &LocalServer{
 		handler:          handle,
 		subscribeHandler: sub,
 		slots:            make(chan struct{}, maxConns),
+		subSlots:         make(chan struct{}, defaultMaxSubs),
+		baseCtx:          baseCtx,
+		baseCancel:       baseCancel,
 		lockFD:           -1,
 		conns:            make(map[net.Conn]struct{}),
 	}
@@ -545,19 +734,38 @@ func (s *LocalServer) Start() {
 		s.mu.Unlock()
 		return
 	}
+	s.wg.Add(1)
 	s.mu.Unlock()
 
-	s.wg.Add(1)
 	go func() {
 		defer s.wg.Done()
+		var backoff time.Duration
 		for {
 			conn, err := ln.Accept()
 			if err != nil {
 				if s.isStopped() || errors.Is(err, net.ErrClosed) {
 					return
 				}
+				if backoff == 0 {
+					backoff = 5 * time.Millisecond
+				} else {
+					backoff *= 2
+					if backoff > 100*time.Millisecond {
+						backoff = 100 * time.Millisecond
+					}
+				}
+				timer := time.NewTimer(backoff)
+				select {
+				case <-s.baseCtx.Done():
+					if !timer.Stop() {
+						<-timer.C
+					}
+					return
+				case <-timer.C:
+				}
 				continue
 			}
+			backoff = 0
 			if !isLocalAccountConn(conn) {
 				_ = conn.Close()
 				continue
@@ -571,9 +779,17 @@ func (s *LocalServer) Start() {
 func (s *LocalServer) ServeConn(conn net.Conn) {
 	select {
 	case s.slots <- struct{}{}:
-	case <-time.After(2 * time.Second):
-		_ = conn.Close()
-		return
+	default:
+		timer := time.NewTimer(2 * time.Second)
+		select {
+		case s.slots <- struct{}{}:
+			if !timer.Stop() {
+				<-timer.C
+			}
+		case <-timer.C:
+			_ = conn.Close()
+			return
+		}
 	}
 	s.mu.Lock()
 	if s.stopped {
@@ -583,24 +799,31 @@ func (s *LocalServer) ServeConn(conn net.Conn) {
 		return
 	}
 	s.conns[conn] = struct{}{}
+	s.wg.Add(1)
 	s.mu.Unlock()
 
-	s.wg.Add(1)
 	go func() {
 		defer s.wg.Done()
+		slotHeld := true
+		releaseSlot := func() {
+			if slotHeld {
+				slotHeld = false
+				<-s.slots
+			}
+		}
 		defer func() {
 			s.mu.Lock()
 			delete(s.conns, conn)
 			s.mu.Unlock()
 			_ = conn.Close()
-			<-s.slots
+			releaseSlot()
 		}()
-		s.serveLoop(conn)
+		s.serveLoop(conn, releaseSlot)
 	}()
 }
 
-// Stop closes the listener, unlinks the socket, closes active connections, releases server.lock,
-// and waits briefly for workers to exit.
+// Stop closes the listener, unlinks the socket, closes active connections, waits for workers
+// to exit, and then releases server.lock.
 func (s *LocalServer) Stop() {
 	s.mu.Lock()
 	if s.stopped {
@@ -618,6 +841,9 @@ func (s *LocalServer) Stop() {
 	}
 	s.mu.Unlock()
 
+	if s.baseCancel != nil {
+		s.baseCancel()
+	}
 	if s.endpoint != nil {
 		_ = os.Remove(s.endpoint.SocketPath())
 	}
@@ -627,11 +853,11 @@ func (s *LocalServer) Stop() {
 	for _, c := range active {
 		_ = c.Close()
 	}
+	s.wg.Wait()
 	if lockFD >= 0 {
 		_ = syscall.Flock(lockFD, syscall.LOCK_UN)
 		_ = syscall.Close(lockFD)
 	}
-	s.wg.Wait()
 }
 
 func (s *LocalServer) isStopped() bool {
@@ -641,18 +867,22 @@ func (s *LocalServer) isStopped() bool {
 	return st
 }
 
-func (s *LocalServer) serveLoop(conn net.Conn) {
+func (s *LocalServer) serveLoop(conn net.Conn, releaseRPCSlot func()) {
+	br := getBufioReader(conn)
+	defer putBufioReader(br)
+	var scratch [512]byte
+
 	for {
 		_ = conn.SetDeadline(time.Now().Add(defaultSocketTimeout))
-		incoming, err := ReadFrameOrEOF(conn, RequestMetaLimit, 0)
-		if err != nil || incoming == nil {
+		incoming, ok, err := readFrameInto(br, RequestMetaLimit, 0, scratch[:])
+		if err != nil || !ok {
 			return
 		}
 
 		if incoming.IsV2 {
 			if incoming.Kind != MsgRequest {
 				res := DisplayResponse{Error: NewFailure(CodeTransport, "Expected a request frame.")}
-				_ = WritePacket(conn, EncodeResponseParts(res, false))
+				s.writeResponseV2(conn, res, false)
 				return
 			}
 			req, decErr := DecodeRequestPayload(incoming.Meta)
@@ -662,16 +892,19 @@ func (s *LocalServer) serveLoop(conn net.Conn) {
 					df = NewFailure(CodeInvalidInput, decErr.Error())
 				}
 				res := DisplayResponse{Error: df}
-				_ = WritePacket(conn, EncodeResponseParts(res, false))
+				s.writeResponseV2(conn, res, false)
 				return
 			}
 			if req.Operation == OpSubscribe {
-				s.serveSubscription(conn, true)
+				releaseRPCSlot()
+				s.enterSubscription(conn, true)
 				return
 			}
+			// Refresh deadline after reading the keep-alive request before running handler & writing reply.
+			_ = conn.SetDeadline(time.Now().Add(defaultSocketTimeout))
 			keepAlive := (incoming.Flags&FlagKeepAlive) != 0 && req.Operation != OpStop
-			res := s.handler(context.Background(), req)
-			if err := WritePacket(conn, EncodeResponseParts(res, keepAlive)); err != nil {
+			res := s.handler(s.baseCtx, req)
+			if err := s.writeResponseV2(conn, res, keepAlive); err != nil {
 				return
 			}
 			if !keepAlive {
@@ -688,10 +921,12 @@ func (s *LocalServer) serveLoop(conn net.Conn) {
 				return
 			}
 			if req.Operation == OpSubscribe {
-				s.serveSubscription(conn, false)
+				releaseRPCSlot()
+				s.enterSubscription(conn, false)
 				return
 			}
-			res := s.handler(context.Background(), req)
+			_ = conn.SetDeadline(time.Now().Add(defaultSocketTimeout))
+			res := s.handler(s.baseCtx, req)
 			raw, err := MarshalJSONCompact(res)
 			if err != nil {
 				return
@@ -702,11 +937,34 @@ func (s *LocalServer) serveLoop(conn net.Conn) {
 	}
 }
 
+func (s *LocalServer) writeResponseV2(conn net.Conn, res DisplayResponse, keepAlive bool) error {
+	bp, pkt := encodeResponsePartsBuf(res, keepAlive)
+	err := WritePacket(conn, pkt)
+	putWireBuf(bp)
+	return err
+}
+
+func (s *LocalServer) enterSubscription(conn net.Conn, isV2 bool) {
+	select {
+	case s.subSlots <- struct{}{}:
+		defer func() { <-s.subSlots }()
+	default:
+		res := DisplayResponse{Error: NewFailureWithOptions(CodeBusy, "Too many active event subscriptions.", "", true)}
+		if isV2 {
+			_ = s.writeResponseV2(conn, res, false)
+		} else if raw, err := MarshalJSONCompact(res); err == nil {
+			_ = WriteLegacyJSON(conn, raw, LegacyJSONResponseLimit)
+		}
+		return
+	}
+	s.serveSubscription(conn, isV2)
+}
+
 func (s *LocalServer) serveSubscription(conn net.Conn, isV2 bool) {
 	if s.subscribeHandler == nil {
 		res := DisplayResponse{Error: NewFailure(CodeUnavailable, "Subscriptions are not enabled.")}
 		if isV2 {
-			_ = WritePacket(conn, EncodeResponseParts(res, false))
+			_ = s.writeResponseV2(conn, res, false)
 		} else if raw, err := MarshalJSONCompact(res); err == nil {
 			_ = WriteLegacyJSON(conn, raw, LegacyJSONResponseLimit)
 		}
@@ -734,12 +992,18 @@ func (s *LocalServer) serveSubscription(conn net.Conn, isV2 bool) {
 		select {
 		case <-peerClosed:
 			return
+		case <-s.baseCtx.Done():
+			return
 		case ev, ok := <-ch:
 			if !ok {
 				return
 			}
+			_ = conn.SetWriteDeadline(time.Now().Add(defaultEventWriteTimeout))
 			if isV2 {
-				if err := WriteRawFrame(conn, EncodeEventFrame(ev)); err != nil {
+				bp := encodeEventFrameBuf(ev)
+				err := WriteRawFrame(conn, *bp)
+				putWireBuf(bp)
+				if err != nil {
 					return
 				}
 			} else {
@@ -770,8 +1034,7 @@ func NewLocalRPCClient(pool *LocalClientPool) *LocalRPCClient {
 }
 
 func (c *LocalRPCClient) Doctor(ctx context.Context) (DisplayDoctor, error) {
-	_ = ctx
-	res, err := c.Pool.Call(NewRequest(OpDoctor), true)
+	res, err := c.Pool.CallContext(ctx, NewRequest(OpDoctor), true)
 	if err != nil {
 		return DisplayDoctor{}, err
 	}
@@ -785,8 +1048,7 @@ func (c *LocalRPCClient) Doctor(ctx context.Context) (DisplayDoctor, error) {
 }
 
 func (c *LocalRPCClient) List(ctx context.Context, startIfNeeded bool) ([]DisplaySession, uint64, error) {
-	_ = ctx
-	res, err := c.Pool.Call(NewRequest(OpList), startIfNeeded)
+	res, err := c.Pool.CallContext(ctx, NewRequest(OpList), startIfNeeded)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -801,7 +1063,6 @@ func (c *LocalRPCClient) List(ctx context.Context, startIfNeeded bool) ([]Displa
 }
 
 func (c *LocalRPCClient) Create(ctx context.Context, name *string, size PixelSize, ttl *int, hiDPI bool) (DisplaySession, error) {
-	_ = ctx
 	req := NewRequest(OpCreate)
 	req.Name = name
 	req.Size = &size
@@ -809,7 +1070,7 @@ func (c *LocalRPCClient) Create(ctx context.Context, name *string, size PixelSiz
 	if hiDPI {
 		req.HiDPI = &hiDPI
 	}
-	res, err := c.Pool.Call(req, true)
+	res, err := c.Pool.CallContext(ctx, req, true)
 	if err != nil {
 		return DisplaySession{}, err
 	}
@@ -823,10 +1084,9 @@ func (c *LocalRPCClient) Create(ctx context.Context, name *string, size PixelSiz
 }
 
 func (c *LocalRPCClient) Close(ctx context.Context, id string) (DisplaySession, error) {
-	_ = ctx
 	req := NewRequest(OpClose)
 	req.ID = id
-	res, err := c.Pool.Call(req, true)
+	res, err := c.Pool.CallContext(ctx, req, true)
 	if err != nil {
 		return DisplaySession{}, err
 	}
@@ -840,8 +1100,7 @@ func (c *LocalRPCClient) Close(ctx context.Context, id string) (DisplaySession, 
 }
 
 func (c *LocalRPCClient) CloseAll(ctx context.Context) ([]DisplaySession, error) {
-	_ = ctx
-	res, err := c.Pool.Call(NewRequest(OpCloseAll), true)
+	res, err := c.Pool.CallContext(ctx, NewRequest(OpCloseAll), true)
 	if err != nil {
 		return nil, err
 	}
@@ -852,7 +1111,6 @@ func (c *LocalRPCClient) CloseAll(ctx context.Context) ([]DisplaySession, error)
 }
 
 func (c *LocalRPCClient) Renew(ctx context.Context, id string, ttl *int, persist bool) (DisplaySession, error) {
-	_ = ctx
 	req := NewRequest(OpRenew)
 	req.ID = id
 	if persist {
@@ -860,7 +1118,7 @@ func (c *LocalRPCClient) Renew(ctx context.Context, id string, ttl *int, persist
 	} else {
 		req.TTL = ttl
 	}
-	res, err := c.Pool.Call(req, true)
+	res, err := c.Pool.CallContext(ctx, req, true)
 	if err != nil {
 		return DisplaySession{}, err
 	}
@@ -874,11 +1132,10 @@ func (c *LocalRPCClient) Renew(ctx context.Context, id string, ttl *int, persist
 }
 
 func (c *LocalRPCClient) Screenshot(ctx context.Context, id string, outputPath *string) (DisplayResponse, error) {
-	_ = ctx
 	req := NewRequest(OpScreenshot)
 	req.ID = id
 	req.OutputPath = outputPath
-	res, err := c.Pool.Call(req, true)
+	res, err := c.Pool.CallContext(ctx, req, true)
 	if err != nil {
 		return DisplayResponse{}, err
 	}
@@ -889,7 +1146,6 @@ func (c *LocalRPCClient) Screenshot(ctx context.Context, id string, outputPath *
 }
 
 func (c *LocalRPCClient) Move(ctx context.Context, id string, pid int32, window *int, title *string, fitIfNeeded bool) (DisplaySession, error) {
-	_ = ctx
 	req := NewRequest(OpMove)
 	req.ID = id
 	req.PID = &pid
@@ -898,7 +1154,7 @@ func (c *LocalRPCClient) Move(ctx context.Context, id string, pid int32, window 
 	if fitIfNeeded {
 		req.FitIfNeeded = &fitIfNeeded
 	}
-	res, err := c.Pool.Call(req, true)
+	res, err := c.Pool.CallContext(ctx, req, true)
 	if err != nil {
 		return DisplaySession{}, err
 	}
@@ -912,12 +1168,11 @@ func (c *LocalRPCClient) Move(ctx context.Context, id string, pid int32, window 
 }
 
 func (c *LocalRPCClient) Stop(ctx context.Context, force bool) error {
-	_ = ctx
 	req := NewRequest(OpStop)
 	if force {
 		req.Force = &force
 	}
-	res, err := c.Pool.Call(req, false)
+	res, err := c.Pool.CallContext(ctx, req, false)
 	if err != nil {
 		return err
 	}

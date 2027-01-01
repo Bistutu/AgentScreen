@@ -23,6 +23,7 @@ export interface CreateDisplayRequest {
   width: number;
   height: number;
   ttlSeconds?: number;
+  persist?: boolean;
   hiDPI: boolean;
 }
 
@@ -141,6 +142,9 @@ export interface StudioState {
   frameSeqs: Record<string, number>;
   appearance: Appearance;
   language: Language;
+  selectedSessionId: string;
+  layoutMode: LayoutMode;
+  sidebarOpen: boolean;
   connectionError: ConnectionError | null;
   version?: string;
   revision: number;
@@ -163,7 +167,10 @@ export const StudioService = {
   copyText: bind<[string], void>("StudioService.CopyText", (text: string) => [text]),
   /** CreateDisplay creates a new virtual display session and selects it in Stage view. */
   createDisplay: bind<[CreateDisplayRequest], DisplaySession>("StudioService.CreateDisplay", (req: CreateDisplayRequest) => [req]),
-  /** FocusStudio focuses the main Studio window and optionally selects sessionId. */
+  /**
+   * FocusStudio focuses the main Studio window and optionally selects sessionId.
+   * Preserves the current SidebarOpen preference and avoids redundant reconciles.
+   */
   focusStudio: bind<[string], void>("StudioService.FocusStudio", (sessionId: string) => [sessionId]),
   /** GetState returns the current StudioState snapshot. */
   getState: bind<[], StudioState>("StudioService.GetState", () => []),

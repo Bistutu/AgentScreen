@@ -2,12 +2,16 @@ package app
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -104,28 +108,35 @@ type StudioService struct {
 	runCancel context.CancelFunc
 	subCancel context.CancelFunc
 	started   bool
-	closed    bool
+	closed    atomic.Bool
 
 	// Reactive state snapshot source-of-truth.
-	connected       bool
-	sessions        []displaycore.DisplaySession
-	doctor          *displaycore.DisplayDoctor
-	localSRGranted  bool
-	localAXGranted  bool
-	streamSettings  StreamSettings
-	pausedIDs       map[string]bool
-	popoutIDs       map[string]bool
-	popoutVisible   map[string]bool
-	frameSeqs       map[string]uint64
-	appearance      Appearance
-	language        Language
-	connectionError *ConnectionError
-	revision        uint64
+	connected         bool
+	sessions          []displaycore.DisplaySession
+	optimisticCreated map[string]struct{}
+	doctor            *displaycore.DisplayDoctor
+	localSRGranted    bool
+	localAXGranted    bool
+	streamSettings    StreamSettings
+	pausedIDs         map[string]bool
+	popoutIDs         map[string]bool
+	popoutVisible     map[string]bool
+	frameSeqs         sync.Map // map[string]*atomic.Uint64 for lock-free hot-path updates
+	appearance        Appearance
+	language          Language
+	connectionError   *ConnectionError
+	studioRevision    uint64
+	daemonRevision    uint64
 
 	// View routing state for dynamic sink throttling.
 	windowVisible bool
 	activeView    ActiveViewState
 	reconcileMu   sync.Mutex
+
+	// Async non-blocking MyGo PreviewFrameEvent emitter.
+	frameEmitOnce sync.Once
+	frameEmitStop chan struct{}
+	frameEmitCh   chan PreviewFrameTick
 
 	// Listeners and desktop shell callbacks.
 	stateSubsMu sync.RWMutex
@@ -196,34 +207,36 @@ func NewStudioService(opts ServiceOptions) (*StudioService, error) {
 	}
 
 	svc := &StudioService{
-		version:        ver,
-		configDir:      cfgDir,
-		saveDir:        saveDir,
-		runtimeDir:     runtimeDir,
-		backendKind:    resolvedBackend,
-		directMode:     direct,
-		emitMyGoEvents: opts.EmitMyGoEvents,
-		headless:       opts.Headless,
-		clock:          clock,
-		mockCfg:        opts.MockConfig,
-		components:     comp,
-		hub:            hub,
-		hooks:          opts.Hooks,
-		sessions:       []displaycore.DisplaySession{},
-		streamSettings: streamSettings,
-		pausedIDs:      make(map[string]bool),
-		popoutIDs:      make(map[string]bool),
-		popoutVisible:  make(map[string]bool),
-		frameSeqs:      make(map[string]uint64),
-		appearance:     prefs.Appearance,
-		language:       prefs.Language,
-		windowVisible:  true,
+		version:           ver,
+		configDir:         cfgDir,
+		saveDir:           saveDir,
+		runtimeDir:        runtimeDir,
+		backendKind:       resolvedBackend,
+		directMode:        direct,
+		emitMyGoEvents:    opts.EmitMyGoEvents,
+		headless:          opts.Headless,
+		clock:             clock,
+		mockCfg:           opts.MockConfig,
+		components:        comp,
+		hub:               hub,
+		hooks:             opts.Hooks,
+		sessions:          []displaycore.DisplaySession{},
+		optimisticCreated: make(map[string]struct{}),
+		streamSettings:    streamSettings,
+		pausedIDs:         make(map[string]bool),
+		popoutIDs:         make(map[string]bool),
+		popoutVisible:     make(map[string]bool),
+		appearance:        prefs.Appearance,
+		language:          prefs.Language,
+		windowVisible:     true,
 		activeView: ActiveViewState{
 			Mode:        LayoutStage,
 			SidebarOpen: true,
 		},
-		stateSubs: make(map[uint64]func([]byte)),
-		frameSubs: make(map[uint64]func([]byte)),
+		frameEmitStop: make(chan struct{}),
+		frameEmitCh:   make(chan PreviewFrameTick, 64),
+		stateSubs:     make(map[uint64]func([]byte)),
+		frameSubs:     make(map[uint64]func([]byte)),
 	}
 
 	if opts.Client != nil {
@@ -257,16 +270,23 @@ func StartService(svc *StudioService, ctx context.Context) error {
 		ctx = context.Background()
 	}
 	svc.mu.Lock()
+	if svc.closed.Load() {
+		svc.mu.Unlock()
+		return errors.New("studio service is closed")
+	}
 	if svc.started {
 		svc.mu.Unlock()
 		return nil
 	}
 	svc.runCtx, svc.runCancel = context.WithCancel(ctx)
 	svc.started = true
-	svc.closed = false
 	runCtx := svc.runCtx
+	emitMyGo := svc.emitMyGoEvents
 	svc.mu.Unlock()
 
+	if emitMyGo {
+		go svc.runFrameEventEmitter()
+	}
 	_, err := svc.Refresh(true, true)
 	svc.startEventSubscription(runCtx)
 	return err
@@ -277,12 +297,10 @@ func CloseService(svc *StudioService) error {
 	if svc == nil {
 		return nil
 	}
-	svc.mu.Lock()
-	if svc.closed {
-		svc.mu.Unlock()
+	if !svc.closed.CompareAndSwap(false, true) {
 		return nil
 	}
-	svc.closed = true
+	svc.mu.Lock()
 	runCancel := svc.runCancel
 	subCancel := svc.subCancel
 	svc.runCancel = nil
@@ -292,6 +310,7 @@ func CloseService(svc *StudioService) error {
 	pool := svc.localPool
 	svc.mu.Unlock()
 
+	svc.frameEmitOnce.Do(func() { close(svc.frameEmitStop) })
 	if subCancel != nil {
 		subCancel()
 	}
@@ -323,6 +342,16 @@ func LatestPreviewFrame(svc *StudioService, sessionID string) ([]byte, stream.Fr
 	return svc.hub.LatestFrame(sessionID)
 }
 
+// LatestPreviewPacketPinned returns the latest preview packet matching format ("aspf" | "jpeg")
+// and baseSeq. When unchanged is true, callers should emit 204 No Content with X-Frame-Seq.
+// If release is non-nil, callers must invoke it after finishing reads of data.
+func LatestPreviewPacketPinned(svc *StudioService, sessionID string, baseSeq uint64, format string) (data []byte, meta stream.FrameMeta, encoding string, unchanged bool, release func(), found bool) {
+	if svc == nil || svc.hub == nil {
+		return nil, stream.FrameMeta{}, "", false, nil, false
+	}
+	return svc.hub.LatestPacketPinned(sessionID, baseSeq, format)
+}
+
 // StreamMetrics returns diagnostic capture metrics for sessionID.
 func StreamMetrics(svc *StudioService, sessionID string) (stream.StreamMetrics, bool) {
 	if svc == nil || svc.hub == nil {
@@ -340,52 +369,61 @@ func ActiveView(svc *StudioService) ActiveViewState {
 
 // BuildTraySummary builds a lightweight scalar summary for the macOS menu bar tray.
 func BuildTraySummary(svc *StudioService) TraySummary {
-	svc.mu.RLock()
-	defer svc.mu.RUnlock()
+	return buildTraySummaryFromState(svc.GetState())
+}
 
-	backend := string(svc.backendKind)
-	if svc.doctor != nil && svc.doctor.Backend != "" {
-		backend = string(svc.doctor.ResolvedBackend())
+func buildTraySummaryFromState(st StudioState) TraySummary {
+	backend := ""
+	if st.Doctor != nil && st.Doctor.Backend != "" {
+		backend = string(st.Doctor.Backend)
 	}
-	items := make([]TraySessionItem, 0, len(svc.sessions))
-	for _, s := range svc.sessions {
+	pausedMap := make(map[string]bool, len(st.PausedSessionIDs))
+	for _, id := range st.PausedSessionIDs {
+		pausedMap[id] = true
+	}
+	popoutMap := make(map[string]bool, len(st.PopoutSessionIDs))
+	for _, id := range st.PopoutSessionIDs {
+		popoutMap[id] = true
+	}
+	items := make([]TraySessionItem, 0, len(st.Sessions))
+	for _, s := range st.Sessions {
 		sf := 1
 		if s.ScaleFactor != nil {
 			sf = *s.ScaleFactor
 		}
 		var exp *time.Time
 		if s.ExpiresAt != nil {
-			t := *s.ExpiresAt
-			exp = &t
+			if parsed, err := time.Parse(time.RFC3339Nano, *s.ExpiresAt); err == nil {
+				exp = &parsed
+			}
 		}
 		items = append(items, TraySessionItem{
 			ID:          s.ID,
 			Name:        s.Name,
 			Width:       s.Size.Width,
 			Height:      s.Size.Height,
-			Online:      s.Online(),
-			HiDPI:       s.IsHiDPI(),
-			Paused:      svc.streamSettings.Paused || svc.pausedIDs[s.ID],
-			PopoutOpen:  svc.popoutIDs[s.ID],
+			Online:      s.Online,
+			HiDPI:       s.HiDPI,
+			Paused:      st.StreamSettings.Paused || pausedMap[s.ID],
+			PopoutOpen:  popoutMap[s.ID],
 			ExpiresAt:   exp,
 			ScaleFactor: sf,
 		})
 	}
-	popouts := sortedTrueKeys(svc.popoutIDs)
 	errMsg := ""
-	if svc.connectionError != nil {
-		errMsg = svc.connectionError.Message
+	if st.ConnectionError != nil {
+		errMsg = st.ConnectionError.Message
 	}
 	return TraySummary{
-		Connected:       svc.connected,
+		Connected:       st.Connected,
 		Backend:         backend,
-		ActiveCount:     len(svc.sessions),
+		ActiveCount:     len(st.Sessions),
 		MaxDisplays:     displaycore.MaximumDisplays,
-		SelectedID:      svc.activeView.SelectedSessionID,
-		Paused:          svc.streamSettings.Paused,
+		SelectedID:      st.SelectedSessionID,
+		Paused:          st.StreamSettings.Paused,
 		Sessions:        items,
-		PopoutIDs:       popouts,
-		Language:        svc.language,
+		PopoutIDs:       append([]string(nil), st.PopoutSessionIDs...),
+		Language:        st.Language,
 		ConnectionError: errMsg,
 	}
 }
@@ -405,7 +443,21 @@ func SetWindowVisible(svc *StudioService, visible bool) {
 
 // SetPopoutVisible marks a pop-out window's visibility and reconciles stream sinks for that session.
 func SetPopoutVisible(svc *StudioService, sessionID string, visible bool) {
+	if sessionID == "" {
+		return
+	}
 	svc.mu.Lock()
+	found := false
+	for i := range svc.sessions {
+		if svc.sessions[i].ID == sessionID {
+			found = true
+			break
+		}
+	}
+	if !found && visible {
+		svc.mu.Unlock()
+		return
+	}
 	if visible {
 		svc.popoutVisible[sessionID] = true
 		svc.popoutIDs[sessionID] = true
@@ -534,6 +586,61 @@ func SubscribeRawFrame(svc *StudioService, fn func([]byte)) func() {
 
 // --- StudioService MyGo-bound RPC methods (23 methods matching frontend/src/mygo.ts) ---
 
+func (s *StudioService) getClient() displaycore.DisplayClient {
+	s.mu.RLock()
+	c := s.client
+	s.mu.RUnlock()
+	return c
+}
+
+func (s *StudioService) setFrameSeq(sessionID string, seq uint64) {
+	if existing, ok := s.frameSeqs.Load(sessionID); ok {
+		ctr := existing.(*atomic.Uint64)
+		for {
+			cur := ctr.Load()
+			if seq <= cur || ctr.CompareAndSwap(cur, seq) {
+				return
+			}
+		}
+	}
+	ctr := &atomic.Uint64{}
+	ctr.Store(seq)
+	if actual, loaded := s.frameSeqs.LoadOrStore(sessionID, ctr); loaded {
+		ac := actual.(*atomic.Uint64)
+		for {
+			cur := ac.Load()
+			if seq <= cur || ac.CompareAndSwap(cur, seq) {
+				return
+			}
+		}
+	}
+}
+
+func (s *StudioService) deleteFrameSeq(sessionID string) {
+	s.frameSeqs.Delete(sessionID)
+}
+
+func (s *StudioService) clearFrameSeqs() {
+	s.frameSeqs.Range(func(k, _ any) bool {
+		s.frameSeqs.Delete(k)
+		return true
+	})
+}
+
+func (s *StudioService) runFrameEventEmitter() {
+	for {
+		select {
+		case <-s.frameEmitStop:
+			return
+		case tick := <-s.frameEmitCh:
+			if s.closed.Load() {
+				return
+			}
+			_ = PreviewFrameEvent.Broadcast(tick)
+		}
+	}
+}
+
 // GetState returns the current StudioState snapshot.
 func (s *StudioService) GetState() StudioState {
 	s.mu.RLock()
@@ -546,11 +653,13 @@ func (s *StudioService) Refresh(startIfNeeded bool, includeDoctor bool) (StudioS
 	ctx, cancel := s.callContext()
 	defer cancel()
 
-	sessions, rev, err := s.client.List(ctx, startIfNeeded)
+	client := s.getClient()
+	sessions, rev, err := client.List(ctx, startIfNeeded)
 	if err != nil {
 		s.mu.Lock()
 		s.connected = false
 		s.connectionError = toConnectionError(err)
+		s.studioRevision++
 		snap := s.snapshotLocked()
 		s.mu.Unlock()
 		s.publishStateSnapshot(snap)
@@ -559,7 +668,7 @@ func (s *StudioService) Refresh(startIfNeeded bool, includeDoctor bool) (StudioS
 
 	var doc *displaycore.DisplayDoctor
 	if includeDoctor {
-		if d, docErr := s.client.Doctor(ctx); docErr == nil {
+		if d, docErr := client.Doctor(ctx); docErr == nil {
 			doc = &d
 		}
 	}
@@ -569,9 +678,9 @@ func (s *StudioService) Refresh(startIfNeeded bool, includeDoctor bool) (StudioS
 	s.connected = true
 	s.connectionError = nil
 	s.sessions = cloneCoreSessions(sessions)
-	if rev > s.revision {
-		s.revision = rev
-	}
+	clear(s.optimisticCreated)
+	s.daemonRevision = rev
+	s.studioRevision++
 	if doc != nil {
 		s.doctor = doc
 	}
@@ -620,18 +729,23 @@ func (s *StudioService) CreateDisplay(req CreateDisplayRequest) (DisplaySession,
 	if err := size.Validate(); err != nil {
 		return DisplaySession{}, displaycore.NewFailure(displaycore.CodeInvalidInput, err.Error())
 	}
+	if req.TTLSeconds != nil && *req.TTLSeconds <= 0 {
+		return DisplaySession{}, displaycore.NewFailure(displaycore.CodeInvalidInput, "TTL seconds must be positive.")
+	}
 	var namePtr *string
 	if trimmed := strings.TrimSpace(req.Name); trimmed != "" {
 		namePtr = &trimmed
 	}
 	var ttlPtr *int
-	if req.TTLSeconds != nil && *req.TTLSeconds > 0 {
+	if req.Persist {
+		ttlPtr = nil
+	} else if req.TTLSeconds != nil {
 		v := *req.TTLSeconds
 		if v > displaycore.MaximumTTL {
 			v = displaycore.MaximumTTL
 		}
 		ttlPtr = &v
-	} else if req.TTLSeconds == nil {
+	} else {
 		def := defaultDisplayTTLSeconds
 		ttlPtr = &def
 	}
@@ -639,7 +753,7 @@ func (s *StudioService) CreateDisplay(req CreateDisplayRequest) (DisplaySession,
 	ctx, cancel := s.callContext()
 	defer cancel()
 
-	created, err := s.client.Create(ctx, namePtr, size, ttlPtr, req.HiDPI)
+	created, err := s.getClient().Create(ctx, namePtr, size, ttlPtr, req.HiDPI)
 	if err != nil {
 		return DisplaySession{}, err
 	}
@@ -648,8 +762,9 @@ func (s *StudioService) CreateDisplay(req CreateDisplayRequest) (DisplaySession,
 	s.connected = true
 	s.connectionError = nil
 	s.upsertSessionLocked(created)
+	s.optimisticCreated[created.ID] = struct{}{}
 	s.activeView.SelectedSessionID = created.ID
-	s.revision++
+	s.studioRevision++
 	snap := s.snapshotLocked()
 	s.mu.Unlock()
 
@@ -663,18 +778,19 @@ func (s *StudioService) CloseDisplay(sessionId string) (StudioState, error) {
 	ctx, cancel := s.callContext()
 	defer cancel()
 
-	if _, err := s.client.Close(ctx, sessionId); err != nil {
+	if _, err := s.getClient().Close(ctx, sessionId); err != nil {
 		return s.GetState(), err
 	}
 
 	s.mu.Lock()
 	s.removeSessionLocked(sessionId)
+	delete(s.optimisticCreated, sessionId)
 	delete(s.pausedIDs, sessionId)
 	delete(s.popoutIDs, sessionId)
 	delete(s.popoutVisible, sessionId)
-	delete(s.frameSeqs, sessionId)
+	s.deleteFrameSeq(sessionId)
 	s.ensureValidSelectionLocked()
-	s.revision++
+	s.studioRevision++
 	onClosePopout := s.onClosePopout
 	snap := s.snapshotLocked()
 	s.mu.Unlock()
@@ -699,6 +815,7 @@ func (s *StudioService) RecreateDisplay(sessionId string) (DisplaySession, error
 			break
 		}
 	}
+	now := s.clock.Now()
 	s.mu.RUnlock()
 
 	if prev == nil {
@@ -712,7 +829,7 @@ func (s *StudioService) RecreateDisplay(sessionId string) (DisplaySession, error
 		HiDPI:  prev.IsHiDPI(),
 	}
 	if prev.ExpiresAt != nil {
-		rem := int(time.Until(*prev.ExpiresAt).Seconds())
+		rem := int(prev.ExpiresAt.Sub(now).Seconds())
 		if rem < 60 {
 			rem = defaultDisplayTTLSeconds
 		}
@@ -721,9 +838,7 @@ func (s *StudioService) RecreateDisplay(sessionId string) (DisplaySession, error
 		}
 		req.TTLSeconds = &rem
 	} else {
-		// Persist: explicit 0 sentinel skips default TTL.
-		zero := 0
-		req.TTLSeconds = &zero
+		req.Persist = true
 	}
 
 	_, closeErr := s.CloseDisplay(sessionId)
@@ -756,14 +871,14 @@ func (s *StudioService) RenewDisplay(sessionId string, addSeconds int) (DisplayS
 	ctx, cancel := s.callContext()
 	defer cancel()
 
-	updated, err := s.client.Renew(ctx, sessionId, &newTTL, false)
+	updated, err := s.getClient().Renew(ctx, sessionId, &newTTL, false)
 	if err != nil {
 		return DisplaySession{}, err
 	}
 
 	s.mu.Lock()
 	s.upsertSessionLocked(updated)
-	s.revision++
+	s.studioRevision++
 	snap := s.snapshotLocked()
 	s.mu.Unlock()
 
@@ -774,19 +889,25 @@ func (s *StudioService) RenewDisplay(sessionId string, addSeconds int) (DisplayS
 // SetStreamSettings updates global preview capture parameters and persists them atomically.
 func (s *StudioService) SetStreamSettings(settings StreamSettings) (StudioState, error) {
 	norm := NormalizeStreamSettings(settings)
-	s.mu.Lock()
-	s.streamSettings = norm
+	s.mu.RLock()
 	prefs := studioPreferences{
 		Appearance:     s.appearance,
 		Language:       s.language,
 		StreamSettings: &norm,
 	}
 	cfgDir := s.configDir
-	s.revision++
+	s.mu.RUnlock()
+
+	if err := saveStudioPreferences(cfgDir, prefs); err != nil {
+		return s.GetState(), err
+	}
+
+	s.mu.Lock()
+	s.streamSettings = norm
+	s.studioRevision++
 	snap := s.snapshotLocked()
 	s.mu.Unlock()
 
-	_ = saveStudioPreferences(cfgDir, prefs)
 	s.reconcileAllSinks()
 	s.publishStateSnapshot(snap)
 	return snap, nil
@@ -795,12 +916,23 @@ func (s *StudioService) SetStreamSettings(settings StreamSettings) (StudioState,
 // SetPaused pauses or resumes preview capture for a single session.
 func (s *StudioService) SetPaused(sessionId string, paused bool) (StudioState, error) {
 	s.mu.Lock()
+	found := false
+	for i := range s.sessions {
+		if s.sessions[i].ID == sessionId {
+			found = true
+			break
+		}
+	}
+	if !found {
+		s.mu.Unlock()
+		return s.GetState(), displaycore.NewFailure(displaycore.CodeNotFound, "Display session not found.")
+	}
 	if paused {
 		s.pausedIDs[sessionId] = true
 	} else {
 		delete(s.pausedIDs, sessionId)
 	}
-	s.revision++
+	s.studioRevision++
 	snap := s.snapshotLocked()
 	s.mu.Unlock()
 
@@ -855,25 +987,52 @@ func (s *StudioService) SaveScreenshot(sessionId string) (ScreenshotResult, erro
 	ctx, cancel := s.callContext()
 	defer cancel()
 
-	res, err := s.client.Screenshot(ctx, sessionId, nil)
+	res, err := s.getClient().Screenshot(ctx, sessionId, &targetPath)
 	if err != nil {
 		return ScreenshotResult{}, err
 	}
-	if len(res.PNG) == 0 {
-		return ScreenshotResult{}, displaycore.NewFailure(displaycore.CodeCaptureFailed, "Screenshot returned empty image data.")
-	}
-	staged, err := displaycore.WriteTempScreenshot(targetPath, displaycore.ScreenshotData{
-		Data:   res.PNG,
-		SHA256: res.SHA256,
-	})
-	if err != nil {
-		return ScreenshotResult{}, err
-	}
-	if err := displaycore.CommitTempFile(staged); err != nil {
-		return ScreenshotResult{}, err
+
+	var (
+		finalPath string
+		byteCount int
+		sha       string
+	)
+	if res.Path != "" {
+		finalPath = res.Path
+		st, stErr := os.Stat(finalPath)
+		if stErr != nil {
+			return ScreenshotResult{}, stErr
+		}
+		byteCount = int(st.Size())
+		sha = res.SHA256
+		if sha == "" {
+			if digest, hErr := fileSHA256(finalPath); hErr == nil {
+				sha = digest
+			}
+		}
+	} else {
+		if len(res.PNG) == 0 {
+			return ScreenshotResult{}, displaycore.NewFailure(displaycore.CodeCaptureFailed, "Screenshot returned empty image data.")
+		}
+		staged, wErr := displaycore.WriteTempScreenshot(targetPath, displaycore.ScreenshotData{
+			Data:   res.PNG,
+			SHA256: res.SHA256,
+		})
+		if wErr != nil {
+			return ScreenshotResult{}, wErr
+		}
+		if cErr := displaycore.CommitTempFile(staged); cErr != nil {
+			return ScreenshotResult{}, cErr
+		}
+		finalPath = targetPath
+		byteCount = len(res.PNG)
+		sha = res.SHA256
+		if sha == "" {
+			sha = staged.SHA256
+		}
 	}
 	if reveal != nil {
-		_ = reveal(targetPath)
+		_ = reveal(finalPath)
 	}
 
 	w, h := session.Size.Width, session.Size.Height
@@ -883,18 +1042,27 @@ func (s *StudioService) SaveScreenshot(sessionId string) (ScreenshotResult, erro
 	if res.Height != nil {
 		h = *res.Height
 	}
-	sha := res.SHA256
-	if sha == "" {
-		sha = staged.SHA256
-	}
 	return ScreenshotResult{
-		SavedPath: targetPath,
-		Filename:  filepath.Base(targetPath),
+		SavedPath: finalPath,
+		Filename:  filepath.Base(finalPath),
 		Width:     w,
 		Height:    h,
-		Bytes:     len(res.PNG),
+		Bytes:     byteCount,
 		SHA256:    sha,
 	}, nil
+}
+
+func fileSHA256(path string) (string, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return "", err
+	}
+	defer f.Close()
+	h := sha256.New()
+	if _, err := io.Copy(h, f); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(h.Sum(nil)), nil
 }
 
 // CopyScreenshot captures a PNG screenshot and copies it to the system clipboard.
@@ -906,7 +1074,7 @@ func (s *StudioService) CopyScreenshot(sessionId string) (ScreenshotResult, erro
 	ctx, cancel := s.callContext()
 	defer cancel()
 
-	res, err := s.client.Screenshot(ctx, sessionId, nil)
+	res, err := s.getClient().Screenshot(ctx, sessionId, nil)
 	if err != nil {
 		return ScreenshotResult{}, err
 	}
@@ -1009,6 +1177,9 @@ func (s *StudioService) ListMovableWindows(sessionId string) ([]MovableWindow, e
 
 // MoveWindow moves an application window onto sessionId's visible bounds.
 func (s *StudioService) MoveWindow(windowId int, pid int32, sessionId string) (StudioState, error) {
+	if pid <= 0 {
+		return s.GetState(), displaycore.NewFailure(displaycore.CodeInvalidInput, "Window PID must be positive.")
+	}
 	session, err := s.findSession(sessionId)
 	if err != nil {
 		return s.GetState(), err
@@ -1035,23 +1206,28 @@ func (s *StudioService) MoveWindow(windowId int, pid int32, sessionId string) (S
 	} else {
 		var winIdx *int
 		if wm != nil && windowId >= 0 {
-			if wins, listErr := wm.ListWindows(ctx, pid); listErr == nil {
-				for i, w := range wins {
-					if w.ID == windowId {
-						idx := i
-						winIdx = &idx
-						break
-					}
+			wins, listErr := wm.ListWindows(ctx, pid)
+			if listErr != nil {
+				return s.GetState(), listErr
+			}
+			for i, w := range wins {
+				if w.ID == windowId {
+					idx := i
+					winIdx = &idx
+					break
 				}
 			}
+			if winIdx == nil {
+				return s.GetState(), displaycore.NewFailure(displaycore.CodeNotFound, "Target window not found.")
+			}
 		}
-		if _, err := s.client.Move(ctx, sessionId, pid, winIdx, nil, true); err != nil {
+		if _, err := s.getClient().Move(ctx, sessionId, pid, winIdx, nil, true); err != nil {
 			return s.GetState(), err
 		}
 	}
 
 	s.mu.Lock()
-	s.revision++
+	s.studioRevision++
 	snap := s.snapshotLocked()
 	s.mu.Unlock()
 	s.publishStateSnapshot(snap)
@@ -1067,7 +1243,7 @@ func (s *StudioService) OpenPopout(sessionId string) (StudioState, error) {
 	s.popoutIDs[sessionId] = true
 	s.popoutVisible[sessionId] = true
 	onOpen := s.onOpenPopout
-	s.revision++
+	s.studioRevision++
 	snap := s.snapshotLocked()
 	s.mu.Unlock()
 
@@ -1091,19 +1267,27 @@ func (s *StudioService) SetPopoutFloating(sessionId string, floating bool) error
 }
 
 // FocusStudio focuses the main Studio window and optionally selects sessionId.
+// Preserves the current SidebarOpen preference and avoids redundant reconciles.
 func (s *StudioService) FocusStudio(sessionId string) error {
-	if sessionId != "" {
+	sid := strings.TrimSpace(sessionId)
+	if sid != "" {
 		s.mu.Lock()
-		s.activeView.SelectedSessionID = sessionId
-		s.activeView.Mode = LayoutStage
-		s.revision++
-		snap := s.snapshotLocked()
+		changed := s.activeView.SelectedSessionID != sid || s.activeView.Mode != LayoutStage
+		var snap StudioState
+		if changed {
+			s.activeView.SelectedSessionID = sid
+			s.activeView.Mode = LayoutStage
+			s.studioRevision++
+			snap = s.snapshotLocked()
+		}
 		fn := s.onFocusStudio
 		s.mu.Unlock()
-		s.reconcileAllSinks()
-		s.publishStateSnapshot(snap)
+		if changed {
+			s.reconcileAllSinks()
+			s.publishStateSnapshot(snap)
+		}
 		if fn != nil {
-			fn(sessionId)
+			fn(sid)
 		}
 		return nil
 	}
@@ -1119,20 +1303,26 @@ func (s *StudioService) FocusStudio(sessionId string) error {
 // SetAppearance updates and persists the Studio theme preference.
 func (s *StudioService) SetAppearance(appearance Appearance) (StudioState, error) {
 	norm := NormalizeAppearance(appearance)
-	s.mu.Lock()
-	s.appearance = norm
+	s.mu.RLock()
 	prefs := studioPreferences{
 		Appearance:     norm,
 		Language:       s.language,
 		StreamSettings: streamSettingsPtr(s.streamSettings),
 	}
 	cfgDir := s.configDir
+	s.mu.RUnlock()
+
+	if err := saveStudioPreferences(cfgDir, prefs); err != nil {
+		return s.GetState(), err
+	}
+
+	s.mu.Lock()
+	s.appearance = norm
 	onTheme := s.onThemeSync
-	s.revision++
+	s.studioRevision++
 	snap := s.snapshotLocked()
 	s.mu.Unlock()
 
-	_ = saveStudioPreferences(cfgDir, prefs)
 	if onTheme != nil {
 		onTheme(norm)
 	}
@@ -1143,19 +1333,25 @@ func (s *StudioService) SetAppearance(appearance Appearance) (StudioState, error
 // SetLanguage updates and persists the Studio language preference.
 func (s *StudioService) SetLanguage(language Language) (StudioState, error) {
 	norm := NormalizeLanguage(language)
-	s.mu.Lock()
-	s.language = norm
+	s.mu.RLock()
 	prefs := studioPreferences{
 		Appearance:     s.appearance,
 		Language:       norm,
 		StreamSettings: streamSettingsPtr(s.streamSettings),
 	}
 	cfgDir := s.configDir
-	s.revision++
+	s.mu.RUnlock()
+
+	if err := saveStudioPreferences(cfgDir, prefs); err != nil {
+		return s.GetState(), err
+	}
+
+	s.mu.Lock()
+	s.language = norm
+	s.studioRevision++
 	snap := s.snapshotLocked()
 	s.mu.Unlock()
 
-	_ = saveStudioPreferences(cfgDir, prefs)
 	s.publishStateSnapshot(snap)
 	return snap, nil
 }
@@ -1218,34 +1414,58 @@ func (s *StudioService) RestartService() (StudioState, error) {
 	s.mu.RLock()
 	direct := s.directMode
 	pool := s.localPool
+	runtimeDir := s.runtimeDir
 	s.mu.RUnlock()
+	client := s.getClient()
 
 	if !direct {
-		_ = s.client.Stop(ctx, true)
+		_ = client.Stop(ctx, true)
 		if pool != nil {
 			pool.CloseAll()
 		}
-		time.Sleep(80 * time.Millisecond)
+		waitForDaemonExit(ctx, runtimeDir, 2*time.Second)
 		return s.Reconnect()
 	}
 
 	// Direct / mock mode: cleanly close all sessions and reset client state.
-	_, _ = s.client.CloseAll(ctx)
+	_, _ = client.CloseAll(ctx)
 	s.hub.StopAll(context.Background())
 	s.mu.Lock()
 	s.sessions = []displaycore.DisplaySession{}
+	clear(s.optimisticCreated)
 	s.pausedIDs = make(map[string]bool)
 	s.popoutIDs = make(map[string]bool)
 	s.popoutVisible = make(map[string]bool)
-	s.frameSeqs = make(map[string]uint64)
+	s.clearFrameSeqs()
 	s.activeView.SelectedSessionID = ""
-	s.revision++
+	s.studioRevision++
 	onClosePopout := s.onClosePopout
 	s.mu.Unlock()
 	if onClosePopout != nil {
 		onClosePopout("")
 	}
 	return s.Refresh(true, true)
+}
+
+func waitForDaemonExit(ctx context.Context, runtimeDir string, maxWait time.Duration) {
+	ep, err := displaycore.NewLocalEndpoint(runtimeDir)
+	if err != nil {
+		return
+	}
+	sockPath := ep.SocketPath()
+	deadline := time.Now().Add(maxWait)
+	ticker := time.NewTicker(15 * time.Millisecond)
+	defer ticker.Stop()
+	for time.Now().Before(deadline) {
+		if _, err := os.Stat(sockPath); errors.Is(err, os.ErrNotExist) {
+			return
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+		}
+	}
 }
 
 // CopyText copies text to the system clipboard.
@@ -1335,11 +1555,13 @@ func (s *StudioService) pruneStaleSessionsLocked() []string {
 			delete(s.pausedIDs, id)
 		}
 	}
-	for id := range s.frameSeqs {
+	s.frameSeqs.Range(func(k, _ any) bool {
+		id := k.(string)
 		if _, ok := active[id]; !ok {
-			delete(s.frameSeqs, id)
+			s.frameSeqs.Delete(id)
 		}
-	}
+		return true
+	})
 	return removed
 }
 
@@ -1376,10 +1598,11 @@ func (s *StudioService) snapshotLocked() StudioState {
 		sessions[i] = toAppSession(sess)
 	}
 	doc := toAppDoctor(s.doctor, s.runtimeDir, len(s.sessions))
-	frameSeqs := make(map[string]uint64, len(s.frameSeqs))
-	for k, v := range s.frameSeqs {
-		frameSeqs[k] = v
-	}
+	frameSeqs := make(map[string]uint64, len(s.sessions))
+	s.frameSeqs.Range(func(k, v any) bool {
+		frameSeqs[k.(string)] = v.(*atomic.Uint64).Load()
+		return true
+	})
 	var connErr *ConnectionError
 	if s.connectionError != nil {
 		ce := *s.connectionError
@@ -1403,16 +1626,20 @@ func (s *StudioService) snapshotLocked() StudioState {
 		FrameSeqs:                      frameSeqs,
 		Appearance:                     s.appearance,
 		Language:                       s.language,
+		SelectedSessionID:              s.activeView.SelectedSessionID,
+		LayoutMode:                     NormalizeLayoutMode(s.activeView.Mode),
+		SidebarOpen:                    s.activeView.SidebarOpen,
 		ConnectionError:                connErr,
 		Version:                        s.version,
-		Revision:                       s.revision,
+		Revision:                       s.studioRevision,
 	}
 }
 
 func (s *StudioService) publishState() {
-	s.mu.RLock()
+	s.mu.Lock()
+	s.studioRevision++
 	snap := s.snapshotLocked()
-	s.mu.RUnlock()
+	s.mu.Unlock()
 	s.publishStateSnapshot(snap)
 }
 
@@ -1423,7 +1650,7 @@ func (s *StudioService) publishStateSnapshot(snap StudioState) {
 	s.mu.RUnlock()
 
 	if onTray != nil {
-		onTray(BuildTraySummary(s))
+		onTray(buildTraySummaryFromState(snap))
 	}
 	if emitMyGo {
 		_ = StateUpdatedEvent.Broadcast(snap)
@@ -1444,14 +1671,10 @@ func (s *StudioService) publishStateSnapshot(snap StudioState) {
 }
 
 func (s *StudioService) handleFrameTick(meta stream.FrameMeta) {
-	s.mu.Lock()
-	if s.closed {
-		s.mu.Unlock()
+	if s.closed.Load() {
 		return
 	}
-	s.frameSeqs[meta.SessionID] = meta.Seq
-	emitMyGo := s.emitMyGoEvents
-	s.mu.Unlock()
+	s.setFrameSeq(meta.SessionID, meta.Seq)
 
 	tick := PreviewFrameTick{
 		SessionID:   meta.SessionID,
@@ -1461,33 +1684,68 @@ func (s *StudioService) handleFrameTick(meta stream.FrameMeta) {
 		TimestampMs: meta.Timestamp.UnixMilli(),
 		ContentType: meta.ContentType,
 	}
-	if emitMyGo {
-		_ = PreviewFrameEvent.Broadcast(tick)
+	if s.emitMyGoEvents {
+		select {
+		case s.frameEmitCh <- tick:
+		default:
+			select {
+			case <-s.frameEmitCh:
+			default:
+			}
+			select {
+			case s.frameEmitCh <- tick:
+			default:
+			}
+		}
 	}
 	s.stateSubsMu.RLock()
 	hasSubs := len(s.frameSubs) > 0
 	s.stateSubsMu.RUnlock()
 	if hasSubs {
-		if data, err := json.Marshal(tick); err == nil {
-			frame := encodeSSEEvent("previewFrame", data)
-			s.stateSubsMu.RLock()
-			for _, fn := range s.frameSubs {
-				fn(frame)
-			}
-			s.stateSubsMu.RUnlock()
+		frame := encodePreviewFrameSSE(tick)
+		s.stateSubsMu.RLock()
+		for _, fn := range s.frameSubs {
+			fn(frame)
 		}
+		s.stateSubsMu.RUnlock()
 	}
 }
 
+type sinkReconcileSnapshot struct {
+	hub           *stream.DisplayStreamHub
+	closed        bool
+	winVisible    bool
+	view          ActiveViewState
+	settings      StreamSettings
+	primaryID     string
+	sessions      []displaycore.DisplaySession
+	pausedIDs     map[string]bool
+	popoutVisible map[string]bool
+}
+
 func (s *StudioService) reconcileAllSinks() {
+	s.reconcileMu.Lock()
+	defer s.reconcileMu.Unlock()
+
 	s.mu.RLock()
-	ids := make([]string, len(s.sessions))
-	for i, sess := range s.sessions {
-		ids[i] = sess.ID
+	snap := sinkReconcileSnapshot{
+		hub:           s.hub,
+		closed:        s.closed.Load(),
+		winVisible:    s.windowVisible,
+		view:          s.activeView,
+		settings:      s.streamSettings,
+		primaryID:     s.resolvedPrimarySessionIDLocked(),
+		sessions:      cloneCoreSessions(s.sessions),
+		pausedIDs:     cloneBoolMap(s.pausedIDs),
+		popoutVisible: cloneBoolMap(s.popoutVisible),
 	}
 	s.mu.RUnlock()
-	for _, id := range ids {
-		s.reconcileSessionSinks(id)
+
+	if snap.hub == nil {
+		return
+	}
+	for _, sess := range snap.sessions {
+		applySinkReconcile(snap, sess, true)
 	}
 }
 
@@ -1507,96 +1765,109 @@ func (s *StudioService) reconcileSessionSinks(sessionID string) {
 			break
 		}
 	}
-	hub := s.hub
-	winVisible := s.windowVisible
-	view := s.activeView
-	settings := s.streamSettings
-	paused := settings.Paused || s.pausedIDs[sessionID]
-	popoutVis := s.popoutVisible[sessionID]
-	closed := s.closed
+	snap := sinkReconcileSnapshot{
+		hub:           s.hub,
+		closed:        s.closed.Load(),
+		winVisible:    s.windowVisible,
+		view:          s.activeView,
+		settings:      s.streamSettings,
+		primaryID:     s.resolvedPrimarySessionIDLocked(),
+		pausedIDs:     cloneBoolMap(s.pausedIDs),
+		popoutVisible: cloneBoolMap(s.popoutVisible),
+	}
 	s.mu.RUnlock()
 
-	if hub == nil {
+	if snap.hub == nil {
 		return
 	}
+	if !found {
+		session.ID = sessionID
+	}
+	applySinkReconcile(snap, session, found)
+}
+
+func (s *StudioService) resolvedPrimarySessionIDLocked() string {
+	if s.activeView.SelectedSessionID != "" {
+		return s.activeView.SelectedSessionID
+	}
+	if len(s.sessions) == 0 {
+		return ""
+	}
+	primary := s.sessions[0].ID
+	for _, sess := range s.sessions {
+		if sess.Online() {
+			return sess.ID
+		}
+	}
+	return primary
+}
+
+func cloneBoolMap(src map[string]bool) map[string]bool {
+	if len(src) == 0 {
+		return nil
+	}
+	out := make(map[string]bool, len(src))
+	for k, v := range src {
+		if v {
+			out[k] = true
+		}
+	}
+	return out
+}
+
+func applySinkReconcile(snap sinkReconcileSnapshot, session displaycore.DisplaySession, found bool) {
 	ctx := context.Background()
-	if closed || !found {
-		hub.RemoveSession(ctx, sessionID)
+	if snap.closed || !found {
+		snap.hub.RemoveSession(ctx, session.ID)
 		return
 	}
 
-	_ = hub.UpdateSession(ctx, session)
-	_ = hub.SetPaused(ctx, sessionID, paused)
+	paused := snap.settings.Paused || snap.pausedIDs[session.ID]
+	popoutVis := snap.popoutVisible[session.ID]
 
 	var stageMaxEdge *int
-	if !settings.NativeSize {
+	if !snap.settings.NativeSize {
 		e := defaultStageAutoMaxEdge
 		stageMaxEdge = &e
 	}
 	wallMaxEdge := defaultWallMaxEdge
 	sidebarMaxEdge := defaultSidebarMaxEdge
 
-	stageVisible := winVisible && view.Mode == LayoutStage && (view.SelectedSessionID == "" || view.SelectedSessionID == sessionID)
-	wallVisible := winVisible && view.Mode == LayoutWall
-	sidebarVisible := winVisible && view.SidebarOpen && view.Mode == LayoutStage && view.SelectedSessionID != "" && view.SelectedSessionID != sessionID
+	stageVisible := snap.winVisible && snap.view.Mode == LayoutStage && snap.primaryID == session.ID
+	wallVisible := snap.winVisible && snap.view.Mode == LayoutWall
+	sidebarVisible := snap.winVisible && snap.view.SidebarOpen && snap.view.Mode == LayoutStage && snap.primaryID != "" && snap.primaryID != session.ID
 
-	sinkConfigs := []struct {
-		id  string
-		cfg stream.SinkConfig
-	}{
-		{
-			id: string(stream.SinkStage),
-			cfg: stream.SinkConfig{
-				Kind:        stream.SinkStage,
-				MaxEdge:     stageMaxEdge,
-				FPS:         settings.FPS,
-				ShowsCursor: settings.ShowsCursor,
-				Visible:     stageVisible,
-			},
+	sinks := map[string]stream.SinkConfig{
+		string(stream.SinkStage): {
+			Kind:        stream.SinkStage,
+			MaxEdge:     stageMaxEdge,
+			FPS:         snap.settings.FPS,
+			ShowsCursor: snap.settings.ShowsCursor,
+			Visible:     stageVisible,
 		},
-		{
-			id: string(stream.SinkWall),
-			cfg: stream.SinkConfig{
-				Kind:        stream.SinkWall,
-				MaxEdge:     &wallMaxEdge,
-				FPS:         defaultWallFPS,
-				ShowsCursor: settings.ShowsCursor,
-				Visible:     wallVisible,
-			},
+		string(stream.SinkWall): {
+			Kind:        stream.SinkWall,
+			MaxEdge:     &wallMaxEdge,
+			FPS:         defaultWallFPS,
+			ShowsCursor: snap.settings.ShowsCursor,
+			Visible:     wallVisible,
 		},
-		{
-			id: string(stream.SinkSidebar),
-			cfg: stream.SinkConfig{
-				Kind:        stream.SinkSidebar,
-				MaxEdge:     &sidebarMaxEdge,
-				FPS:         defaultSidebarFPS,
-				ShowsCursor: false,
-				Visible:     sidebarVisible,
-			},
+		string(stream.SinkSidebar): {
+			Kind:        stream.SinkSidebar,
+			MaxEdge:     &sidebarMaxEdge,
+			FPS:         defaultSidebarFPS,
+			ShowsCursor: false,
+			Visible:     sidebarVisible,
 		},
-		{
-			id: string(stream.SinkPopout),
-			cfg: stream.SinkConfig{
-				Kind:        stream.SinkPopout,
-				MaxEdge:     stageMaxEdge,
-				FPS:         settings.FPS,
-				ShowsCursor: settings.ShowsCursor,
-				Visible:     popoutVis,
-			},
+		string(stream.SinkPopout): {
+			Kind:        stream.SinkPopout,
+			MaxEdge:     stageMaxEdge,
+			FPS:         snap.settings.FPS,
+			ShowsCursor: snap.settings.ShowsCursor,
+			Visible:     popoutVis,
 		},
 	}
-	// Apply newly visible sinks before hidden sinks so profile switches live-update
-	// instead of needlessly tearing down and restarting capture streams.
-	for _, sc := range sinkConfigs {
-		if sc.cfg.Visible {
-			_ = hub.SetSink(ctx, session, sc.id, sc.cfg)
-		}
-	}
-	for _, sc := range sinkConfigs {
-		if !sc.cfg.Visible {
-			_ = hub.SetSink(ctx, session, sc.id, sc.cfg)
-		}
-	}
+	_ = snap.hub.ReconcileSession(ctx, session, paused, sinks)
 }
 
 func (s *StudioService) startEventSubscription(parent context.Context) {
@@ -1609,33 +1880,83 @@ func (s *StudioService) startEventSubscription(parent context.Context) {
 		s.subCancel()
 	}
 	s.subCancel = cancel
-	client := s.client
 	s.mu.Unlock()
 
-	evCh, errCh := client.Subscribe(subCtx)
 	go func() {
+		const (
+			minBackoff = 100 * time.Millisecond
+			maxBackoff = 2 * time.Second
+		)
+		backoff := minBackoff
+
 		for {
+			if subCtx.Err() != nil || s.closed.Load() {
+				return
+			}
+			client := s.getClient()
+			evCh, errCh := client.Subscribe(subCtx)
+			var lastErr error
+			streamEnded := false
+
+			for !streamEnded {
+				select {
+				case <-subCtx.Done():
+					return
+				case ev, ok := <-evCh:
+					if !ok {
+						streamEnded = true
+						break
+					}
+					if ev.Kind != displaycore.EventStopping {
+						backoff = minBackoff
+					}
+					s.applyDisplayEvent(ev)
+				case err, ok := <-errCh:
+					if !ok {
+						errCh = nil
+						continue
+					}
+					if err != nil && !errors.Is(err, context.Canceled) {
+						lastErr = err
+					}
+				}
+			}
+
+			// Drain errCh cleanly after evCh closes so we capture the real EOF/transport cause.
+			if errCh != nil {
+				select {
+				case err, ok := <-errCh:
+					if ok && err != nil && !errors.Is(err, context.Canceled) {
+						lastErr = err
+					}
+				default:
+				}
+			}
+
+			if subCtx.Err() != nil || s.closed.Load() {
+				return
+			}
+
+			s.mu.Lock()
+			s.connected = false
+			if lastErr != nil {
+				s.connectionError = toConnectionError(lastErr)
+			}
+			s.studioRevision++
+			snap := s.snapshotLocked()
+			s.mu.Unlock()
+			s.publishStateSnapshot(snap)
+
+			timer := time.NewTimer(backoff)
 			select {
 			case <-subCtx.Done():
+				timer.Stop()
 				return
-			case ev, ok := <-evCh:
-				if !ok {
-					return
-				}
-				s.applyDisplayEvent(ev)
-			case err, ok := <-errCh:
-				if !ok {
-					errCh = nil
-					continue
-				}
-				if err != nil && !errors.Is(err, context.Canceled) {
-					s.mu.Lock()
-					s.connected = false
-					s.connectionError = toConnectionError(err)
-					snap := s.snapshotLocked()
-					s.mu.Unlock()
-					s.publishStateSnapshot(snap)
-				}
+			case <-timer.C:
+			}
+			backoff *= 2
+			if backoff > maxBackoff {
+				backoff = maxBackoff
 			}
 		}
 	}()
@@ -1644,26 +1965,50 @@ func (s *StudioService) startEventSubscription(parent context.Context) {
 func (s *StudioService) applyDisplayEvent(ev displaycore.DisplayEvent) {
 	var removedPopouts []string
 	s.mu.Lock()
-	if s.closed {
+	if s.closed.Load() {
 		s.mu.Unlock()
 		return
 	}
 	if ev.Kind == displaycore.EventStopping {
 		s.connected = false
+		s.daemonRevision = 0
 	} else {
+		if ev.Kind != displaycore.EventSnapshot && ev.Revision > 0 && ev.Revision < s.daemonRevision {
+			s.mu.Unlock()
+			return
+		}
 		s.connected = true
 		s.connectionError = nil
+		if ev.Kind == displaycore.EventSnapshot || ev.Revision >= s.daemonRevision {
+			s.daemonRevision = ev.Revision
+		}
+	}
+	if ev.Kind == displaycore.EventRemoved || ev.Kind == displaycore.EventExpired {
+		delete(s.optimisticCreated, ev.AffectedID)
 	}
 	if ev.Sessions != nil {
-		s.sessions = cloneCoreSessions(ev.Sessions)
+		next := cloneCoreSessions(ev.Sessions)
+		if len(s.optimisticCreated) > 0 {
+			seen := make(map[string]struct{}, len(next))
+			for _, sess := range next {
+				seen[sess.ID] = struct{}{}
+				delete(s.optimisticCreated, sess.ID)
+			}
+			for _, prev := range s.sessions {
+				if _, pending := s.optimisticCreated[prev.ID]; pending {
+					if _, inNext := seen[prev.ID]; !inNext {
+						next = append(next, prev)
+					}
+				}
+			}
+		}
+		s.sessions = next
 	}
 	if ev.Doctor != nil {
 		doc := *ev.Doctor
 		s.doctor = &doc
 	}
-	if ev.Revision >= s.revision {
-		s.revision = ev.Revision
-	}
+	s.studioRevision++
 	removedPopouts = s.pruneStaleSessionsLocked()
 	s.ensureValidSelectionLocked()
 	onClosePopout := s.onClosePopout
@@ -1678,6 +2023,54 @@ func (s *StudioService) applyDisplayEvent(ev displaycore.DisplayEvent) {
 	}
 	s.reconcileAllSinks()
 	s.publishStateSnapshot(snap)
+}
+
+func encodePreviewFrameSSE(tick PreviewFrameTick) []byte {
+	buf := make([]byte, 0, 192)
+	buf = append(buf, "event: previewFrame\ndata: {\"sessionId\":"...)
+	buf = appendJSONString(buf, tick.SessionID)
+	buf = append(buf, ",\"seq\":"...)
+	buf = strconv.AppendUint(buf, tick.Seq, 10)
+	buf = append(buf, ",\"width\":"...)
+	buf = strconv.AppendInt(buf, int64(tick.Width), 10)
+	buf = append(buf, ",\"height\":"...)
+	buf = strconv.AppendInt(buf, int64(tick.Height), 10)
+	buf = append(buf, ",\"timestampMs\":"...)
+	buf = strconv.AppendInt(buf, tick.TimestampMs, 10)
+	if tick.ContentType != "" {
+		buf = append(buf, ",\"contentType\":"...)
+		buf = appendJSONString(buf, tick.ContentType)
+	}
+	buf = append(buf, "}\n\n"...)
+	return buf
+}
+
+func appendJSONString(dst []byte, s string) []byte {
+	const hexDigits = "0123456789abcdef"
+	dst = append(dst, '"')
+	start := 0
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c >= 0x20 && c != '"' && c != '\\' {
+			continue
+		}
+		dst = append(dst, s[start:i]...)
+		switch c {
+		case '"', '\\':
+			dst = append(dst, '\\', c)
+		case '\n':
+			dst = append(dst, '\\', 'n')
+		case '\r':
+			dst = append(dst, '\\', 'r')
+		case '\t':
+			dst = append(dst, '\\', 't')
+		default:
+			dst = append(dst, '\\', 'u', '0', '0', hexDigits[c>>4], hexDigits[c&0xf])
+		}
+		start = i + 1
+	}
+	dst = append(dst, s[start:]...)
+	return append(dst, '"')
 }
 
 func encodeSSEEvent(eventName string, data []byte) []byte {

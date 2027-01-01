@@ -1,6 +1,6 @@
 <script setup lang="ts">
-import { computed, ref } from "vue";
-import type { DisplaySession, StreamSettings } from "../types/studio.ts";
+import { computed, onBeforeUnmount, onMounted, ref } from "vue";
+import type { DisplaySession, StreamSettings, ToastNotice } from "../types/studio.ts";
 import type { StudioBridge } from "../lib/bridgeTypes.ts";
 import { formatResolution } from "../lib/format.ts";
 import DisplayCanvas from "./DisplayCanvas.vue";
@@ -9,10 +9,12 @@ import StudioIcon from "./StudioIcon.vue";
 const props = defineProps<{
   session: DisplaySession | null;
   bridge: StudioBridge;
-  frameSeq: number;
   settings: StreamSettings;
   paused: boolean;
   screenRecordingGranted: boolean;
+  toast?: ToastNotice | null;
+  actionError?: string | null;
+  shutterTick?: number;
   isDesktopChrome?: boolean;
   t: (key: string, params?: Record<string, string | number> | readonly (string | number)[]) => string;
 }>();
@@ -27,12 +29,14 @@ const emit = defineEmits<{
   (e: "request-permission"): void;
   (e: "open-settings"): void;
   (e: "retry"): void;
+  (e: "dismiss-error"): void;
 }>();
 
 const floating = ref(false);
 const showSettings = ref(false);
 const showShotMenu = ref(false);
-const shutterTick = ref(0);
+const localShutterTick = ref(0);
+const effectiveShutterTick = computed(() => (props.shutterTick ?? 0) + localShutterTick.value);
 const rates: readonly (15 | 30 | 60)[] = [15, 30, 60];
 
 const statusToneColor = computed(() => {
@@ -41,22 +45,51 @@ const statusToneColor = computed(() => {
   return "var(--status-live)";
 });
 
+function closePopovers(): void {
+  showSettings.value = false;
+  showShotMenu.value = false;
+}
+
 function togglePin(): void {
   floating.value = !floating.value;
   emit("toggle-floating", floating.value);
 }
 
 function triggerSave(): void {
-  shutterTick.value += 1;
+  localShutterTick.value += 1;
   showShotMenu.value = false;
   emit("save-screenshot");
 }
 
 function triggerCopy(): void {
-  shutterTick.value += 1;
+  localShutterTick.value += 1;
   showShotMenu.value = false;
   emit("copy-screenshot");
 }
+
+function handleWindowClick(): void {
+  closePopovers();
+}
+
+function handleWindowKeyDown(evt: KeyboardEvent): void {
+  if (evt.key === "Escape") {
+    closePopovers();
+  }
+}
+
+onMounted(() => {
+  if (typeof window !== "undefined") {
+    window.addEventListener("click", handleWindowClick);
+    window.addEventListener("keydown", handleWindowKeyDown);
+  }
+});
+
+onBeforeUnmount(() => {
+  if (typeof window !== "undefined") {
+    window.removeEventListener("click", handleWindowClick);
+    window.removeEventListener("keydown", handleWindowKeyDown);
+  }
+});
 </script>
 
 <template>
@@ -270,11 +303,10 @@ function triggerCopy(): void {
         v-if="session"
         :session="session"
         :bridge="bridge"
-        :frame-seq="frameSeq"
         :paused="paused"
         :shows-cursor="settings.showsCursor"
         :screen-recording-granted="screenRecordingGranted"
-        :shutter-tick="shutterTick"
+        :shutter-tick="effectiveShutterTick"
         :t="t"
         @request-permission="emit('request-permission')"
         @open-settings="emit('open-settings')"
@@ -288,6 +320,59 @@ function triggerCopy(): void {
       >
         {{ t("This display is offline") }}
       </div>
+
+      <!-- Floating Toast Banner -->
+      <Transition name="toast">
+        <div
+          v-if="toast"
+          class="hud-pill pointer-events-none absolute bottom-3.5 left-1/2 z-30 -translate-x-1/2 flex items-center gap-2 rounded-full px-3 py-[7px] shadow-xl"
+          data-testid="studio-toast"
+        >
+          <StudioIcon
+            :name="toast.isWarning ? 'warning' : toast.icon === 'camera' ? 'camera' : toast.icon === 'copy' ? 'copy' : 'checkCircle'"
+            :size="12"
+            :style="{ color: toast.isWarning ? 'var(--hud-status-warning)' : 'var(--hud-status-live)' }"
+          />
+          <span class="whitespace-nowrap text-[11.5px] font-medium" :style="{ color: 'var(--hud-ink-primary)' }">
+            {{ toast.text }}
+          </span>
+        </div>
+      </Transition>
     </div>
+
+    <!-- Action Error Banner / Dialog -->
+    <Transition name="modal">
+      <div
+        v-if="actionError"
+        class="fixed inset-0 z-50 flex items-center justify-center p-4"
+        :style="{ background: 'var(--scrim-color)' }"
+        role="alertdialog"
+        aria-modal="true"
+        data-testid="action-error-modal"
+        @click.self="emit('dismiss-error')"
+      >
+        <div class="studio-modal w-full max-w-[340px] p-4 flex flex-col gap-3">
+          <div class="flex items-start gap-2.5">
+            <div
+              class="flex h-8 w-8 shrink-0 items-center justify-center rounded-[9px]"
+              :style="{ background: 'var(--status-warning-soft)', color: 'var(--status-warning)' }"
+            >
+              <StudioIcon name="warning" :size="15" />
+            </div>
+            <div class="flex flex-col gap-1">
+              <h2 class="text-[14px] font-semibold m-0">{{ t("Action could not finish") }}</h2>
+              <p class="text-[11.5px] m-0" :style="{ color: 'var(--ink-secondary)' }">
+                {{ actionError }}
+              </p>
+            </div>
+          </div>
+          <div class="flex justify-end">
+            <button type="button" class="btn-primary btn-compact" @click="emit('dismiss-error')">
+              {{ t("OK") }}
+            </button>
+          </div>
+        </div>
+      </div>
+    </Transition>
   </div>
 </template>

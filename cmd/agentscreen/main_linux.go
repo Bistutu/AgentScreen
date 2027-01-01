@@ -1,7 +1,6 @@
 package main
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -58,19 +57,31 @@ func run(args []string) int {
 		if len(args) > 2 || (len(args) == 2 && args[1] != "--json") {
 			return fail(2, fmt.Errorf("usage: agentscreen doctor [--json]"))
 		}
+		asJSON := len(args) == 2 && args[1] == "--json"
 		_, serverErr := exec.LookPath("Xvfb")
 		wayland := os.Getenv("WAYLAND_DISPLAY") != ""
-		payload := map[string]any{
-			"ok":                      serverErr == nil,
-			"backend":                 "xvfb",
-			"virtualDesktopAvailable": serverErr == nil,
-			"screenshotAvailable":     true,
-			"screenshotBackend":       "pure-go-x11-mit-shm",
-			"waylandSessionDetected":  wayland,
-			"version":                 buildinfo.Version,
-		}
-		if err := json.NewEncoder(os.Stdout).Encode(payload); err != nil {
-			return fail(1, err)
+		if asJSON {
+			payload := map[string]any{
+				"ok":                      serverErr == nil,
+				"backend":                 "xvfb",
+				"virtualDesktopAvailable": serverErr == nil,
+				"screenshotAvailable":     true,
+				"screenshotBackend":       "pure-go-x11-mit-shm",
+				"waylandSessionDetected":  wayland,
+				"version":                 buildinfo.Version,
+			}
+			if err := json.NewEncoder(os.Stdout).Encode(payload); err != nil {
+				return fail(1, err)
+			}
+		} else {
+			xvfbStatus := "missing"
+			if serverErr == nil {
+				xvfbStatus = "available"
+			}
+			fmt.Printf("Backend          xvfb (%s)\n", xvfbStatus)
+			fmt.Printf("Screenshot       pure-go-x11-mit-shm\n")
+			fmt.Printf("Wayland session  %t\n", wayland)
+			fmt.Printf("Version          %s\n", buildinfo.Version)
 		}
 		if serverErr != nil {
 			return 1
@@ -99,20 +110,20 @@ func run(args []string) int {
 		if *ttl < 1 || *ttl > 86400 || flags.NArg() == 0 {
 			return fail(2, fmt.Errorf("supply a program and a lease of 1–86400 seconds"))
 		}
-		ctx, cancelCause := context.WithCancelCause(context.Background())
+		baseCtx, cancelCause := context.WithCancelCause(context.Background())
 		defer cancelCause(nil)
+		ctx, cancelTTL := context.WithTimeout(baseCtx, time.Duration(*ttl)*time.Second)
+		defer cancelTTL()
 		sigCh := make(chan os.Signal, 2)
 		signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM)
 		defer signal.Stop(sigCh)
 		go func() {
 			select {
 			case sig := <-sigCh:
-				cancelCause(x11.WithSignalExitCode(ctx, sig))
+				cancelCause(x11.WithSignalExitCode(baseCtx, sig))
 			case <-ctx.Done():
 			}
 		}()
-		ctx, cancelTTL := context.WithTimeout(ctx, time.Duration(*ttl)*time.Second)
-		defer cancelTTL()
 
 		code, err := x11.Run(ctx, size, flags.Args(), func(lease x11.Lease) {
 			if *leaseFile != "" {
@@ -147,7 +158,9 @@ func run(args []string) int {
 			}
 			return fail(2, err)
 		}
-		ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
+		sigCtx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+		defer stop()
+		ctx, cancel := context.WithTimeout(sigCtx, 12*time.Second)
 		defer cancel()
 		result, err := x11.Capture(ctx, *output)
 		if err != nil {
@@ -225,6 +238,62 @@ func linuxMCPHandler() mcp.Handler {
 	}
 }
 
+const maxRunAndCaptureOutputBytes = 256 * 1024
+
+// cappedBuffer retains at most max bytes (the trailing tail) so noisy child processes cannot OOM the MCP server.
+type cappedBuffer struct {
+	max       int
+	buf       []byte
+	truncated bool
+}
+
+func (b *cappedBuffer) Write(p []byte) (int, error) {
+	n := len(p)
+	if b.max <= 0 || n == 0 {
+		return n, nil
+	}
+	if n >= b.max {
+		b.truncated = true
+		b.buf = append(b.buf[:0], p[n-b.max:]...)
+		return n, nil
+	}
+	if len(b.buf)+n > b.max {
+		b.truncated = true
+		drop := len(b.buf) + n - b.max
+		copy(b.buf, b.buf[drop:])
+		b.buf = b.buf[:len(b.buf)-drop]
+	}
+	b.buf = append(b.buf, p...)
+	return n, nil
+}
+
+func (b *cappedBuffer) String() string {
+	s := strings.TrimSpace(string(b.buf))
+	if b.truncated {
+		return "[truncated] " + s
+	}
+	return s
+}
+
+func validateOutputInsideEvidenceDir(absEvDir, absOutput string) error {
+	cleanEv, err := filepath.EvalSymlinks(absEvDir)
+	if err != nil {
+		return fmt.Errorf("resolve evidence directory: %w", err)
+	}
+	outParent := filepath.Dir(absOutput)
+	var cleanOut string
+	if resolvedParent, pErr := filepath.EvalSymlinks(outParent); pErr == nil {
+		cleanOut = filepath.Join(resolvedParent, filepath.Base(absOutput))
+	} else {
+		cleanOut = filepath.Clean(absOutput)
+	}
+	rel, err := filepath.Rel(cleanEv, cleanOut)
+	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
+		return fmt.Errorf("output %q must be inside evidenceDir %q", absOutput, absEvDir)
+	}
+	return nil
+}
+
 func runAndCaptureLinux(ctx context.Context, args mcp.RunAndCaptureArgs) (any, error) {
 	absOutput, err := filepath.Abs(args.Output)
 	if err != nil {
@@ -238,6 +307,9 @@ func runAndCaptureLinux(ctx context.Context, args mcp.RunAndCaptureArgs) (any, e
 		}
 		if err := os.MkdirAll(absEvDir, 0o700); err != nil {
 			return nil, err
+		}
+		if err := validateOutputInsideEvidenceDir(absEvDir, absOutput); err != nil {
+			return nil, protocol.APIError{Code: protocol.ErrInvalidInput, Message: err.Error()}
 		}
 	}
 
@@ -286,9 +358,9 @@ fi
 		"AGENTSCREEN_SETTLE_MS="+strconv.Itoa(args.SettleMs),
 		fmt.Sprintf("AGENTSCREEN_SETTLE_SEC=%.3f", float64(args.SettleMs)/1000.0),
 	)
-	var outBuf bytes.Buffer
-	cmd.Stdout = &outBuf
-	cmd.Stderr = &outBuf
+	outBuf := &cappedBuffer{max: maxRunAndCaptureOutputBytes}
+	cmd.Stdout = outBuf
+	cmd.Stderr = outBuf
 
 	if err := cmd.Run(); err != nil {
 		if ctx.Err() != nil {
@@ -296,9 +368,9 @@ fi
 		}
 		var exitErr *exec.ExitError
 		if errors.As(err, &exitErr) && exitErr.ExitCode() == 124 {
-			return nil, protocol.APIError{Code: protocol.ErrTimeout, Message: fmt.Sprintf("command timed out after %ds: %s", args.TTLSec, strings.TrimSpace(outBuf.String()))}
+			return nil, protocol.APIError{Code: protocol.ErrTimeout, Message: fmt.Sprintf("command timed out after %ds: %s", args.TTLSec, outBuf.String())}
 		}
-		return nil, protocol.APIError{Code: protocol.ErrCaptureFailed, Message: fmt.Sprintf("%v (%s)", err, strings.TrimSpace(outBuf.String()))}
+		return nil, protocol.APIError{Code: protocol.ErrCaptureFailed, Message: fmt.Sprintf("%v (%s)", err, outBuf.String())}
 	}
 
 	var lease x11.Lease
@@ -373,6 +445,9 @@ func writeLeaseFile(path string, lease x11.Lease) error {
 	if err != nil {
 		return err
 	}
+	if err := os.MkdirAll(filepath.Dir(abs), 0o700); err != nil {
+		return err
+	}
 	data, err := json.Marshal(lease)
 	if err != nil {
 		return err
@@ -383,11 +458,12 @@ func writeLeaseFile(path string, lease x11.Lease) error {
 		return err
 	}
 	tmpName := tmp.Name()
-	defer os.Remove(tmpName)
-	if err := tmp.Chmod(0o600); err != nil {
-		_ = tmp.Close()
-		return err
-	}
+	renamed := false
+	defer func() {
+		if !renamed {
+			_ = os.Remove(tmpName)
+		}
+	}()
 	if _, err := tmp.Write(data); err != nil {
 		_ = tmp.Close()
 		return err
@@ -395,7 +471,11 @@ func writeLeaseFile(path string, lease x11.Lease) error {
 	if err := tmp.Close(); err != nil {
 		return err
 	}
-	return os.Rename(tmpName, abs)
+	if err := os.Rename(tmpName, abs); err != nil {
+		return err
+	}
+	renamed = true
+	return nil
 }
 
 func writeLeaseFD(fd int, lease x11.Lease) error {

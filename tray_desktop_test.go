@@ -43,12 +43,33 @@ func TestTraySignatureChangesOnVisibleFields(t *testing.T) {
 		t.Fatalf("signature not deterministic: %q vs %q", sig1, sig2)
 	}
 
-	changed := base
-	changed.Sessions = []app.TraySessionItem{
+	// Tooltip-visible changes must update signature.
+	countChanged := base
+	countChanged.ActiveCount = 2
+	if traySignature(countChanged) == sig1 {
+		t.Fatal("expected signature to change when ActiveCount changes")
+	}
+	langChanged := base
+	langChanged.Language = app.LanguageZhHans
+	if traySignature(langChanged) == sig1 {
+		t.Fatal("expected signature to change when Language changes")
+	}
+	errChanged := base
+	errChanged.Connected = false
+	errChanged.ConnectionError = "daemon offline"
+	if traySignature(errChanged) == sig1 {
+		t.Fatal("expected signature to change when ConnectionError changes")
+	}
+
+	// Menu-only fields (rebuilt freshly on click) should NOT force redundant tooltip updates.
+	menuOnly := base
+	menuOnly.Sessions = []app.TraySessionItem{
 		{ID: "s1", Name: "Display 1", Width: 1920, Height: 1080, Online: true, HiDPI: true, Paused: true},
 	}
-	if traySignature(changed) == sig1 {
-		t.Fatal("expected signature to change when session paused state flips")
+	menuOnly.SelectedID = "s1"
+	menuOnly.Paused = true
+	if traySignature(menuOnly) != sig1 {
+		t.Fatal("expected signature to ignore non-tooltip fields")
 	}
 }
 

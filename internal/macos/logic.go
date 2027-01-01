@@ -1,6 +1,7 @@
 package macos
 
 import (
+	"encoding/binary"
 	"math"
 	"sort"
 	"strings"
@@ -27,8 +28,8 @@ func appKitVisibleToCG(cgDisplayRect Rect, screenMinX, screenMaxY, visibleMinX, 
 	return Rect{
 		X:      cgDisplayRect.X + int(math.Round(visibleMinX-screenMinX)),
 		Y:      cgDisplayRect.Y + int(math.Round(screenMaxY-visibleMaxY)),
-		Width:  int(visibleW),
-		Height: int(visibleH),
+		Width:  int(math.Round(visibleW)),
+		Height: int(math.Round(visibleH)),
 	}
 }
 
@@ -59,6 +60,15 @@ type axWindowCandidate struct {
 type windowMatchPair struct {
 	cg cgWindowCandidate
 	ax *axWindowCandidate
+}
+
+// resolveMovableWindowID returns the Accessibility window index when matched,
+// or -1 when unmatched so callers never confuse a CoreGraphics windowNumber with an AX index.
+func resolveMovableWindowID(pair windowMatchPair) int {
+	if pair.ax != nil {
+		return pair.ax.index
+	}
+	return -1
 }
 
 // matchCGAndAXWindows executes the exact 3-pass CG <-> AX matching algorithm from WindowInventory.swift:
@@ -152,48 +162,261 @@ func matchCGAndAXWindows(cgCandidates []cgWindowCandidate, axCandidates []axWind
 	return out
 }
 
+const (
+	swarGAMask64  = uint64(0xff00ff00ff00ff00)
+	swarRMask64   = uint64(0x00ff000000ff0000)
+	swarBMask64   = uint64(0x000000ff000000ff)
+	swarAlpha64   = uint64(0xff000000ff000000)
+	swarRGBMask64 = uint64(0x00ffffff00ffffff)
+	swarGMask64   = uint64(0x0000ff000000ff00)
+)
+
 // bgraToRGBA converts a stride-padded BGRA byte slice (32bpp little-endian) into a tightly
-// packed RGBA slice of length width*height*4. If dst has the exact required capacity it is reused.
+// packed RGBA slice of length width*height*4 preserving alpha. Uses 4x-unrolled SWAR64
+// (8 pixels / 32 bytes per iteration). If cap(dst) >= width*height*4, dst is reused.
 func bgraToRGBA(dst, src []byte, width, height, bytesPerRow int) []byte {
 	need := width * height * 4
+	if width <= 0 || height <= 0 {
+		return dst[:0]
+	}
 	if cap(dst) < need {
 		dst = make([]byte, need)
 	} else {
 		dst = dst[:need]
 	}
-	if width <= 0 || height <= 0 {
+	rowBytes := width * 4
+	if bytesPerRow < rowBytes {
 		return dst
 	}
-	rowBytes := width * 4
 	for y := 0; y < height; y++ {
 		sOff := y * bytesPerRow
 		dOff := y * rowBytes
 		if sOff+rowBytes > len(src) {
 			break
 		}
-		for x := 0; x < rowBytes; x += 4 {
-			dst[dOff+x+0] = src[sOff+x+2] // R <- B..R
-			dst[dOff+x+1] = src[sOff+x+1] // G
-			dst[dOff+x+2] = src[sOff+x+0] // B <- B
-			dst[dOff+x+3] = src[sOff+x+3] // A
-		}
+		srow := src[sOff : sOff+rowBytes]
+		drow := dst[dOff : dOff+rowBytes]
+		swizzleBGRARowSWAR64(drow, srow)
 	}
 	return dst
 }
 
-// nonUniformPixels reports whether an RGBA buffer contains more than one distinct pixel color.
-// Empty buffers return false.
-func nonUniformPixels(rgba []byte) bool {
-	if len(rgba) < 8 {
-		return false
+// swizzleBGRARowSWAR64 converts one tightly packed BGRA row to RGBA preserving alpha.
+// Requires len(drow) >= len(srow) and len(srow)%4 == 0.
+func swizzleBGRARowSWAR64(drow, srow []byte) {
+	n := len(srow)
+	i := 0
+	for ; i+32 <= n; i += 32 {
+		v0 := binary.LittleEndian.Uint64(srow[i : i+8])
+		v1 := binary.LittleEndian.Uint64(srow[i+8 : i+16])
+		v2 := binary.LittleEndian.Uint64(srow[i+16 : i+24])
+		v3 := binary.LittleEndian.Uint64(srow[i+24 : i+32])
+		binary.LittleEndian.PutUint64(drow[i:i+8], (v0&swarGAMask64)|((v0&swarRMask64)>>16)|((v0&swarBMask64)<<16))
+		binary.LittleEndian.PutUint64(drow[i+8:i+16], (v1&swarGAMask64)|((v1&swarRMask64)>>16)|((v1&swarBMask64)<<16))
+		binary.LittleEndian.PutUint64(drow[i+16:i+24], (v2&swarGAMask64)|((v2&swarRMask64)>>16)|((v2&swarBMask64)<<16))
+		binary.LittleEndian.PutUint64(drow[i+24:i+32], (v3&swarGAMask64)|((v3&swarRMask64)>>16)|((v3&swarBMask64)<<16))
 	}
-	r0, g0, b0, a0 := rgba[0], rgba[1], rgba[2], rgba[3]
-	for i := 4; i+3 < len(rgba); i += 4 {
-		if rgba[i] != r0 || rgba[i+1] != g0 || rgba[i+2] != b0 || rgba[i+3] != a0 {
+	for ; i+8 <= n; i += 8 {
+		v := binary.LittleEndian.Uint64(srow[i : i+8])
+		binary.LittleEndian.PutUint64(drow[i:i+8], (v&swarGAMask64)|((v&swarRMask64)>>16)|((v&swarBMask64)<<16))
+	}
+	for ; i+4 <= n; i += 4 {
+		v := binary.LittleEndian.Uint32(srow[i : i+4])
+		drow[i] = byte(v >> 16)
+		drow[i+1] = byte(v >> 8)
+		drow[i+2] = byte(v)
+		drow[i+3] = byte(v >> 24)
+	}
+}
+
+// bgraToRGBAAndProbe converts stride-padded 32bpp BGRA into tightly packed RGBA in a single
+// 4x-unrolled SWAR64 pass while simultaneously computing nonUniformPixels. When forceOpaque
+// is true, output alpha is set to 0xff and uniformity checks ignore the source alpha byte.
+func bgraToRGBAAndProbe(dst, src []byte, width, height, bytesPerRow int, forceOpaque bool) ([]byte, bool) {
+	if width <= 0 || height <= 0 {
+		return dst[:0], false
+	}
+	rowBytes := width * 4
+	need := rowBytes * height
+	if cap(dst) < need {
+		dst = make([]byte, need)
+	} else {
+		dst = dst[:need]
+	}
+	if bytesPerRow < rowBytes || len(src) < rowBytes {
+		return dst, false
+	}
+	p0 := binary.LittleEndian.Uint32(src[0:4])
+	if forceOpaque {
+		p0 &= 0x00ffffff
+	}
+	p064 := uint64(p0) | (uint64(p0) << 32)
+	var diff uint64
+
+	for y := 0; y < height; y++ {
+		sOff := y * bytesPerRow
+		dOff := y * rowBytes
+		if sOff+rowBytes > len(src) {
+			break
+		}
+		srow := src[sOff : sOff+rowBytes]
+		drow := dst[dOff : dOff+rowBytes]
+		i := 0
+		if forceOpaque {
+			for ; i+32 <= rowBytes; i += 32 {
+				v0 := binary.LittleEndian.Uint64(srow[i : i+8])
+				v1 := binary.LittleEndian.Uint64(srow[i+8 : i+16])
+				v2 := binary.LittleEndian.Uint64(srow[i+16 : i+24])
+				v3 := binary.LittleEndian.Uint64(srow[i+24 : i+32])
+				diff |= ((v0 & swarRGBMask64) ^ p064) | ((v1 & swarRGBMask64) ^ p064) |
+					((v2 & swarRGBMask64) ^ p064) | ((v3 & swarRGBMask64) ^ p064)
+				binary.LittleEndian.PutUint64(drow[i:i+8], (v0&swarGMask64)|((v0&swarRMask64)>>16)|((v0&swarBMask64)<<16)|swarAlpha64)
+				binary.LittleEndian.PutUint64(drow[i+8:i+16], (v1&swarGMask64)|((v1&swarRMask64)>>16)|((v1&swarBMask64)<<16)|swarAlpha64)
+				binary.LittleEndian.PutUint64(drow[i+16:i+24], (v2&swarGMask64)|((v2&swarRMask64)>>16)|((v2&swarBMask64)<<16)|swarAlpha64)
+				binary.LittleEndian.PutUint64(drow[i+24:i+32], (v3&swarGMask64)|((v3&swarRMask64)>>16)|((v3&swarBMask64)<<16)|swarAlpha64)
+			}
+			for ; i+8 <= rowBytes; i += 8 {
+				v := binary.LittleEndian.Uint64(srow[i : i+8])
+				diff |= (v & swarRGBMask64) ^ p064
+				binary.LittleEndian.PutUint64(drow[i:i+8], (v&swarGMask64)|((v&swarRMask64)>>16)|((v&swarBMask64)<<16)|swarAlpha64)
+			}
+			for ; i+4 <= rowBytes; i += 4 {
+				v := binary.LittleEndian.Uint32(srow[i : i+4])
+				diff |= uint64((v & 0x00ffffff) ^ p0)
+				drow[i] = byte(v >> 16)
+				drow[i+1] = byte(v >> 8)
+				drow[i+2] = byte(v)
+				drow[i+3] = 0xff
+			}
+		} else {
+			for ; i+32 <= rowBytes; i += 32 {
+				v0 := binary.LittleEndian.Uint64(srow[i : i+8])
+				v1 := binary.LittleEndian.Uint64(srow[i+8 : i+16])
+				v2 := binary.LittleEndian.Uint64(srow[i+16 : i+24])
+				v3 := binary.LittleEndian.Uint64(srow[i+24 : i+32])
+				diff |= (v0 ^ p064) | (v1 ^ p064) | (v2 ^ p064) | (v3 ^ p064)
+				binary.LittleEndian.PutUint64(drow[i:i+8], (v0&swarGAMask64)|((v0&swarRMask64)>>16)|((v0&swarBMask64)<<16))
+				binary.LittleEndian.PutUint64(drow[i+8:i+16], (v1&swarGAMask64)|((v1&swarRMask64)>>16)|((v1&swarBMask64)<<16))
+				binary.LittleEndian.PutUint64(drow[i+16:i+24], (v2&swarGAMask64)|((v2&swarRMask64)>>16)|((v2&swarBMask64)<<16))
+				binary.LittleEndian.PutUint64(drow[i+24:i+32], (v3&swarGAMask64)|((v3&swarRMask64)>>16)|((v3&swarBMask64)<<16))
+			}
+			for ; i+8 <= rowBytes; i += 8 {
+				v := binary.LittleEndian.Uint64(srow[i : i+8])
+				diff |= v ^ p064
+				binary.LittleEndian.PutUint64(drow[i:i+8], (v&swarGAMask64)|((v&swarRMask64)>>16)|((v&swarBMask64)<<16))
+			}
+			for ; i+4 <= rowBytes; i += 4 {
+				v := binary.LittleEndian.Uint32(srow[i : i+4])
+				diff |= uint64(v ^ p0)
+				drow[i] = byte(v >> 16)
+				drow[i+1] = byte(v >> 8)
+				drow[i+2] = byte(v)
+				drow[i+3] = byte(v >> 24)
+			}
+		}
+	}
+	return dst, diff != 0
+}
+
+// copyRGBAAndProbe copies stride-padded 32bpp RGBA into tightly packed RGBA while computing
+// nonUniformPixels in a single pass. When forceOpaque is true, output alpha is set to 0xff.
+func copyRGBAAndProbe(dst, src []byte, width, height, bytesPerRow int, forceOpaque bool) ([]byte, bool) {
+	if width <= 0 || height <= 0 {
+		return dst[:0], false
+	}
+	rowBytes := width * 4
+	need := rowBytes * height
+	if cap(dst) < need {
+		dst = make([]byte, need)
+	} else {
+		dst = dst[:need]
+	}
+	if bytesPerRow < rowBytes || len(src) < rowBytes {
+		return dst, false
+	}
+	p0 := binary.LittleEndian.Uint32(src[0:4])
+	if forceOpaque {
+		p0 &= 0x00ffffff
+	}
+	p064 := uint64(p0) | (uint64(p0) << 32)
+	var diff uint64
+
+	for y := 0; y < height; y++ {
+		sOff := y * bytesPerRow
+		dOff := y * rowBytes
+		if sOff+rowBytes > len(src) {
+			break
+		}
+		srow := src[sOff : sOff+rowBytes]
+		drow := dst[dOff : dOff+rowBytes]
+		if !forceOpaque {
+			copy(drow, srow)
+			if diff == 0 && nonUniformPixelsAgainst(drow, p0, p064) {
+				diff = 1
+			}
+			continue
+		}
+		i := 0
+		for ; i+32 <= rowBytes; i += 32 {
+			v0 := binary.LittleEndian.Uint64(srow[i : i+8])
+			v1 := binary.LittleEndian.Uint64(srow[i+8 : i+16])
+			v2 := binary.LittleEndian.Uint64(srow[i+16 : i+24])
+			v3 := binary.LittleEndian.Uint64(srow[i+24 : i+32])
+			diff |= ((v0 & swarRGBMask64) ^ p064) | ((v1 & swarRGBMask64) ^ p064) |
+				((v2 & swarRGBMask64) ^ p064) | ((v3 & swarRGBMask64) ^ p064)
+			binary.LittleEndian.PutUint64(drow[i:i+8], v0|swarAlpha64)
+			binary.LittleEndian.PutUint64(drow[i+8:i+16], v1|swarAlpha64)
+			binary.LittleEndian.PutUint64(drow[i+16:i+24], v2|swarAlpha64)
+			binary.LittleEndian.PutUint64(drow[i+24:i+32], v3|swarAlpha64)
+		}
+		for ; i+8 <= rowBytes; i += 8 {
+			v := binary.LittleEndian.Uint64(srow[i : i+8])
+			diff |= (v & swarRGBMask64) ^ p064
+			binary.LittleEndian.PutUint64(drow[i:i+8], v|swarAlpha64)
+		}
+		for ; i+4 <= rowBytes; i += 4 {
+			v := binary.LittleEndian.Uint32(srow[i : i+4])
+			diff |= uint64((v & 0x00ffffff) ^ p0)
+			binary.LittleEndian.PutUint32(drow[i:i+4], v|0xff000000)
+		}
+	}
+	return dst, diff != 0
+}
+
+func nonUniformPixelsAgainst(rgba []byte, p0 uint32, p064 uint64) bool {
+	n := len(rgba)
+	i := 0
+	for ; i+32 <= n; i += 32 {
+		v0 := binary.LittleEndian.Uint64(rgba[i : i+8])
+		v1 := binary.LittleEndian.Uint64(rgba[i+8 : i+16])
+		v2 := binary.LittleEndian.Uint64(rgba[i+16 : i+24])
+		v3 := binary.LittleEndian.Uint64(rgba[i+24 : i+32])
+		if ((v0 ^ p064) | (v1 ^ p064) | (v2 ^ p064) | (v3 ^ p064)) != 0 {
+			return true
+		}
+	}
+	for ; i+8 <= n; i += 8 {
+		if binary.LittleEndian.Uint64(rgba[i:i+8]) != p064 {
+			return true
+		}
+	}
+	for ; i+4 <= n; i += 4 {
+		if binary.LittleEndian.Uint32(rgba[i:i+4]) != p0 {
 			return true
 		}
 	}
 	return false
+}
+
+// nonUniformPixels reports whether an RGBA buffer contains more than one distinct pixel color.
+// Empty buffers return false. Uses 4x-unrolled SWAR64 comparisons with early exit.
+func nonUniformPixels(rgba []byte) bool {
+	if len(rgba) < 8 {
+		return false
+	}
+	p0 := binary.LittleEndian.Uint32(rgba[0:4])
+	p064 := uint64(p0) | (uint64(p0) << 32)
+	return nonUniformPixelsAgainst(rgba[4:], p0, p064)
 }
 
 // sortMovableWindowsKey matches Swift's case-insensitive appName, title, pid, id sort order.

@@ -43,6 +43,10 @@ type desktopRuntime struct {
 	trayCh         chan app.TraySummary
 	trayMenuMu     sync.Mutex
 	activeTrayMenu *mygo.Menu
+
+	sinkStopOnce sync.Once
+	sinkStopCh   chan struct{}
+	sinkQueue    chan func()
 }
 
 func runDesktopApp(svc *app.StudioService, displayVer string) {
@@ -60,6 +64,8 @@ func runDesktopApp(svc *app.StudioService, displayVer string) {
 		popouts:    make(map[string]*mygo.Window),
 		trayStopCh: make(chan struct{}),
 		trayCh:     make(chan app.TraySummary, 1),
+		sinkStopCh: make(chan struct{}),
+		sinkQueue:  make(chan func(), 64),
 	}
 	boot := app.GetSnapshot(svc)
 	applyMyGoTheme(boot.Appearance)
@@ -68,6 +74,39 @@ func runDesktopApp(svc *app.StudioService, displayVer string) {
 	rt.registerAppLifecycleHooks()
 	if err := mygo.App.Run(); err != nil {
 		log.Fatal(err)
+	}
+}
+
+func (rt *desktopRuntime) runSinkWorker() {
+	for {
+		select {
+		case <-rt.sinkStopCh:
+			return
+		case fn := <-rt.sinkQueue:
+			if rt.quitting.Load() {
+				return
+			}
+			fn()
+		}
+	}
+}
+
+// enqueueSinkTask dispatches potentially blocking stream sink reconciles off the
+// AppKit main thread while preserving FIFO ordering on a single worker goroutine.
+func (rt *desktopRuntime) enqueueSinkTask(fn func()) {
+	if rt.quitting.Load() || rt.sinkQueue == nil {
+		return
+	}
+	select {
+	case rt.sinkQueue <- fn:
+	default:
+		// Queue saturated: run asynchronously without blocking AppKit main thread.
+		go func() {
+			if rt.quitting.Load() {
+				return
+			}
+			fn()
+		}()
 	}
 }
 
@@ -82,11 +121,11 @@ func (rt *desktopRuntime) registerAppLifecycleHooks() {
 	mygo.App.OnActivate(func(hasVisibleWindows bool) {
 		go app.RefreshPermissions(rt.svc)
 		if !hasVisibleWindows {
-			rt.showMainWindow("")
+			rt.showMainWindow()
 		}
 	})
 	mygo.App.OnSecondInstance(func([]string, string) {
-		rt.showMainWindow("")
+		rt.showMainWindow()
 	})
 	mygo.App.WhenReady(rt.onAppReady)
 }
@@ -95,6 +134,7 @@ func (rt *desktopRuntime) onAppReady() {
 	rt.appCtx, rt.appCancel = context.WithCancel(context.Background())
 	rt.releaseKeepRunning = mygo.Power.KeepRunning("AgentScreen Virtual Display Studio")
 
+	go rt.runSinkWorker()
 	rt.initMainWindow()
 	rt.initTray()
 	rt.bindServiceCallbacks()
@@ -124,26 +164,34 @@ func (rt *desktopRuntime) initMainWindow() {
 	})
 
 	onBecomeVisible := func() {
-		app.SetWindowVisible(rt.svc, true)
+		if rt.quitting.Load() {
+			return
+		}
+		rt.enqueueSinkTask(func() { app.SetWindowVisible(rt.svc, true) })
 		go app.RefreshPermissions(rt.svc)
+	}
+	onBecomeHidden := func() {
+		if rt.quitting.Load() {
+			return
+		}
+		rt.enqueueSinkTask(func() { app.SetWindowVisible(rt.svc, false) })
 	}
 	rt.mainWin.OnShow(onBecomeVisible)
 	rt.mainWin.OnRestore(onBecomeVisible)
 	rt.mainWin.OnFocus(func() {
+		if rt.quitting.Load() {
+			return
+		}
 		go app.RefreshPermissions(rt.svc)
 	})
-	rt.mainWin.OnHide(func() {
-		app.SetWindowVisible(rt.svc, false)
-	})
-	rt.mainWin.OnMinimize(func() {
-		app.SetWindowVisible(rt.svc, false)
-	})
+	rt.mainWin.OnHide(onBecomeHidden)
+	rt.mainWin.OnMinimize(onBecomeHidden)
 	rt.mainWin.OnClose(func(e *mygo.CloseEvent) {
 		if rt.quitting.Load() {
 			return
 		}
 		e.PreventDefault()
-		app.SetWindowVisible(rt.svc, false)
+		rt.enqueueSinkTask(func() { app.SetWindowVisible(rt.svc, false) })
 		rt.mainWin.Hide()
 	})
 }
@@ -167,12 +215,13 @@ func (rt *desktopRuntime) bindServiceCallbacks() {
 			mygo.RunOnMain(func() { rt.setPopoutFloating(sessionID, floating) })
 		},
 	)
-	app.SetFocusStudioCallback(rt.svc, func(sessionID string) {
-		mygo.RunOnMain(func() { rt.showMainWindow(sessionID) })
+	app.SetFocusStudioCallback(rt.svc, func(_ string) {
+		// View selection and reconciliation are already performed by StudioService.FocusStudio.
+		mygo.RunOnMain(func() { rt.showMainWindow() })
 	})
 }
 
-func (rt *desktopRuntime) showMainWindow(sessionID string) {
+func (rt *desktopRuntime) showMainWindow() {
 	if rt.quitting.Load() || rt.mainWin == nil {
 		return
 	}
@@ -182,15 +231,10 @@ func (rt *desktopRuntime) showMainWindow(sessionID string) {
 	if rt.mainWin.IsMinimized() {
 		rt.mainWin.Restore()
 	}
-	app.SetWindowVisible(rt.svc, true)
+	rt.enqueueSinkTask(func() { app.SetWindowVisible(rt.svc, true) })
 	rt.mainWin.Show()
 	rt.mainWin.Focus()
 	mygo.App.Focus()
-	if sessionID != "" {
-		go func() {
-			_ = rt.svc.SetActiveView(app.LayoutStage, sessionID, true)
-		}()
-	}
 	go app.RefreshPermissions(rt.svc)
 }
 
@@ -206,7 +250,8 @@ func (rt *desktopRuntime) openPopoutWindow(sessionID string) {
 		}
 		existing.Show()
 		existing.Focus()
-		app.SetPopoutVisible(rt.svc, sessionID, true)
+		id := sessionID
+		rt.enqueueSinkTask(func() { app.SetPopoutVisible(rt.svc, id, true) })
 		return
 	}
 	rt.popoutsMu.Unlock()
@@ -244,19 +289,42 @@ func (rt *desktopRuntime) openPopoutWindow(sessionID string) {
 	rt.popoutsMu.Unlock()
 
 	id := sessionID
-	win.OnShow(func() { app.SetPopoutVisible(rt.svc, id, true) })
-	win.OnRestore(func() { app.SetPopoutVisible(rt.svc, id, true) })
-	win.OnHide(func() { app.SetPopoutVisible(rt.svc, id, false) })
-	win.OnMinimize(func() { app.SetPopoutVisible(rt.svc, id, false) })
+	win.OnShow(func() {
+		if rt.quitting.Load() {
+			return
+		}
+		rt.enqueueSinkTask(func() { app.SetPopoutVisible(rt.svc, id, true) })
+	})
+	win.OnRestore(func() {
+		if rt.quitting.Load() {
+			return
+		}
+		rt.enqueueSinkTask(func() { app.SetPopoutVisible(rt.svc, id, true) })
+	})
+	win.OnHide(func() {
+		if rt.quitting.Load() {
+			return
+		}
+		rt.enqueueSinkTask(func() { app.SetPopoutVisible(rt.svc, id, false) })
+	})
+	win.OnMinimize(func() {
+		if rt.quitting.Load() {
+			return
+		}
+		rt.enqueueSinkTask(func() { app.SetPopoutVisible(rt.svc, id, false) })
+	})
 	win.OnClosed(func() {
+		if rt.quitting.Load() {
+			return
+		}
 		rt.popoutsMu.Lock()
 		if cur, ok := rt.popouts[id]; ok && cur == win {
 			delete(rt.popouts, id)
 		}
 		rt.popoutsMu.Unlock()
-		app.RemovePopout(rt.svc, id)
+		rt.enqueueSinkTask(func() { app.RemovePopout(rt.svc, id) })
 	})
-	app.SetPopoutVisible(rt.svc, id, true)
+	rt.enqueueSinkTask(func() { app.SetPopoutVisible(rt.svc, id, true) })
 }
 
 func (rt *desktopRuntime) closePopoutWindow(sessionID string) {
@@ -299,6 +367,7 @@ func (rt *desktopRuntime) onBeforeQuit(*mygo.QuitEvent) {
 	app.SetThemeSyncCallback(rt.svc, nil)
 	app.SetPopoutCallbacks(rt.svc, nil, nil, nil)
 	app.SetFocusStudioCallback(rt.svc, nil)
+	rt.sinkStopOnce.Do(func() { close(rt.sinkStopCh) })
 	rt.trayStopOnce.Do(func() { close(rt.trayStopCh) })
 	rt.closeAllPopouts()
 

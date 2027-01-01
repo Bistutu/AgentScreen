@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"image"
 	"image/color"
 	"image/png"
@@ -15,6 +17,9 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/Bistutu/AgentScreen/internal/displaycore"
+	"github.com/Bistutu/AgentScreen/internal/protocol"
 )
 
 func TestToolSchemasAreFlatAndClientSafe(t *testing.T) {
@@ -299,5 +304,163 @@ func TestAssertVisualChangeExactRGBAndMacroRun(t *testing.T) {
 	}
 	if !foundDiff {
 		t.Fatalf("unexpected macro tool output: %s", out.String())
+	}
+}
+
+func TestErrorCodeOfDisplayFailureAndStrictIntArg(t *testing.T) {
+	cases := map[displaycore.FailureCode]protocol.ErrorCode{
+		displaycore.CodeInvalidInput:            protocol.ErrInvalidInput,
+		displaycore.CodeNameInUse:               protocol.ErrNameInUse,
+		displaycore.CodeBusy:                    protocol.ErrBusy,
+		displaycore.CodeCapacity:                protocol.ErrCapacity,
+		displaycore.CodeNotFound:                protocol.ErrNotFound,
+		displaycore.CodeOffline:                 protocol.ErrOffline,
+		displaycore.CodeUnavailable:             protocol.ErrUnavailable,
+		displaycore.CodeRecordingPermission:     protocol.ErrRecordingPermission,
+		displaycore.CodeAccessibilityPermission: protocol.ErrAccessibilityPermission,
+		displaycore.CodeWindowUnavailable:       protocol.ErrWindowUnavailable,
+		displaycore.CodeCaptureFailed:           protocol.ErrCaptureFailed,
+		displaycore.CodeTransport:               protocol.ErrTransport,
+		displaycore.CodeTimeout:                 protocol.ErrTimeout,
+		displaycore.CodeCancelled:               protocol.ErrCancelled,
+	}
+	for dfCode, want := range cases {
+		wrapped := fmt.Errorf("rpc failed: %w", displaycore.NewFailure(dfCode, "boom"))
+		if got := errorCodeOf(wrapped); got != want {
+			t.Errorf("errorCodeOf(%s) = %s, want %s", dfCode, got, want)
+		}
+	}
+	wrappedAPI := fmt.Errorf("wrap: %w", protocol.APIError{Code: protocol.ErrBusy, Message: "busy now"})
+	if got := errorCodeOf(wrappedAPI); got != protocol.ErrBusy {
+		t.Errorf("errorCodeOf(wrapped APIError) = %s, want %s", got, protocol.ErrBusy)
+	}
+
+	// Strict intArg rejects float/string/bool/null instead of coercing 1920.5 -> 1920.
+	req := strings.Join([]string{
+		`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"agentscreen_create_session","arguments":{"width":1920.5}}}`,
+		`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"agentscreen_create_session","arguments":{"height":"1080"}}}`,
+		`{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"agentscreen_create_session","arguments":{"ttlSec":null}}}`,
+		`{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"agentscreen_assert_visual_change","arguments":{"before":"/tmp/a.png","after":"/tmp/b.png","minChangedPercent":"bad"}}}`,
+	}, "\n") + "\n"
+	var out bytes.Buffer
+	if err := Serve(context.Background(), strings.NewReader(req), &out, Handler{
+		Create: func(context.Context, string, int, int, int) (any, error) {
+			t.Fatal("Create must not be called for invalid int args")
+			return nil, nil
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	for _, ln := range strings.Split(strings.TrimSpace(out.String()), "\n") {
+		if !strings.Contains(ln, `"isError":true`) || !strings.Contains(ln, `"code":"invalid_input"`) {
+			t.Fatalf("expected invalid_input error, got: %s", ln)
+		}
+	}
+}
+
+func TestSessionLocksEvictCancelAndDoNotStarvePool(t *testing.T) {
+	s := &server{sessLocks: make(map[string]*sessionLockEntry)}
+
+	releaseA, err := s.acquireSession(context.Background(), "s1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctxB, cancelB := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	defer cancelB()
+	if _, err := s.acquireSession(ctxB, "s1"); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("expected DeadlineExceeded waiting on locked session, got %v", err)
+	}
+	releaseA()
+	s.sessM.Lock()
+	remaining := len(s.sessLocks)
+	s.sessM.Unlock()
+	if remaining != 0 {
+		t.Fatalf("expected session lock map evicted to 0, got %d", remaining)
+	}
+
+	// 10 requests queued on slow session A must NOT consume the 8 global worker slots and starve session B.
+	inR, inW := io.Pipe()
+	outR, outW := io.Pipe()
+	gate := make(chan struct{})
+	done := make(chan error, 1)
+	go func() {
+		done <- Serve(context.Background(), inR, outW, Handler{
+			Capture: func(ctx context.Context, sessionID, _ string) (any, error) {
+				if sessionID == "slowA" {
+					select {
+					case <-gate:
+					case <-ctx.Done():
+						return nil, ctx.Err()
+					}
+				}
+				return map[string]any{"sessionId": sessionID}, nil
+			},
+		})
+		_ = outW.Close()
+	}()
+
+	fastDone := make(chan bool, 1)
+	go func() {
+		dec := json.NewDecoder(outR)
+		for {
+			var msg struct {
+				ID int `json:"id"`
+			}
+			if err := dec.Decode(&msg); err != nil {
+				return
+			}
+			if msg.ID == 99 {
+				fastDone <- true
+			}
+		}
+	}()
+
+	for i := 1; i <= 10; i++ {
+		fmt.Fprintf(inW, `{"jsonrpc":"2.0","id":%d,"method":"tools/call","params":{"name":"agentscreen_capture","arguments":{"sessionId":"slowA","output":"/tmp/a.png"}}}`+"\n", i)
+	}
+	time.Sleep(25 * time.Millisecond)
+	fmt.Fprintf(inW, `{"jsonrpc":"2.0","id":99,"method":"tools/call","params":{"name":"agentscreen_capture","arguments":{"sessionId":"fastB","output":"/tmp/b.png"}}}`+"\n")
+
+	select {
+	case <-fastDone:
+	case <-time.After(500 * time.Millisecond):
+		close(gate)
+		_ = inW.Close()
+		t.Fatal("fastB starved behind slowA session queue")
+	}
+	close(gate)
+	_ = inW.Close()
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+}
+
+type failingWriter struct{ err error }
+
+func (w failingWriter) Write([]byte) (int, error) { return 0, w.err }
+
+func TestServeCtxCancelOnIdleStdinAndWriteError(t *testing.T) {
+	inR, inW := io.Pipe()
+	defer inW.Close()
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() {
+		done <- Serve(ctx, inR, io.Discard, Handler{})
+	}()
+	time.Sleep(15 * time.Millisecond)
+	cancel()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("expected nil on ctx cancel, got %v", err)
+		}
+	case <-time.After(500 * time.Millisecond):
+		t.Fatal("Serve blocked on idle stdin after ctx cancellation")
+	}
+
+	writeErr := errors.New("broken pipe")
+	err := Serve(context.Background(), strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"ping"}`+"\n"), failingWriter{err: writeErr}, Handler{})
+	if !errors.Is(err, writeErr) {
+		t.Fatalf("expected write error propagated, got %v", err)
 	}
 }

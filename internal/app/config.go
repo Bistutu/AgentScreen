@@ -113,7 +113,8 @@ func loadStudioPreferences(configDir string) studioPreferences {
 	return prefs
 }
 
-// saveStudioPreferences writes studio.json atomically via temp file + chmod 0600 + rename.
+// saveStudioPreferences writes studio.json atomically via temp file + fsync + rename.
+// os.CreateTemp creates temp files with 0600 permissions directly.
 func saveStudioPreferences(configDir string, prefs studioPreferences) error {
 	if configDir == "" {
 		return nil
@@ -148,9 +149,9 @@ func saveStudioPreferences(configDir string, prefs studioPreferences) error {
 		_ = tmp.Close()
 		return fmt.Errorf("write temp preferences file: %w", err)
 	}
-	if err := tmp.Chmod(0o600); err != nil {
+	if err := tmp.Sync(); err != nil {
 		_ = tmp.Close()
-		return fmt.Errorf("chmod temp preferences file: %w", err)
+		return fmt.Errorf("sync temp preferences file: %w", err)
 	}
 	if err := tmp.Close(); err != nil {
 		return fmt.Errorf("close temp preferences file: %w", err)

@@ -6,6 +6,7 @@ import {
   formatResolution,
   gridColumnCount,
   remainingLeaseLabel,
+  type LeaseCountdown,
 } from "../lib/format.ts";
 import DisplayCanvas from "./DisplayCanvas.vue";
 import StudioIcon from "./StudioIcon.vue";
@@ -14,7 +15,6 @@ const props = defineProps<{
   sessions: DisplaySession[];
   selectedId: string | null;
   bridge: StudioBridge;
-  frameSeqs: Record<string, number>;
   pausedIds: Set<string>;
   popoutIds: Set<string>;
   savingIds: Set<string>;
@@ -50,10 +50,15 @@ function statusColor(session: DisplaySession): string {
   return session.id === props.selectedId ? "var(--accent-ink)" : "var(--status-live)";
 }
 
-function leaseInfo(session: DisplaySession) {
-  if (!session.expiresAt) return null;
-  return remainingLeaseLabel(session.expiresAt, props.nowMs);
-}
+const leaseInfoMap = computed<Record<string, LeaseCountdown | null>>(() => {
+  const out: Record<string, LeaseCountdown | null> = {};
+  for (const session of props.sessions) {
+    out[session.id] = session.expiresAt
+      ? remainingLeaseLabel(session.expiresAt, props.nowMs)
+      : null;
+  }
+  return out;
+});
 
 onMounted(() => {
   if (containerRef.value && typeof ResizeObserver !== "undefined") {
@@ -99,7 +104,6 @@ onBeforeUnmount(() => {
           <DisplayCanvas
             :session="session"
             :bridge="bridge"
-            :frame-seq="frameSeqs[session.id] ?? 1"
             :paused="pausedIds.has(session.id)"
             :shows-cursor="showsCursor"
             :screen-recording-granted="screenRecordingGranted"
@@ -131,11 +135,11 @@ onBeforeUnmount(() => {
               {{ formatResolution(session.size) }}
             </span>
             <span
-              v-if="leaseInfo(session)"
+              v-if="leaseInfoMap[session.id]"
               class="font-mono-metric shrink-0 text-[10.5px]"
-              :style="{ color: leaseInfo(session)!.isWarning ? 'var(--status-warning)' : 'var(--ink-secondary)' }"
+              :style="{ color: leaseInfoMap[session.id]!.isWarning ? 'var(--status-warning)' : 'var(--ink-secondary)' }"
             >
-              {{ leaseInfo(session)!.isExpiring ? t("Expiring…") : leaseInfo(session)!.text }}
+              {{ leaseInfoMap[session.id]!.isExpiring ? t("Expiring…") : leaseInfoMap[session.id]!.text }}
             </span>
           </div>
 
@@ -190,11 +194,11 @@ onBeforeUnmount(() => {
     <Transition name="toast">
       <div
         v-if="toast"
-        class="hud-pill pointer-events-none fixed bottom-3.5 left-1/2 z-30 -translate-x-1/2 flex items-center gap-2 rounded-full px-3 py-[7px] shadow-xl"
+        class="hud-pill pointer-events-none fixed bottom-[68px] left-1/2 z-30 -translate-x-1/2 flex items-center gap-2 rounded-full px-3 py-[7px] shadow-xl"
         data-testid="studio-toast"
       >
         <StudioIcon
-          :name="toast.isWarning ? 'warning' : toast.icon === 'camera' ? 'camera' : 'checkCircle'"
+          :name="toast.isWarning ? 'warning' : toast.icon === 'camera' ? 'camera' : toast.icon === 'copy' ? 'copy' : 'checkCircle'"
           :size="12"
           :style="{ color: toast.isWarning ? 'var(--hud-status-warning)' : 'var(--hud-status-live)' }"
         />

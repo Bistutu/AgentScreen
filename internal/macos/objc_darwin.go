@@ -74,11 +74,18 @@ const (
 	kAXValueTypeCGPoint = uint32(1)
 	kAXValueTypeCGSize  = uint32(2)
 
-	kCVReturnSuccess               = int32(0)
-	kCVPixelFormatType_32BGRA      = uint32(0x42475241) // 'BGRA'
-	kCVPixelBufferLock_ReadOnly    = uint64(1)
-	kCGImageAlphaPremultipliedLast = uint32(1)
-	kCGBitmapByteOrder32Big        = uint32(4 << 12)
+	kCVReturnSuccess                = int32(0)
+	kCVPixelFormatType_32BGRA       = uint32(0x42475241) // 'BGRA'
+	kCVPixelBufferLock_ReadOnly     = uint64(1)
+	kCGBitmapAlphaInfoMask          = uint32(0x1F)
+	kCGBitmapByteOrderMask          = uint32(0x7000)
+	kCGBitmapByteOrderDefault       = uint32(0 << 12)
+	kCGBitmapByteOrder32Little      = uint32(2 << 12)
+	kCGBitmapByteOrder32Big         = uint32(4 << 12)
+	kCGImageAlphaPremultipliedLast  = uint32(1)
+	kCGImageAlphaPremultipliedFirst = uint32(2)
+	kCGImageAlphaNoneSkipLast       = uint32(5)
+	kCGImageAlphaNoneSkipFirst      = uint32(6)
 
 	kSCStreamOutputTypeScreen = int64(0)
 	kSCFrameStatusComplete    = int64(0)
@@ -130,11 +137,14 @@ var (
 	// libSystem / libdispatch
 	dispatchQueueAttrMakeWithQOS func(attr uintptr, qos uint32, relativePriority int32) uintptr
 	dispatchQueueCreate          func(label string, attr uintptr) uintptr
+	dispatchRelease              func(object uintptr)
 
 	// CoreFoundation
 	cfRelease                  func(cf uintptr)
 	cfRetain                   func(cf uintptr) uintptr
 	cfGetTypeID                func(cf uintptr) uintptr
+	cfStringGetTypeID          func() uintptr
+	cfArrayGetTypeID           func() uintptr
 	cfStringCreateWithCString  func(alloc uintptr, cStr string, encoding uint32) uintptr
 	cfStringGetLength          func(str uintptr) int64
 	cfStringGetMaxSizeForEnc   func(length int64, encoding uint32) int64
@@ -148,6 +158,8 @@ var (
 	cfNumberGetTypeID          func() uintptr
 	cfBooleanGetValue          func(b uintptr) bool
 	cfBooleanGetTypeID         func() uintptr
+	cfDataGetBytePtr           func(data uintptr) unsafe.Pointer
+	cfDataGetLength            func(data uintptr) int64
 	cfTypeArrayCallBacksAddr   uintptr
 	cfTypeDictKeyCallBacksAddr uintptr
 	cfTypeDictValCallBacksAddr uintptr
@@ -158,6 +170,10 @@ var (
 	cgDisplayIsActive                 func(display uint32) uint32
 	cgDisplayPixelsWide               func(display uint32) uintptr
 	cgDisplayPixelsHigh               func(display uint32) uintptr
+	cgDisplayCopyDisplayMode          func(display uint32) uintptr
+	cgDisplayModeGetPixelWidth        func(mode uintptr) uintptr
+	cgDisplayModeGetPixelHeight       func(mode uintptr) uintptr
+	cgDisplayModeRelease              func(mode uintptr)
 	cgDisplayBounds                   func(display uint32) cgRect
 	cgGetActiveDisplayList            func(maxDisplays uint32, activeDisplays *uint32, displayCount *uint32) int32
 	cgBeginDisplayConfiguration       func(config *uintptr) int32
@@ -175,6 +191,12 @@ var (
 	cgColorSpaceRelease               func(space uintptr)
 	cgImageGetWidth                   func(img uintptr) uintptr
 	cgImageGetHeight                  func(img uintptr) uintptr
+	cgImageGetBitsPerPixel            func(img uintptr) uintptr
+	cgImageGetBitsPerComponent        func(img uintptr) uintptr
+	cgImageGetBytesPerRow             func(img uintptr) uintptr
+	cgImageGetBitmapInfo              func(img uintptr) uint32
+	cgImageGetDataProvider            func(img uintptr) uintptr
+	cgDataProviderCopyData            func(provider uintptr) uintptr
 	cgImageRelease                    func(img uintptr)
 	cgBitmapContextCreate             func(data unsafe.Pointer, width, height, bitsPerComponent, bytesPerRow uintptr, space uintptr, bitmapInfo uint32) uintptr
 	cgContextDrawImage                func(ctx uintptr, rect cgRect, img uintptr)
@@ -210,8 +232,19 @@ var (
 	cvPixelBufferGetHeight                  func(pb uintptr) uintptr
 	cvPixelBufferGetBytesPerRow             func(pb uintptr) uintptr
 
+	// Immutable cached CFString / CFArray constants (allocated once in loadFrameworks).
+	axAttrWindows       uintptr
+	axAttrMinimized     uintptr
+	axAttrTitle         uintptr
+	axAttrPosition      uintptr
+	axAttrSize          uintptr
+	axCandAttrsArray    uintptr // [AXMinimized, AXTitle, AXPosition, AXSize]
+	axBatchedAttrsArray uintptr // [AXTitle, AXPosition, AXSize, AXMinimized]
+	cfKeyNSScreenNumber uintptr
+
 	// ScreenCaptureKit string key constants
-	scStreamFrameInfoStatusVal uintptr
+	scStreamFrameInfoStatusVal     uintptr
+	scStreamFrameInfoDirtyRectsVal uintptr
 )
 
 func mustDlopen(path string) uintptr {
@@ -283,11 +316,14 @@ func loadFrameworks() {
 		// libdispatch
 		purego.RegisterLibFunc(&dispatchQueueAttrMakeWithQOS, libSystem, "dispatch_queue_attr_make_with_qos_class")
 		purego.RegisterLibFunc(&dispatchQueueCreate, libSystem, "dispatch_queue_create")
+		purego.RegisterLibFunc(&dispatchRelease, libSystem, "dispatch_release")
 
 		// CoreFoundation
 		purego.RegisterLibFunc(&cfRelease, libCF, "CFRelease")
 		purego.RegisterLibFunc(&cfRetain, libCF, "CFRetain")
 		purego.RegisterLibFunc(&cfGetTypeID, libCF, "CFGetTypeID")
+		purego.RegisterLibFunc(&cfStringGetTypeID, libCF, "CFStringGetTypeID")
+		purego.RegisterLibFunc(&cfArrayGetTypeID, libCF, "CFArrayGetTypeID")
 		purego.RegisterLibFunc(&cfStringCreateWithCString, libCF, "CFStringCreateWithCString")
 		purego.RegisterLibFunc(&cfStringGetLength, libCF, "CFStringGetLength")
 		purego.RegisterLibFunc(&cfStringGetMaxSizeForEnc, libCF, "CFStringGetMaximumSizeForEncoding")
@@ -301,6 +337,8 @@ func loadFrameworks() {
 		purego.RegisterLibFunc(&cfNumberGetTypeID, libCF, "CFNumberGetTypeID")
 		purego.RegisterLibFunc(&cfBooleanGetValue, libCF, "CFBooleanGetValue")
 		purego.RegisterLibFunc(&cfBooleanGetTypeID, libCF, "CFBooleanGetTypeID")
+		purego.RegisterLibFunc(&cfDataGetBytePtr, libCF, "CFDataGetBytePtr")
+		purego.RegisterLibFunc(&cfDataGetLength, libCF, "CFDataGetLength")
 		cfTypeArrayCallBacksAddr, _ = purego.Dlsym(libCF, "kCFTypeArrayCallBacks")
 		cfTypeDictKeyCallBacksAddr, _ = purego.Dlsym(libCF, "kCFTypeDictionaryKeyCallBacks")
 		cfTypeDictValCallBacksAddr, _ = purego.Dlsym(libCF, "kCFTypeDictionaryValueCallBacks")
@@ -311,6 +349,10 @@ func loadFrameworks() {
 		purego.RegisterLibFunc(&cgDisplayIsActive, libCG, "CGDisplayIsActive")
 		purego.RegisterLibFunc(&cgDisplayPixelsWide, libCG, "CGDisplayPixelsWide")
 		purego.RegisterLibFunc(&cgDisplayPixelsHigh, libCG, "CGDisplayPixelsHigh")
+		purego.RegisterLibFunc(&cgDisplayCopyDisplayMode, libCG, "CGDisplayCopyDisplayMode")
+		purego.RegisterLibFunc(&cgDisplayModeGetPixelWidth, libCG, "CGDisplayModeGetPixelWidth")
+		purego.RegisterLibFunc(&cgDisplayModeGetPixelHeight, libCG, "CGDisplayModeGetPixelHeight")
+		purego.RegisterLibFunc(&cgDisplayModeRelease, libCG, "CGDisplayModeRelease")
 		purego.RegisterLibFunc(&cgDisplayBounds, libCG, "CGDisplayBounds")
 		purego.RegisterLibFunc(&cgGetActiveDisplayList, libCG, "CGGetActiveDisplayList")
 		purego.RegisterLibFunc(&cgBeginDisplayConfiguration, libCG, "CGBeginDisplayConfiguration")
@@ -328,6 +370,12 @@ func loadFrameworks() {
 		purego.RegisterLibFunc(&cgColorSpaceRelease, libCG, "CGColorSpaceRelease")
 		purego.RegisterLibFunc(&cgImageGetWidth, libCG, "CGImageGetWidth")
 		purego.RegisterLibFunc(&cgImageGetHeight, libCG, "CGImageGetHeight")
+		purego.RegisterLibFunc(&cgImageGetBitsPerPixel, libCG, "CGImageGetBitsPerPixel")
+		purego.RegisterLibFunc(&cgImageGetBitsPerComponent, libCG, "CGImageGetBitsPerComponent")
+		purego.RegisterLibFunc(&cgImageGetBytesPerRow, libCG, "CGImageGetBytesPerRow")
+		purego.RegisterLibFunc(&cgImageGetBitmapInfo, libCG, "CGImageGetBitmapInfo")
+		purego.RegisterLibFunc(&cgImageGetDataProvider, libCG, "CGImageGetDataProvider")
+		purego.RegisterLibFunc(&cgDataProviderCopyData, libCG, "CGDataProviderCopyData")
 		purego.RegisterLibFunc(&cgImageRelease, libCG, "CGImageRelease")
 		purego.RegisterLibFunc(&cgBitmapContextCreate, libCG, "CGBitmapContextCreate")
 		purego.RegisterLibFunc(&cgContextDrawImage, libCG, "CGContextDrawImage")
@@ -353,6 +401,18 @@ func loadFrameworks() {
 		purego.RegisterLibFunc(&axValueGetValue, libAX, "AXValueGetValue")
 		purego.RegisterLibFunc(&axValueCreate, libAX, "AXValueCreate")
 
+		// Cache immutable AX / AppKit CFString and CFArray constants (never released).
+		axAttrWindows = cfString("AXWindows")
+		axAttrMinimized = cfString("AXMinimized")
+		axAttrTitle = cfString("AXTitle")
+		axAttrPosition = cfString("AXPosition")
+		axAttrSize = cfString("AXSize")
+		cfKeyNSScreenNumber = cfString("NSScreenNumber")
+		candAttrs := [4]uintptr{axAttrMinimized, axAttrTitle, axAttrPosition, axAttrSize}
+		axCandAttrsArray = cfArrayCreate(0, &candAttrs[0], 4, cfTypeArrayCallBacksAddr)
+		batchedAttrs := [4]uintptr{axAttrTitle, axAttrPosition, axAttrSize, axAttrMinimized}
+		axBatchedAttrsArray = cfArrayCreate(0, &batchedAttrs[0], 4, cfTypeArrayCallBacksAddr)
+
 		if hasCoreMedia {
 			purego.RegisterLibFunc(&cmSampleBufferGetImageBuffer, libCoreMedia, "CMSampleBufferGetImageBuffer")
 			purego.RegisterLibFunc(&cmSampleBufferGetSampleAttachmentsArray, libCoreMedia, "CMSampleBufferGetSampleAttachmentsArray")
@@ -367,6 +427,7 @@ func loadFrameworks() {
 		}
 		if hasScreenCaptureKit {
 			scStreamFrameInfoStatusVal = dlsymPtrVal(libSCKit, "SCStreamFrameInfoStatus")
+			scStreamFrameInfoDirtyRectsVal = dlsymPtrVal(libSCKit, "SCStreamFrameInfoDirtyRects")
 		}
 	})
 }
@@ -418,6 +479,7 @@ func sendSel(obj id, s objc.SEL, args ...uintptr) id {
 	return id(r)
 }
 
+//go:uintptrescapes
 func sendBool(obj id, selector string, args ...uintptr) bool {
 	if obj == 0 {
 		return false
@@ -425,6 +487,7 @@ func sendBool(obj id, selector string, args ...uintptr) bool {
 	return byte(send(obj, selector, args...)) != 0
 }
 
+//go:uintptrescapes
 func sendInt(obj id, selector string, args ...uintptr) int64 {
 	if obj == 0 {
 		return 0
@@ -553,16 +616,23 @@ func cfString(s string) uintptr {
 }
 
 // goCFString reads a CFStringRef as a Go string without releasing it.
+// Safely returns "" for non-CFString values (e.g. AXValue(kAXValueAXErrorType)).
 func goCFString(cf uintptr) string {
-	if cf == 0 {
+	if cf == 0 || cfGetTypeID(cf) != cfStringGetTypeID() {
 		return ""
 	}
 	n := cfStringGetLength(cf)
-	if n == 0 {
+	if n <= 0 {
 		return ""
 	}
 	maxSize := cfStringGetMaxSizeForEnc(n, kCFStringEncodingUTF8) + 1
-	buf := make([]byte, maxSize)
+	var stackBuf [256]byte
+	var buf []byte
+	if maxSize <= int64(len(stackBuf)) {
+		buf = stackBuf[:maxSize]
+	} else {
+		buf = make([]byte, maxSize)
+	}
 	if !cfStringGetCString(cf, &buf[0], maxSize, kCFStringEncodingUTF8) {
 		return ""
 	}
@@ -645,10 +715,33 @@ func cfDictString(dict uintptr, key uintptr) (string, bool) {
 		return "", false
 	}
 	val := cfDictionaryGetValue(dict, key)
-	if val == 0 {
+	if val == 0 || cfGetTypeID(val) != cfStringGetTypeID() {
 		return "", false
 	}
 	return goCFString(val), true
+}
+
+// displayBackingPixels returns the true backing pixel dimensions of displayID using
+// CGDisplayCopyDisplayMode (so HiDPI 2x displays report 2x pixel dimensions), falling
+// back to CGDisplayPixelsWide/High when mode metadata is unavailable.
+func displayBackingPixels(displayID uint32) (int, int) {
+	loadFrameworks()
+	if mode := cgDisplayCopyDisplayMode(displayID); mode != 0 {
+		w := int(cgDisplayModeGetPixelWidth(mode))
+		h := int(cgDisplayModeGetPixelHeight(mode))
+		cgDisplayModeRelease(mode)
+		if w > 0 && h > 0 {
+			return w, h
+		}
+	}
+	return int(cgDisplayPixelsWide(displayID)), int(cgDisplayPixelsHigh(displayID))
+}
+
+// releaseDispatchQueue releases a libdispatch queue created by dispatch_queue_create.
+func releaseDispatchQueue(q uintptr) {
+	if q != 0 && dispatchRelease != nil {
+		dispatchRelease(q)
+	}
 }
 
 // makeSerialQueue creates a serial dispatch queue with the given QoS class.

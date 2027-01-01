@@ -89,7 +89,7 @@ func TestDarwinMockCLIAndMCPSmoke(t *testing.T) {
 		`{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"agentscreen_create_session","arguments":{"name":"MCP","width":1280,"height":720,"ttlSec":120}}}`,
 	}
 	var out bytes.Buffer
-	h := darwinMCPHandler(client)
+	h := mcp.NewDarwinHandler(client)
 	h.Version = "0.2.0-test"
 	if err := mcp.Serve(context.Background(), strings.NewReader(strings.Join(lines, "\n")+"\n"), &out, h); err != nil {
 		t.Fatalf("mcp.Serve batch 1: %v", err)

@@ -47,7 +47,11 @@ export interface StudioBridge {
   copyText(text: string): Promise<void>;
   setActiveView(mode: LayoutMode, selectedSessionId: string, sidebarOpen: boolean): Promise<void>;
 
-  getFrameUrl(sessionId: string, seq: number): string | null;
+  getFrameUrl(
+    sessionId: string,
+    seq: number,
+    options?: { fmt?: "aspf" | "jpeg"; base?: number }
+  ): string | null;
   renderSyntheticFrame?(
     canvas: HTMLCanvasElement,
     session: DisplaySession,

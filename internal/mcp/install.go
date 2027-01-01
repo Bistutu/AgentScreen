@@ -318,16 +318,19 @@ func stripJSONC(src []byte) []byte {
 
 // removeTOMLSection removes header (e.g. [mcp_servers.agentscreen]) AND any child subtables
 // such as [mcp_servers.agentscreen.env], ignoring commented headers and collapsing extra blank lines.
+// Untouched files are returned byte-for-byte unchanged so --uninstall never rewrites them.
 func removeTOMLSection(content, header string) string {
 	tableName := strings.TrimSuffix(strings.TrimPrefix(header, "["), "]")
 	subPrefix := tableName + "."
 	lines := strings.Split(content, "\n")
 	out := make([]string, 0, len(lines))
 	skipping := false
+	removed := false
 	for _, line := range lines {
 		if name, ok := parseTOMLTableHeader(line); ok {
 			if name == tableName || strings.HasPrefix(name, subPrefix) {
 				skipping = true
+				removed = true
 				continue
 			}
 			skipping = false
@@ -335,6 +338,9 @@ func removeTOMLSection(content, header string) string {
 		if !skipping {
 			out = append(out, line)
 		}
+	}
+	if !removed {
+		return content
 	}
 	// Collapse consecutive blank lines introduced by section removal.
 	collapsed := make([]string, 0, len(out))
@@ -399,11 +405,12 @@ func writeAtomic0600(path string, data []byte) error {
 		return err
 	}
 	tmpName := tmp.Name()
-	defer os.Remove(tmpName)
-	if err := tmp.Chmod(0o600); err != nil {
-		_ = tmp.Close()
-		return err
-	}
+	renamed := false
+	defer func() {
+		if !renamed {
+			_ = os.Remove(tmpName)
+		}
+	}()
 	if _, err := tmp.Write(data); err != nil {
 		_ = tmp.Close()
 		return err
@@ -415,5 +422,9 @@ func writeAtomic0600(path string, data []byte) error {
 	if err := tmp.Close(); err != nil {
 		return err
 	}
-	return os.Rename(tmpName, path)
+	if err := os.Rename(tmpName, path); err != nil {
+		return err
+	}
+	renamed = true
+	return nil
 }

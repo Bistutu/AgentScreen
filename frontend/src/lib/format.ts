@@ -296,6 +296,10 @@ export function sanitizedFilename(name: string, fallback = "AgentScreen"): strin
   return cleaned || fallback;
 }
 
+export function windowKey(win: { pid: number; id: number }): string {
+  return `${win.pid}-${win.id}`;
+}
+
 export function windowFitsInRect(winBounds: DisplayRect, target: DisplayRect): boolean {
   return winBounds.width <= target.width && winBounds.height <= target.height;
 }

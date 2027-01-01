@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import type { PixelSize } from "../types/studio.ts";
+import type { PixelSize, ToastNotice } from "../types/studio.ts";
 import { QUICK_CREATE_PRESETS, formatResolution } from "../lib/format.ts";
 import DisplayStageGlyph from "./DisplayStageGlyph.vue";
 import StudioIcon from "./StudioIcon.vue";
@@ -11,6 +11,7 @@ defineProps<{
   localAccessibilityGranted: boolean;
   hasDaemonRecordingMismatch: boolean;
   hasDaemonAccessibilityMismatch: boolean;
+  toast?: ToastNotice | null;
   t: (key: string, params?: Record<string, string | number> | readonly (string | number)[]) => string;
 }>();
 
@@ -25,7 +26,7 @@ const emit = defineEmits<{
 
 <template>
   <div
-    class="flex h-full w-full items-center justify-center overflow-y-auto p-6 select-none"
+    class="relative flex h-full w-full items-center justify-center overflow-y-auto p-6 select-none"
     data-testid="studio-empty-state"
   >
     <div class="flex max-w-[680px] flex-col items-center gap-5 text-center">
@@ -259,5 +260,22 @@ const emit = defineEmits<{
         </div>
       </div>
     </div>
+
+    <Transition name="toast">
+      <div
+        v-if="toast"
+        class="hud-pill pointer-events-none fixed bottom-4 left-1/2 z-30 -translate-x-1/2 flex items-center gap-2 rounded-full px-3 py-[7px] shadow-xl"
+        data-testid="studio-toast"
+      >
+        <StudioIcon
+          :name="toast.isWarning ? 'warning' : toast.icon === 'camera' ? 'camera' : toast.icon === 'copy' ? 'copy' : 'checkCircle'"
+          :size="12"
+          :style="{ color: toast.isWarning ? 'var(--hud-status-warning)' : 'var(--hud-status-live)' }"
+        />
+        <span class="whitespace-nowrap text-[11.5px] font-medium" :style="{ color: 'var(--hud-ink-primary)' }">
+          {{ toast.text }}
+        </span>
+      </div>
+    </Transition>
   </div>
 </template>

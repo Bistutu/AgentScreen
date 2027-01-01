@@ -20,12 +20,12 @@ const props = defineProps<{
   sessions: DisplaySession[];
   creating: boolean;
   canCreate: boolean;
+  onSubmit: (req: CreateDisplayRequest) => Promise<void>;
   t: (key: string, params?: Record<string, string | number> | readonly (string | number)[]) => string;
 }>();
 
 const emit = defineEmits<{
   (e: "cancel"): void;
-  (e: "submit", req: CreateDisplayRequest): Promise<void> | void;
 }>();
 
 const selectedMode = ref<DisplayPresetSpec["id"] | "custom">("fhd1080");
@@ -35,6 +35,7 @@ const displayName = ref("");
 const leaseId = ref<LeaseOptionId>("none");
 const hiDPI = ref(false);
 const localError = ref<string | null>(null);
+const submitting = ref(false);
 
 const topRowPresets = computed(() => [
   DISPLAY_PRESETS[0], // 1080p
@@ -64,7 +65,8 @@ const resolvedSize = computed<PixelSize>(() => {
 
 const isValid = computed(() => customValidation.value.valid);
 
-const canSubmit = computed(() => isValid.value && props.canCreate && !props.creating);
+const isBusy = computed(() => props.creating || submitting.value);
+const canSubmit = computed(() => isValid.value && props.canCreate && !isBusy.value);
 
 const namePlaceholder = computed(() => {
   const suggestion = suggestedDisplayName(props.sessions);
@@ -105,21 +107,33 @@ function swapOrientation(): void {
   localError.value = null;
 }
 
-async function onSubmit(): Promise<void> {
+async function onFormSubmit(): Promise<void> {
   if (!canSubmit.value) return;
   localError.value = null;
+  submitting.value = true;
   const lease = LEASE_OPTIONS.find((l) => l.id === leaseId.value);
-  const req: CreateDisplayRequest = {
-    name: displayName.value.trim(),
-    width: resolvedSize.value.width,
-    height: resolvedSize.value.height,
-    ttlSeconds: lease?.seconds ?? null,
-    hiDPI: hiDPI.value,
-  };
+  const req: CreateDisplayRequest =
+    lease?.seconds == null
+      ? {
+          name: displayName.value.trim(),
+          width: resolvedSize.value.width,
+          height: resolvedSize.value.height,
+          persist: true,
+          hiDPI: hiDPI.value,
+        }
+      : {
+          name: displayName.value.trim(),
+          width: resolvedSize.value.width,
+          height: resolvedSize.value.height,
+          ttlSeconds: lease.seconds,
+          hiDPI: hiDPI.value,
+        };
   try {
-    await emit("submit", req);
+    await props.onSubmit(req);
   } catch (err) {
     localError.value = err instanceof Error ? err.message : String(err);
+  } finally {
+    submitting.value = false;
   }
 }
 </script>
@@ -132,11 +146,11 @@ async function onSubmit(): Promise<void> {
     aria-modal="true"
     :aria-label="t('New display')"
     data-testid="create-display-modal"
-    @click.self="!creating && emit('cancel')"
+    @click.self="!isBusy && emit('cancel')"
   >
     <form
       class="studio-modal w-[440px] max-w-full p-[18px] flex flex-col gap-3 select-none"
-      @submit.prevent="onSubmit"
+      @submit.prevent="onFormSubmit"
     >
       <!-- Header -->
       <div class="flex items-baseline justify-between gap-2">
@@ -436,13 +450,13 @@ async function onSubmit(): Promise<void> {
       <!-- Footer Actions -->
       <div class="flex items-center justify-end gap-2 pt-1">
         <span
-          v-if="creating"
+          v-if="isBusy"
           class="studio-spinner inline-block h-3.5 w-3.5 rounded-full border-2 border-[var(--border-strong)] border-t-[var(--accent-fill)]"
         />
         <button
           type="button"
           class="btn-secondary"
-          :disabled="creating"
+          :disabled="isBusy"
           data-testid="create-cancel-btn"
           @click="emit('cancel')"
         >

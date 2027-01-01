@@ -107,3 +107,45 @@ func TestExecuteModes(t *testing.T) {
 		t.Fatalf("unexpected stop result: %+v", stopRes)
 	}
 }
+
+func TestCLIFlagEdgeCases(t *testing.T) {
+	id := displaycore.NewUUID()
+
+	// --name --json must not strip --json as a global flag.
+	res := Execute([]string{"create", "--name", "--json"}, nil)
+	if res.ExitCode != 2 || res.Stdout != "" || !strings.Contains(res.Stderr, "Missing value for --name") {
+		t.Fatalf("expected non-JSON exit 2 for --name --json, got %+v", res)
+	}
+
+	// --title -h must not trigger --help.
+	moveCmd, err := Parse([]string{"move", id, "--pid", "123", "--title", "-h"})
+	if err != nil || moveCmd.Request.Name == nil || *moveCmd.Request.Name != "-h" {
+		t.Fatalf("expected title -h parsed cleanly, got %+v err=%v", moveCmd, err)
+	}
+	var called bool
+	moveExec := Execute([]string{"move", id, "--pid", "123", "--title", "-h"}, func(req displaycore.DisplayRequest, _ bool, _ displaycore.BackendKind) (displaycore.DisplayResponse, error) {
+		called = true
+		if req.Name == nil || *req.Name != "-h" {
+			t.Fatalf("expected -h title passed to transport, got %+v", req.Name)
+		}
+		return displaycore.DisplayResponse{Session: &displaycore.DisplaySession{ID: id, Name: "Win"}}, nil
+	})
+	if moveExec.ExitCode != 0 || !called {
+		t.Fatalf("expected move --title -h to execute, got %+v called=%v", moveExec, called)
+	}
+
+	// Canonical duplicate --output / -o detection.
+	if _, err := Parse([]string{"screenshot", id, "--output", "/tmp/a.png", "-o", "/tmp/b.png"}); err == nil {
+		t.Fatal("expected duplicate error for --output and -o")
+	}
+
+	// Reject single-dash flags as missing values for --output / -o.
+	if _, err := Parse([]string{"screenshot", id, "--output", "-o"}); err == nil {
+		t.Fatal("expected missing value error for --output -o")
+	}
+
+	// Usage documents mcp subcommands.
+	if !strings.Contains(Usage(), "agentscreen mcp <serve|install|status>") {
+		t.Fatalf("expected Usage() to document mcp subcommands:\n%s", Usage())
+	}
+}

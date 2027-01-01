@@ -76,6 +76,43 @@ func TestReadOnlyDarwinProbes(t *testing.T) {
 		if got := goCFString(cf); got != sample {
 			t.Fatalf("goCFString(cfString(%q)) = %q", sample, got)
 		}
+
+		// Verify CFTypeID validation prevents AXValue/non-CFString crashes.
+		if cfStringGetTypeID() == 0 || cfArrayGetTypeID() == 0 {
+			t.Fatal("CFStringGetTypeID / CFArrayGetTypeID not loaded")
+		}
+		pt := cgPoint{X: 10, Y: 20}
+		axVal := axValueCreate(kAXValueTypeCGPoint, unsafe.Pointer(&pt))
+		if axVal != 0 {
+			defer cfRelease(axVal)
+			if got := goCFString(axVal); got != "" {
+				t.Fatalf("goCFString(AXValue) = %q, want empty", got)
+			}
+		}
+		if got := goCFString(cfBooleanTrueVal); got != "" {
+			t.Fatalf("goCFString(CFBoolean) = %q, want empty", got)
+		}
+		if axAttrWindows == 0 || axCandAttrsArray == 0 || axBatchedAttrsArray == 0 || cfKeyNSScreenNumber == 0 {
+			t.Fatal("cached immutable AX/CF constants not initialized")
+		}
+		if cfGetTypeID(axCandAttrsArray) != cfArrayGetTypeID() || cfGetTypeID(axBatchedAttrsArray) != cfArrayGetTypeID() {
+			t.Fatal("cached AX attr arrays have wrong CFTypeID")
+		}
+		key := cfString("nonStringKey")
+		defer cfRelease(key)
+		kArr := [1]uintptr{key}
+		vArr := [1]uintptr{cfBooleanTrueVal}
+		dict := cfDictionaryCreate(0, &kArr[0], &vArr[0], 1, cfTypeDictKeyCallBacksAddr, cfTypeDictValCallBacksAddr)
+		if dict != 0 {
+			defer cfRelease(dict)
+			if s, ok := cfDictString(dict, key); ok || s != "" {
+				t.Fatalf("cfDictString on boolean value returned (%q, %v), want (\"\", false)", s, ok)
+			}
+		}
+
+		if bw, bh := displayBackingPixels(mainID); bw <= 0 || bh <= 0 {
+			t.Fatalf("displayBackingPixels(%d) = (%d,%d), want positive", mainID, bw, bh)
+		}
 	})
 
 	unsub := subscribeDisplayReconfig(func(uint32, uint32) {})

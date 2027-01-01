@@ -1,6 +1,7 @@
 package displaycore
 
 import (
+	"bytes"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
@@ -325,17 +326,18 @@ type DisplayEvent struct {
 
 // DisplayResponse is the RPC response envelope for DisplayCore.
 type DisplayResponse struct {
-	Error    *DisplayFailure  `json:"error,omitempty"`
-	Sessions []DisplaySession `json:"sessions,omitempty"`
-	Session  *DisplaySession  `json:"session,omitempty"`
-	Doctor   *DisplayDoctor   `json:"doctor,omitempty"`
-	PNG      []byte           `json:"png,omitempty"`
-	Path     string           `json:"path,omitempty"`
-	SHA256   string           `json:"sha256,omitempty"`
-	Width    *int             `json:"width,omitempty"`
-	Height   *int             `json:"height,omitempty"`
-	Revision *uint64          `json:"revision,omitempty"`
-	Event    *DisplayEvent    `json:"event,omitempty"`
+	Error            *DisplayFailure  `json:"error,omitempty"`
+	Sessions         []DisplaySession `json:"sessions,omitempty"`
+	Session          *DisplaySession  `json:"session,omitempty"`
+	Doctor           *DisplayDoctor   `json:"doctor,omitempty"`
+	PNG              []byte           `json:"png,omitempty"`
+	Path             string           `json:"path,omitempty"`
+	SHA256           string           `json:"sha256,omitempty"`
+	Width            *int             `json:"width,omitempty"`
+	Height           *int             `json:"height,omitempty"`
+	NonUniformPixels *bool            `json:"nonUniformPixels,omitempty"`
+	Revision         *uint64          `json:"revision,omitempty"`
+	Event            *DisplayEvent    `json:"event,omitempty"`
 }
 
 // OK reports whether Error is nil.
@@ -344,34 +346,36 @@ func (r DisplayResponse) OK() bool {
 }
 
 type wireDisplayResponse struct {
-	OK       bool              `json:"ok"`
-	Error    *DisplayFailure   `json:"error,omitempty"`
-	Sessions *[]DisplaySession `json:"sessions,omitempty"`
-	Session  *DisplaySession   `json:"session,omitempty"`
-	Doctor   *DisplayDoctor    `json:"doctor,omitempty"`
-	PNG      []byte            `json:"png,omitempty"`
-	Path     string            `json:"path,omitempty"`
-	SHA256   string            `json:"sha256,omitempty"`
-	Width    *int              `json:"width,omitempty"`
-	Height   *int              `json:"height,omitempty"`
-	Revision *uint64           `json:"revision,omitempty"`
-	Event    *DisplayEvent     `json:"event,omitempty"`
+	OK               bool              `json:"ok"`
+	Error            *DisplayFailure   `json:"error,omitempty"`
+	Sessions         *[]DisplaySession `json:"sessions,omitempty"`
+	Session          *DisplaySession   `json:"session,omitempty"`
+	Doctor           *DisplayDoctor    `json:"doctor,omitempty"`
+	PNG              []byte            `json:"png,omitempty"`
+	Path             string            `json:"path,omitempty"`
+	SHA256           string            `json:"sha256,omitempty"`
+	Width            *int              `json:"width,omitempty"`
+	Height           *int              `json:"height,omitempty"`
+	NonUniformPixels *bool             `json:"nonUniformPixels,omitempty"`
+	Revision         *uint64           `json:"revision,omitempty"`
+	Event            *DisplayEvent     `json:"event,omitempty"`
 }
 
 // MarshalJSON encodes DisplayResponse including the derived "ok" field matching Swift DisplayResponse.
 func (r DisplayResponse) MarshalJSON() ([]byte, error) {
 	wire := wireDisplayResponse{
-		OK:       r.Error == nil,
-		Error:    r.Error,
-		Session:  r.Session,
-		Doctor:   r.Doctor,
-		PNG:      r.PNG,
-		Path:     r.Path,
-		SHA256:   r.SHA256,
-		Width:    r.Width,
-		Height:   r.Height,
-		Revision: r.Revision,
-		Event:    r.Event,
+		OK:               r.Error == nil,
+		Error:            r.Error,
+		Session:          r.Session,
+		Doctor:           r.Doctor,
+		PNG:              r.PNG,
+		Path:             r.Path,
+		SHA256:           r.SHA256,
+		Width:            r.Width,
+		Height:           r.Height,
+		NonUniformPixels: r.NonUniformPixels,
+		Revision:         r.Revision,
+		Event:            r.Event,
 	}
 	if r.Sessions != nil {
 		s := r.Sessions
@@ -383,18 +387,19 @@ func (r DisplayResponse) MarshalJSON() ([]byte, error) {
 // UnmarshalJSON decodes DisplayResponse and verifies that "ok" agrees with presence of "error".
 func (r *DisplayResponse) UnmarshalJSON(data []byte) error {
 	var raw struct {
-		OK       *bool            `json:"ok"`
-		Error    *DisplayFailure  `json:"error,omitempty"`
-		Sessions []DisplaySession `json:"sessions,omitempty"`
-		Session  *DisplaySession  `json:"session,omitempty"`
-		Doctor   *DisplayDoctor   `json:"doctor,omitempty"`
-		PNG      []byte           `json:"png,omitempty"`
-		Path     string           `json:"path,omitempty"`
-		SHA256   string           `json:"sha256,omitempty"`
-		Width    *int             `json:"width,omitempty"`
-		Height   *int             `json:"height,omitempty"`
-		Revision *uint64          `json:"revision,omitempty"`
-		Event    *DisplayEvent    `json:"event,omitempty"`
+		OK               *bool            `json:"ok"`
+		Error            *DisplayFailure  `json:"error,omitempty"`
+		Sessions         []DisplaySession `json:"sessions,omitempty"`
+		Session          *DisplaySession  `json:"session,omitempty"`
+		Doctor           *DisplayDoctor   `json:"doctor,omitempty"`
+		PNG              []byte           `json:"png,omitempty"`
+		Path             string           `json:"path,omitempty"`
+		SHA256           string           `json:"sha256,omitempty"`
+		Width            *int             `json:"width,omitempty"`
+		Height           *int             `json:"height,omitempty"`
+		NonUniformPixels *bool            `json:"nonUniformPixels,omitempty"`
+		Revision         *uint64          `json:"revision,omitempty"`
+		Event            *DisplayEvent    `json:"event,omitempty"`
 	}
 	if err := json.Unmarshal(data, &raw); err != nil {
 		return err
@@ -406,17 +411,18 @@ func (r *DisplayResponse) UnmarshalJSON(data []byte) error {
 		return errors.New("inconsistent reply status in DisplayResponse")
 	}
 	*r = DisplayResponse{
-		Error:    raw.Error,
-		Sessions: raw.Sessions,
-		Session:  raw.Session,
-		Doctor:   raw.Doctor,
-		PNG:      raw.PNG,
-		Path:     raw.Path,
-		SHA256:   raw.SHA256,
-		Width:    raw.Width,
-		Height:   raw.Height,
-		Revision: raw.Revision,
-		Event:    raw.Event,
+		Error:            raw.Error,
+		Sessions:         raw.Sessions,
+		Session:          raw.Session,
+		Doctor:           raw.Doctor,
+		PNG:              raw.PNG,
+		Path:             raw.Path,
+		SHA256:           raw.SHA256,
+		Width:            raw.Width,
+		Height:           raw.Height,
+		NonUniformPixels: raw.NonUniformPixels,
+		Revision:         raw.Revision,
+		Event:            raw.Event,
 	}
 	return nil
 }
@@ -463,30 +469,34 @@ func (p PreviewCaptureProfile) Size() PixelSize {
 }
 
 // FrameRGBA holds a single decoded RGBA frame buffer.
+// DirtyRects is optional; nil means the dirty region is unknown.
 type FrameRGBA struct {
-	Width     int
-	Height    int
-	Stride    int
-	Pix       []byte
-	Seq       uint64
-	Timestamp time.Time
+	Width      int
+	Height     int
+	Stride     int
+	Pix        []byte
+	Seq        uint64
+	Timestamp  time.Time
+	DirtyRects []DisplayRect
 }
 
 // ScreenshotData holds encoded PNG screenshot bytes and integrity metadata.
 type ScreenshotData struct {
-	Data   []byte
-	SHA256 string
-	Width  int
-	Height int
+	Data             []byte
+	SHA256           string
+	Width            int
+	Height           int
+	NonUniformPixels bool
 }
 
 // TempScreenshotFile describes a staged 0600 screenshot file ready for atomic commit or discard.
 type TempScreenshotFile struct {
-	TempPath   string
-	TargetPath string
-	SHA256     string
-	Width      int
-	Height     int
+	TempPath         string
+	TargetPath       string
+	SHA256           string
+	Width            int
+	Height           int
+	NonUniformPixels bool
 }
 
 // SHA256Hex computes the lowercase hexadecimal SHA-256 digest of data.
@@ -533,9 +543,6 @@ func WriteTempScreenshot(outputPath string, shot ScreenshotData) (TempScreenshot
 	if _, err := f.Write(shot.Data); err != nil {
 		return TempScreenshotFile{}, NewFailure(CodeCaptureFailed, fmt.Sprintf("Could not write temporary screenshot file: %v.", err))
 	}
-	if err := f.Chmod(0o600); err != nil {
-		return TempScreenshotFile{}, NewFailure(CodeCaptureFailed, fmt.Sprintf("Could not secure temporary screenshot file: %v.", err))
-	}
 	if err := f.Close(); err != nil {
 		return TempScreenshotFile{}, NewFailure(CodeCaptureFailed, fmt.Sprintf("Could not finalize temporary screenshot file: %v.", err))
 	}
@@ -545,11 +552,12 @@ func WriteTempScreenshot(outputPath string, shot ScreenshotData) (TempScreenshot
 	}
 	ok = true
 	return TempScreenshotFile{
-		TempPath:   tempPath,
-		TargetPath: target,
-		SHA256:     digest,
-		Width:      shot.Width,
-		Height:     shot.Height,
+		TempPath:         tempPath,
+		TargetPath:       target,
+		SHA256:           digest,
+		Width:            shot.Width,
+		Height:           shot.Height,
+		NonUniformPixels: shot.NonUniformPixels,
 	}, nil
 }
 
@@ -571,14 +579,13 @@ func DiscardTempFile(capture TempScreenshotFile) {
 
 // MarshalJSONCompact encodes v as compact UTF-8 JSON without trailing newline (no HTML escaping).
 func MarshalJSONCompact(v any) ([]byte, error) {
-	var buf strings.Builder
+	var buf bytes.Buffer
 	enc := json.NewEncoder(&buf)
 	enc.SetEscapeHTML(false)
 	if err := enc.Encode(v); err != nil {
 		return nil, err
 	}
-	s := buf.String()
-	return []byte(strings.TrimSuffix(s, "\n")), nil
+	return bytes.TrimSuffix(buf.Bytes(), []byte{'\n'}), nil
 }
 
 // FormatISO8601 formats t in RFC3339 UTC second precision ("2006-01-02T15:04:05Z").

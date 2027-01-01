@@ -4,11 +4,12 @@ import (
 	"container/heap"
 	"context"
 	"fmt"
-	"math"
 	"strings"
 	"sync"
 	"time"
 )
+
+const expiringWindow = 60 * time.Second
 
 type registryEntry struct {
 	id                   string
@@ -20,6 +21,8 @@ type registryEntry struct {
 	backendKind          BackendKind
 	expiresAt            *time.Time
 	expirationGeneration uint64
+	cbMu                 sync.Mutex // guards SetOnStateChange vs removed without holding DisplayRegistry.mu
+	removed              bool
 }
 
 func (e *registryEntry) makeSession(now time.Time) DisplaySession {
@@ -38,7 +41,7 @@ func (e *registryEntry) makeSession(now time.Time) DisplaySession {
 	var state DisplayState
 	if boundsCopy == nil {
 		state = StateOffline
-	} else if e.expiresAt != nil && e.expiresAt.Sub(now) <= 60*time.Second {
+	} else if e.expiresAt != nil && e.expiresAt.Sub(now) <= expiringWindow {
 		state = StateExpiring
 	} else {
 		state = StateOnline
@@ -98,21 +101,23 @@ type DisplayRegistry struct {
 	clock    Clock
 	capacity int
 
-	mu                      sync.Mutex
-	entries                 []*registryEntry
-	idToIndex               map[string]int
-	nameToID                map[string]string
-	pendingNames            map[string]struct{}
-	expHeap                 expirationMinHeap
-	hasEarliestDeadline     bool
-	earliestDeadline        time.Time
-	generationCounter       uint64
-	cachedSnapshot          []DisplaySession
-	snapshotDirty           bool
-	uncachedConnectionCount int
-	revision                uint64
-	subscribers             map[uint64]*subscriber
-	nextSubID               uint64
+	mu                        sync.Mutex
+	entries                   []*registryEntry
+	idToIndex                 map[string]int
+	nameToID                  map[string]string
+	pendingNames              map[string]struct{}
+	expHeap                   expirationMinHeap
+	hasEarliestDeadline       bool
+	earliestDeadline          time.Time
+	hasNextExpiringTransition bool
+	nextExpiringTransitionAt  time.Time
+	generationCounter         uint64
+	cachedSnapshot            []DisplaySession
+	snapshotDirty             bool
+	uncachedConnectionCount   int
+	revision                  uint64
+	subscribers               map[uint64]*subscriber
+	nextSubID                 uint64
 }
 
 // NewDisplayRegistry creates a DisplayRegistry backed by backend and clock.
@@ -156,6 +161,14 @@ func (r *DisplayRegistry) Count() int {
 	return n
 }
 
+// CountWithRevision returns the active session count and state revision atomically.
+func (r *DisplayRegistry) CountWithRevision() (int, uint64) {
+	r.mu.Lock()
+	n, rev := len(r.entries), r.revision
+	r.mu.Unlock()
+	return n, rev
+}
+
 // IsEmpty reports whether there are no active sessions and no in-flight creations.
 func (r *DisplayRegistry) IsEmpty() bool {
 	r.mu.Lock()
@@ -179,13 +192,9 @@ func (r *DisplayRegistry) NextExpiration() *time.Time {
 // and an unsubscribe function that closes and removes the subscription cleanly.
 func (r *DisplayRegistry) Subscribe() (<-chan DisplayEvent, func()) {
 	r.mu.Lock()
-	r.expireIfNeededLocked()
-	var snapshot []DisplaySession
-	if !r.snapshotDirty && r.uncachedConnectionCount == 0 {
-		snapshot = cloneSessions(r.cachedSnapshot)
-	} else {
-		snapshot = cloneSessions(r.rebuildSnapshotLocked())
-	}
+	now := r.clock.Now()
+	expired := r.expireIfNeededCollectLocked(now)
+	snapshot := r.freshSnapshotLocked(now)
 	rev := r.revision
 	r.nextSubID++
 	subID := r.nextSubID
@@ -198,6 +207,7 @@ func (r *DisplayRegistry) Subscribe() (<-chan DisplayEvent, func()) {
 		Sessions: snapshot,
 	}
 	r.mu.Unlock()
+	r.disconnectAll(expired)
 
 	var once sync.Once
 	cancel := func() {
@@ -216,15 +226,22 @@ func (r *DisplayRegistry) Subscribe() (<-chan DisplayEvent, func()) {
 	return sub.ch, cancel
 }
 
+// ListWithRevision returns a copy of all active sessions and the state revision atomically.
+func (r *DisplayRegistry) ListWithRevision() ([]DisplaySession, uint64) {
+	r.mu.Lock()
+	now := r.clock.Now()
+	expired := r.expireIfNeededCollectLocked(now)
+	sessions := cloneSessions(r.freshSnapshotLocked(now))
+	rev := r.revision
+	r.mu.Unlock()
+	r.disconnectAll(expired)
+	return sessions, rev
+}
+
 // List returns a copy of all active sessions in insertion order.
 func (r *DisplayRegistry) List() []DisplaySession {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	r.expireIfNeededLocked()
-	if !r.snapshotDirty && r.uncachedConnectionCount == 0 {
-		return cloneSessions(r.cachedSnapshot)
-	}
-	return cloneSessions(r.rebuildSnapshotLocked())
+	sessions, _ := r.ListWithRevision()
+	return sessions
 }
 
 // Create validates arguments, reserves the display name, calls backend.Connect without holding
@@ -238,7 +255,7 @@ func (r *DisplayRegistry) Create(ctx context.Context, inputName *string, size Pi
 	}
 
 	r.mu.Lock()
-	expiredEvents := r.expireIfNeededCollectLocked()
+	expiredEvents := r.expireIfNeededCollectLocked(r.clock.Now())
 	if len(r.entries)+len(r.pendingNames) >= r.capacity {
 		r.mu.Unlock()
 		r.disconnectAll(expiredEvents)
@@ -297,7 +314,7 @@ func (r *DisplayRegistry) Create(ctx context.Context, inputName *string, size Pi
 	r.mu.Lock()
 	delete(r.pendingNames, key)
 	rawNow := r.clock.Now()
-	createdAt := time.Unix(int64(math.Floor(float64(rawNow.UnixNano())/1e9)), 0).UTC()
+	createdAt := time.Unix(rawNow.Unix(), 0).UTC()
 	var expiresAt *time.Time
 	if ttl != nil {
 		t := rawNow.Add(time.Duration(*ttl) * time.Second).UTC()
@@ -330,30 +347,35 @@ func (r *DisplayRegistry) Create(ctx context.Context, inputName *string, size Pi
 		r.refreshEarliestDeadlineLocked()
 	}
 	session := entry.makeSession(createdAt)
-	r.markDirtyAndEmitLocked(EventCreated, id)
+	r.markDirtyAndEmitLocked(EventCreated, id, rawNow)
 	r.mu.Unlock()
 
-	conn.SetOnStateChange(func(bool) {
-		r.handleConnectionStateChange(id)
-	})
+	entry.cbMu.Lock()
+	if !entry.removed {
+		conn.SetOnStateChange(func(bool) {
+			r.handleConnectionStateChange(id)
+		})
+	}
+	entry.cbMu.Unlock()
 	return session, nil
 }
 
 // Session returns a snapshot of the session with id, or CodeNotFound.
 func (r *DisplayRegistry) Session(id string) (DisplaySession, error) {
 	r.mu.Lock()
-	expired := r.expireIfNeededCollectLocked()
+	now := r.clock.Now()
+	expired := r.expireIfNeededCollectLocked(now)
 	var (
 		session DisplaySession
 		found   bool
 	)
-	if !r.snapshotDirty && r.uncachedConnectionCount == 0 {
+	if r.isSnapshotFreshLocked(now) {
 		if idx, ok := r.idToIndex[id]; ok && idx < len(r.cachedSnapshot) {
 			session = cloneSession(r.cachedSnapshot[idx])
 			found = true
 		}
 	} else if idx, ok := r.idToIndex[id]; ok {
-		session = r.entries[idx].makeSession(r.clock.Now())
+		session = r.entries[idx].makeSession(now)
 		found = true
 	}
 	r.mu.Unlock()
@@ -370,14 +392,14 @@ func (r *DisplayRegistry) Renew(id string, ttl *int) (DisplaySession, error) {
 		return DisplaySession{}, err
 	}
 	r.mu.Lock()
-	expired := r.expireIfNeededCollectLocked()
+	now := r.clock.Now()
+	expired := r.expireIfNeededCollectLocked(now)
 	idx, ok := r.idToIndex[id]
 	if !ok {
 		r.mu.Unlock()
 		r.disconnectAll(expired)
 		return DisplaySession{}, NewFailure(CodeNotFound, "This display session has ended.")
 	}
-	now := r.clock.Now()
 	var newExpiry *time.Time
 	if ttl != nil {
 		t := now.Add(time.Duration(*ttl) * time.Second).UTC()
@@ -392,7 +414,7 @@ func (r *DisplayRegistry) Renew(id string, ttl *int) (DisplaySession, error) {
 	}
 	r.refreshEarliestDeadlineLocked()
 	session := r.entries[idx].makeSession(now)
-	r.markDirtyAndEmitLocked(EventUpdated, id)
+	r.markDirtyAndEmitLocked(EventUpdated, id, now)
 	r.mu.Unlock()
 	r.disconnectAll(expired)
 	return session, nil
@@ -401,7 +423,8 @@ func (r *DisplayRegistry) Renew(id string, ttl *int) (DisplaySession, error) {
 // Close removes and disconnects a single active session.
 func (r *DisplayRegistry) Close(id string) (DisplaySession, error) {
 	r.mu.Lock()
-	expired := r.expireIfNeededCollectLocked()
+	now := r.clock.Now()
+	expired := r.expireIfNeededCollectLocked(now)
 	idx, ok := r.idToIndex[id]
 	if !ok {
 		r.mu.Unlock()
@@ -410,31 +433,30 @@ func (r *DisplayRegistry) Close(id string) (DisplaySession, error) {
 	}
 	removed := r.removeEntryLocked(idx)
 	r.refreshEarliestDeadlineLocked()
-	session := removed.makeSession(r.clock.Now())
-	r.markDirtyAndEmitLocked(EventRemoved, id)
+	session := removed.makeSession(now)
+	r.markDirtyAndEmitLocked(EventRemoved, id, now)
 	r.mu.Unlock()
 
 	r.disconnectAll(expired)
-	removed.conn.SetOnStateChange(nil)
-	removed.conn.Disconnect()
+	disconnectEntry(removed)
 	return session, nil
 }
 
 // CloseAll removes and disconnects all active sessions.
 func (r *DisplayRegistry) CloseAll() []DisplaySession {
 	r.mu.Lock()
-	expired := r.expireIfNeededCollectLocked()
+	now := r.clock.Now()
+	expired := r.expireIfNeededCollectLocked(now)
 	if len(r.entries) == 0 {
 		r.mu.Unlock()
 		r.disconnectAll(expired)
 		return nil
 	}
-	now := r.clock.Now()
 	closed := make([]DisplaySession, len(r.entries))
-	toDisconnect := make([]DisplayConnection, len(r.entries))
+	toDisconnect := make([]*registryEntry, len(r.entries))
+	copy(toDisconnect, r.entries)
 	for i, e := range r.entries {
 		closed[i] = e.makeSession(now)
-		toDisconnect[i] = e.conn
 	}
 	r.entries = nil
 	r.idToIndex = make(map[string]int, r.capacity)
@@ -442,22 +464,21 @@ func (r *DisplayRegistry) CloseAll() []DisplaySession {
 	r.expHeap = nil
 	r.hasEarliestDeadline = false
 	r.earliestDeadline = time.Time{}
+	r.hasNextExpiringTransition = false
+	r.nextExpiringTransitionAt = time.Time{}
 	r.uncachedConnectionCount = 0
-	r.markDirtyAndEmitLocked(EventRemoved, "")
+	r.markDirtyAndEmitLocked(EventRemoved, "", now)
 	r.mu.Unlock()
 
 	r.disconnectAll(expired)
-	for _, c := range toDisconnect {
-		c.SetOnStateChange(nil)
-		c.Disconnect()
-	}
+	r.disconnectAll(toDisconnect)
 	return closed
 }
 
 // Expire evicts all sessions whose lease deadline has passed.
 func (r *DisplayRegistry) Expire() []DisplaySession {
 	r.mu.Lock()
-	expiredEntries, expiredSessions := r.expireLocked()
+	expiredEntries, expiredSessions := r.expireLocked(r.clock.Now())
 	r.mu.Unlock()
 	r.disconnectAll(expiredEntries)
 	return expiredSessions
@@ -474,10 +495,16 @@ func (r *DisplayRegistry) InvalidateTopology() {
 	for i, e := range r.entries {
 		conns[i] = e.conn
 	}
+	r.mu.Unlock()
+
 	for _, c := range conns {
 		c.InvalidateGeometry()
 	}
-	r.markDirtyAndEmitLocked(EventUpdated, "")
+
+	r.mu.Lock()
+	if len(r.entries) > 0 {
+		r.markDirtyAndEmitLocked(EventUpdated, "", r.clock.Now())
+	}
 	r.mu.Unlock()
 }
 
@@ -485,12 +512,7 @@ func (r *DisplayRegistry) InvalidateTopology() {
 func (r *DisplayRegistry) NotifyStopping() {
 	r.mu.Lock()
 	r.revision++
-	var sessions []DisplaySession
-	if !r.snapshotDirty && r.uncachedConnectionCount == 0 {
-		sessions = cloneSessions(r.cachedSnapshot)
-	} else {
-		sessions = cloneSessions(r.rebuildSnapshotLocked())
-	}
+	sessions := r.freshSnapshotLocked(r.clock.Now())
 	ev := DisplayEvent{
 		Revision: r.revision,
 		Kind:     EventStopping,
@@ -501,6 +523,15 @@ func (r *DisplayRegistry) NotifyStopping() {
 			select {
 			case sub.ch <- ev:
 			default:
+				// Evict oldest buffered event so EventStopping is never silently dropped.
+				select {
+				case <-sub.ch:
+				default:
+				}
+				select {
+				case sub.ch <- ev:
+				default:
+				}
 			}
 			sub.closed = true
 			close(sub.ch)
@@ -519,41 +550,30 @@ func (r *DisplayRegistry) handleConnectionStateChange(id string) {
 		r.mu.Unlock()
 		return
 	}
-	r.entries[idx].conn.InvalidateGeometry()
-	r.markDirtyAndEmitLocked(EventUpdated, id)
+	conn := r.entries[idx].conn
+	r.mu.Unlock()
+
+	conn.InvalidateGeometry()
+
+	r.mu.Lock()
+	if idx, ok := r.idToIndex[id]; ok && r.entries[idx].conn == conn {
+		r.markDirtyAndEmitLocked(EventUpdated, id, r.clock.Now())
+	}
 	r.mu.Unlock()
 }
 
-func (r *DisplayRegistry) expireIfNeededLocked() {
-	expired, _ := r.expireIfNeededLockedWithReturn()
-	if len(expired) > 0 {
-		// Disconnect asynchronously? Better keep non-reentrant or do after lock release in callers.
-		// Callers that hold r.mu directly only include Subscribe/List which call expireIfNeededCollectLocked
-		// or safe non-reentrant mock/real Disconnect.
-		go r.disconnectAll(expired)
+func (r *DisplayRegistry) expireIfNeededCollectLocked(now time.Time) []*registryEntry {
+	if !r.hasEarliestDeadline || now.Before(r.earliestDeadline) {
+		return nil
 	}
-}
-
-func (r *DisplayRegistry) expireIfNeededCollectLocked() []*registryEntry {
-	expired, _ := r.expireIfNeededLockedWithReturn()
+	expired, _ := r.expireLocked(now)
 	return expired
 }
 
-func (r *DisplayRegistry) expireIfNeededLockedWithReturn() ([]*registryEntry, []DisplaySession) {
-	if !r.hasEarliestDeadline {
-		return nil, nil
-	}
-	if !r.clock.Now().Before(r.earliestDeadline) {
-		return r.expireLocked()
-	}
-	return nil, nil
-}
-
-func (r *DisplayRegistry) expireLocked() ([]*registryEntry, []DisplaySession) {
+func (r *DisplayRegistry) expireLocked(now time.Time) ([]*registryEntry, []DisplaySession) {
 	if len(r.expHeap) == 0 {
 		return nil, nil
 	}
-	now := r.clock.Now()
 	var expiredEntries []*registryEntry
 	var expiredSessions []DisplaySession
 
@@ -579,15 +599,22 @@ func (r *DisplayRegistry) expireLocked() ([]*registryEntry, []DisplaySession) {
 		if len(expiredSessions) == 1 {
 			affected = expiredSessions[0].ID
 		}
-		r.markDirtyAndEmitLocked(EventExpired, affected)
+		r.markDirtyAndEmitLocked(EventExpired, affected, now)
 	}
 	return expiredEntries, expiredSessions
 }
 
+func disconnectEntry(e *registryEntry) {
+	e.cbMu.Lock()
+	e.removed = true
+	e.conn.SetOnStateChange(nil)
+	e.cbMu.Unlock()
+	e.conn.Disconnect()
+}
+
 func (r *DisplayRegistry) disconnectAll(entries []*registryEntry) {
 	for _, e := range entries {
-		e.conn.SetOnStateChange(nil)
-		e.conn.Disconnect()
+		disconnectEntry(e)
 	}
 }
 
@@ -636,33 +663,61 @@ func (r *DisplayRegistry) nextDefaultNameLocked() string {
 	}
 }
 
-func (r *DisplayRegistry) rebuildSnapshotLocked() []DisplaySession {
-	now := r.clock.Now()
+func (r *DisplayRegistry) isSnapshotFreshLocked(now time.Time) bool {
+	if r.snapshotDirty || r.uncachedConnectionCount != 0 {
+		return false
+	}
+	if r.hasNextExpiringTransition && !now.Before(r.nextExpiringTransitionAt) {
+		return false
+	}
+	return true
+}
+
+func (r *DisplayRegistry) freshSnapshotLocked(now time.Time) []DisplaySession {
+	if r.isSnapshotFreshLocked(now) {
+		return r.cachedSnapshot
+	}
+	return r.rebuildSnapshotLocked(now)
+}
+
+func (r *DisplayRegistry) rebuildSnapshotLocked(now time.Time) []DisplaySession {
 	list := make([]DisplaySession, len(r.entries))
+	hasNext := false
+	var nextTransition time.Time
 	for i, e := range r.entries {
 		list[i] = e.makeSession(now)
+		if e.expiresAt != nil {
+			tr := e.expiresAt.Add(-expiringWindow)
+			if tr.After(now) && (!hasNext || tr.Before(nextTransition)) {
+				hasNext = true
+				nextTransition = tr
+			}
+		}
 	}
+	r.hasNextExpiringTransition = hasNext
+	r.nextExpiringTransitionAt = nextTransition
 	r.cachedSnapshot = list
 	r.snapshotDirty = false
 	return list
 }
 
-func (r *DisplayRegistry) markDirtyAndEmitLocked(kind EventKind, affectedID string) {
+func (r *DisplayRegistry) markDirtyAndEmitLocked(kind EventKind, affectedID string, now time.Time) {
 	r.snapshotDirty = true
 	r.revision++
 	if len(r.subscribers) == 0 {
 		return
 	}
-	snapshot := r.rebuildSnapshotLocked()
+	// Share the freshly rebuilt immutable snapshot slice across all subscribers (O(sessions)).
+	snapshot := r.rebuildSnapshotLocked(now)
+	ev := DisplayEvent{
+		Revision:   r.revision,
+		Kind:       kind,
+		Sessions:   snapshot,
+		AffectedID: affectedID,
+	}
 	for _, sub := range r.subscribers {
 		if sub.closed {
 			continue
-		}
-		ev := DisplayEvent{
-			Revision:   r.revision,
-			Kind:       kind,
-			Sessions:   cloneSessions(snapshot),
-			AffectedID: affectedID,
 		}
 		select {
 		case sub.ch <- ev:

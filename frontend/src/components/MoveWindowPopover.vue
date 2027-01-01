@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, onMounted, ref, watch } from "vue";
 import type { DisplaySession, MovableWindow } from "../types/studio.ts";
-import { shortSessionId, windowFitsInRect, windowIsOnDisplay } from "../lib/format.ts";
+import { shortSessionId, windowFitsInRect, windowIsOnDisplay, windowKey } from "../lib/format.ts";
 import StudioIcon from "./StudioIcon.vue";
 
 const props = defineProps<{
@@ -35,8 +35,8 @@ const onThisDisplay = computed(() =>
 );
 
 const otherWindows = computed(() => {
-  const onIds = new Set(onThisDisplay.value.map((w) => w.id));
-  return props.windows.filter((w) => !onIds.has(w.id));
+  const onKeys = new Set(onThisDisplay.value.map((w) => windowKey(w)));
+  return props.windows.filter((w) => !onKeys.has(windowKey(w)));
 });
 
 const hasErrorBanner = ref(false);
@@ -190,7 +190,7 @@ onMounted(() => {
         </span>
         <button
           v-for="win in onThisDisplay"
-          :key="win.id"
+          :key="windowKey(win)"
           type="button"
           disabled
           class="flex items-center gap-2 rounded-[7px] px-2 py-1.5 text-left opacity-95"
@@ -198,7 +198,7 @@ onMounted(() => {
             background: 'color-mix(in srgb, var(--surface-stage) 75%, transparent)',
             border: '1px solid var(--border-hairline)',
           }"
-          :data-testid="`move-window-row-${win.id}`"
+          :data-testid="`move-window-row-${windowKey(win)}`"
         >
           <StudioIcon name="window" :size="14" :style="{ color: 'var(--ink-secondary)' }" />
           <div class="flex min-w-0 flex-1 flex-col gap-0.5">
@@ -224,7 +224,7 @@ onMounted(() => {
         </span>
         <button
           v-for="win in otherWindows"
-          :key="win.id"
+          :key="windowKey(win)"
           type="button"
           :disabled="!canMove(win, false)"
           class="flex items-center gap-2 rounded-[7px] px-2 py-1.5 text-left transition-colors"
@@ -233,7 +233,7 @@ onMounted(() => {
             background: 'var(--surface-canvas)',
             border: '1px solid var(--border-hairline)',
           }"
-          :data-testid="`move-window-row-${win.id}`"
+          :data-testid="`move-window-row-${windowKey(win)}`"
           @click="emit('move', win)"
         >
           <StudioIcon name="window" :size="14" :style="{ color: 'var(--ink-secondary)' }" />

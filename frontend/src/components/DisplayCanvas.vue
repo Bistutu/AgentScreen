@@ -2,19 +2,23 @@
 import { onBeforeUnmount, onMounted, ref, watch } from "vue";
 import type { DisplaySession } from "../types/studio.ts";
 import type { StudioBridge } from "../lib/bridgeTypes.ts";
+import { paintAspfFrame, parseAspfFrame } from "../lib/aspf.ts";
+import { frameBus } from "../lib/frameBus.ts";
 import DisplayStageGlyph from "./DisplayStageGlyph.vue";
 import StudioIcon from "./StudioIcon.vue";
+
+const COMPACT_MIN_INTERVAL_MS = 280; // ~3.5 FPS cap for sidebar/wall thumbnails
 
 const props = withDefaults(
   defineProps<{
     session: DisplaySession;
     bridge: StudioBridge;
-    frameSeq: number;
     paused: boolean;
     showsCursor: boolean;
     screenRecordingGranted: boolean;
     shutterTick?: number;
     compact?: boolean;
+    mirrorSelected?: boolean;
     streamError?: string | null;
     creating?: boolean;
     t: (key: string, params?: Record<string, string | number> | readonly (string | number)[]) => string;
@@ -22,6 +26,7 @@ const props = withDefaults(
   {
     shutterTick: 0,
     compact: false,
+    mirrorSelected: false,
     streamError: null,
     creating: false,
   }
@@ -39,9 +44,81 @@ const emit = defineEmits<{
 const canvasRef = ref<HTMLCanvasElement | null>(null);
 const hasFrame = ref(false);
 const shutterActive = ref(false);
+
+let cachedCtx: CanvasRenderingContext2D | null = null;
+let cachedCanvas: HTMLCanvasElement | null = null;
 let shutterTimer: ReturnType<typeof setTimeout> | null = null;
-let loadingSeq = 0;
+let shutterRafId: number | null = null;
+let compactTimer: ReturnType<typeof setTimeout> | null = null;
+let abortController: AbortController | null = null;
+let unsubBus: (() => void) | null = null;
+let registeredStageSessionId = "";
+
+let inFlight = false;
+let pendingSeq: number | null = null;
+let lastRenderedSeq = 0;
+let lastCompactPaintAt = 0;
 let disposed = false;
+
+function getContext(canvas: HTMLCanvasElement): CanvasRenderingContext2D | null {
+  if (cachedCanvas === canvas && cachedCtx) return cachedCtx;
+  cachedCanvas = canvas;
+  try {
+    cachedCtx = canvas.getContext("2d", { alpha: false, desynchronized: true });
+  } catch {
+    cachedCtx = null;
+  }
+  if (!cachedCtx) {
+    cachedCtx = canvas.getContext("2d");
+  }
+  return cachedCtx;
+}
+
+function abortInFlight(): void {
+  if (abortController) {
+    abortController.abort();
+    abortController = null;
+  }
+  pendingSeq = null;
+}
+
+function clearCompactTimer(): void {
+  if (compactTimer !== null) {
+    clearTimeout(compactTimer);
+    compactTimer = null;
+  }
+}
+
+function unregisterStageCanvas(): void {
+  if (registeredStageSessionId) {
+    frameBus.registerStageCanvas(registeredStageSessionId, null);
+    registeredStageSessionId = "";
+  }
+}
+
+function syncStageRegistration(): void {
+  const canvas = canvasRef.value;
+  if (!props.compact && !props.mirrorSelected && canvas && props.session.id) {
+    if (registeredStageSessionId && registeredStageSessionId !== props.session.id) {
+      frameBus.registerStageCanvas(registeredStageSessionId, null);
+    }
+    frameBus.registerStageCanvas(props.session.id, canvas);
+    registeredStageSessionId = props.session.id;
+  } else {
+    unregisterStageCanvas();
+  }
+}
+
+function canRender(): boolean {
+  return (
+    !disposed &&
+    canvasRef.value !== null &&
+    props.session.online &&
+    props.screenRecordingGranted &&
+    !props.paused &&
+    !props.streamError
+  );
+}
 
 function ensureCanvasSize(canvas: HTMLCanvasElement, w: number, h: number): void {
   const maxDim = props.compact ? 640 : 1920;
@@ -54,77 +131,271 @@ function ensureCanvasSize(canvas: HTMLCanvasElement, w: number, h: number): void
   }
 }
 
-async function renderFrame(): Promise<void> {
-  const canvas = canvasRef.value;
-  if (!canvas || disposed) return;
-  if (!props.session.online || !props.screenRecordingGranted || props.paused || props.streamError) {
-    return;
+function parseSeqHeader(res: Response, fallbackSeq: number): number {
+  const raw = res.headers.get("X-Frame-Seq");
+  if (!raw) return fallbackSeq;
+  const parsed = Number.parseInt(raw, 10);
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : fallbackSeq;
+}
+
+function tryMirrorStageCanvas(canvas: HTMLCanvasElement): boolean {
+  if (!props.mirrorSelected) return false;
+  const stageCanvas = frameBus.getStageCanvas(props.session.id);
+  if (!stageCanvas || stageCanvas === canvas || stageCanvas.width === 0 || stageCanvas.height === 0) {
+    return false;
+  }
+  ensureCanvasSize(canvas, stageCanvas.width, stageCanvas.height);
+  const ctx = getContext(canvas);
+  if (!ctx) return false;
+  ctx.drawImage(stageCanvas, 0, 0, canvas.width, canvas.height);
+  hasFrame.value = true;
+  return true;
+}
+
+async function decodeImageFallback(
+  canvas: HTMLCanvasElement,
+  blob: Blob,
+  sessionId: string
+): Promise<boolean> {
+  if (typeof createImageBitmap === "function") {
+    const bitmap = await createImageBitmap(blob);
+    try {
+      if (disposed || props.session.id !== sessionId || props.paused || props.streamError) {
+        return false;
+      }
+      if (canvas.width !== bitmap.width || canvas.height !== bitmap.height) {
+        canvas.width = bitmap.width;
+        canvas.height = bitmap.height;
+      }
+      const ctx = getContext(canvas);
+      if (!ctx) return false;
+      ctx.drawImage(bitmap, 0, 0);
+      hasFrame.value = true;
+      return true;
+    } finally {
+      bitmap.close();
+    }
   }
 
-  const remoteUrl = props.bridge.getFrameUrl(props.session.id, props.frameSeq);
-  if (remoteUrl) {
-    const reqId = ++loadingSeq;
-    try {
-      const res = await fetch(remoteUrl, { cache: "no-store" });
-      if (!res.ok || disposed || reqId !== loadingSeq) return;
-      const blob = await res.blob();
-      if (disposed || reqId !== loadingSeq) return;
-      if (typeof createImageBitmap === "function") {
-        const bitmap = await createImageBitmap(blob);
-        if (disposed || reqId !== loadingSeq) {
-          bitmap.close();
-          return;
-        }
-        if (canvas.width !== bitmap.width || canvas.height !== bitmap.height) {
-          canvas.width = bitmap.width;
-          canvas.height = bitmap.height;
-        }
-        const ctx = canvas.getContext("2d");
-        ctx?.drawImage(bitmap, 0, 0);
-        bitmap.close();
-        hasFrame.value = true;
-      } else {
-        const imgUrl = URL.createObjectURL(blob);
-        const img = new Image();
-        img.onload = () => {
-          if (!disposed && reqId === loadingSeq) {
+  return new Promise<boolean>((resolve) => {
+    const imgUrl = URL.createObjectURL(blob);
+    const img = new Image();
+    img.onload = () => {
+      try {
+        if (!disposed && props.session.id === sessionId && !props.paused && !props.streamError) {
+          if (canvas.width !== img.naturalWidth || canvas.height !== img.naturalHeight) {
             canvas.width = img.naturalWidth;
             canvas.height = img.naturalHeight;
-            canvas.getContext("2d")?.drawImage(img, 0, 0);
-            hasFrame.value = true;
           }
-          URL.revokeObjectURL(imgUrl);
-        };
-        img.onerror = () => URL.revokeObjectURL(imgUrl);
-        img.src = imgUrl;
+          const ctx = getContext(canvas);
+          if (ctx) {
+            ctx.drawImage(img, 0, 0);
+            hasFrame.value = true;
+            resolve(true);
+            return;
+          }
+        }
+        resolve(false);
+      } finally {
+        URL.revokeObjectURL(imgUrl);
       }
-    } catch {
-      // Transient frame miss; keep previous frame painted.
-    }
-    return;
-  }
+    };
+    img.onerror = () => {
+      URL.revokeObjectURL(imgUrl);
+      resolve(false);
+    };
+    img.src = imgUrl;
+  });
+}
 
-  if (props.bridge.renderSyntheticFrame) {
-    ensureCanvasSize(canvas, props.session.size.width, props.session.size.height);
-    props.bridge.renderSyntheticFrame(canvas, props.session, props.frameSeq, {
-      showsCursor: props.showsCursor,
-    });
-    hasFrame.value = true;
+function renderSynthetic(canvas: HTMLCanvasElement, seq: number): void {
+  if (!props.bridge.renderSyntheticFrame) return;
+  if (tryMirrorStageCanvas(canvas)) return;
+  ensureCanvasSize(canvas, props.session.size.width, props.session.size.height);
+  props.bridge.renderSyntheticFrame(canvas, props.session, seq, {
+    showsCursor: props.showsCursor,
+  });
+  lastRenderedSeq = seq;
+  hasFrame.value = true;
+}
+
+async function pumpFrames(): Promise<void> {
+  if (inFlight) return;
+  inFlight = true;
+  try {
+    while (pendingSeq !== null && canRender()) {
+      const canvas = canvasRef.value;
+      if (!canvas) break;
+      const seq = pendingSeq;
+      pendingSeq = null;
+      const sessionId = props.session.id;
+
+      // Mirror the live Stage canvas directly for the selected sidebar thumbnail (0 extra fetch/decode)
+      if (tryMirrorStageCanvas(canvas)) {
+        lastRenderedSeq = seq;
+        lastCompactPaintAt = performance.now();
+        continue;
+      }
+
+      const remoteUrl = props.bridge.getFrameUrl(sessionId, seq, {
+        fmt: "aspf",
+        base: lastRenderedSeq,
+      });
+
+      if (!remoteUrl) {
+        renderSynthetic(canvas, seq);
+        if (props.compact) {
+          lastCompactPaintAt = performance.now();
+        }
+        continue;
+      }
+
+      const controller = new AbortController();
+      abortController = controller;
+      try {
+        const res = await fetch(remoteUrl, {
+          cache: "no-store",
+          signal: controller.signal,
+        });
+        if (disposed || controller.signal.aborted || props.session.id !== sessionId) {
+          continue;
+        }
+        if (res.status === 204) {
+          const nextSeq = parseSeqHeader(res, seq);
+          if (nextSeq > lastRenderedSeq) lastRenderedSeq = nextSeq;
+          continue;
+        }
+        if (!res.ok) continue;
+
+        const contentType = (res.headers.get("content-type") ?? "").toLowerCase();
+        if (contentType.includes("application/octet-stream")) {
+          const buf = await res.arrayBuffer();
+          if (disposed || controller.signal.aborted || props.session.id !== sessionId) {
+            continue;
+          }
+          const frame = parseAspfFrame(buf);
+          if (!frame.isKeyframe && (canvas.width !== frame.width || canvas.height !== frame.height)) {
+            // Dimension mismatch on delta: force a fresh keyframe on the next loop pass.
+            lastRenderedSeq = 0;
+            pendingSeq = seq;
+            continue;
+          }
+          if (canvas.width !== frame.width || canvas.height !== frame.height) {
+            canvas.width = frame.width;
+            canvas.height = frame.height;
+          }
+          const ctx = getContext(canvas);
+          if (ctx) {
+            paintAspfFrame(ctx, frame);
+            lastRenderedSeq = parseSeqHeader(res, seq);
+            hasFrame.value = true;
+            if (props.compact) {
+              lastCompactPaintAt = performance.now();
+            }
+          }
+        } else {
+          const blob = await res.blob();
+          if (disposed || controller.signal.aborted || props.session.id !== sessionId) {
+            continue;
+          }
+          const painted = await decodeImageFallback(canvas, blob, sessionId);
+          if (painted) {
+            lastRenderedSeq = parseSeqHeader(res, seq);
+            if (props.compact) {
+              lastCompactPaintAt = performance.now();
+            }
+          }
+        }
+      } catch (err) {
+        if (err instanceof DOMException && err.name === "AbortError") {
+          continue;
+        }
+        // Transient frame miss or decode error; reset base on parse error so next tick requests a keyframe.
+        if (err instanceof RangeError) {
+          lastRenderedSeq = 0;
+        }
+      } finally {
+        if (abortController === controller) {
+          abortController = null;
+        }
+      }
+    }
+  } finally {
+    inFlight = false;
   }
 }
 
+function scheduleFrame(seq: number): void {
+  if (!canRender()) return;
+  if (props.compact) {
+    const now = performance.now();
+    const elapsed = now - lastCompactPaintAt;
+    if (elapsed < COMPACT_MIN_INTERVAL_MS && lastCompactPaintAt > 0) {
+      pendingSeq = seq;
+      if (compactTimer === null) {
+        const waitMs = Math.max(16, Math.ceil(COMPACT_MIN_INTERVAL_MS - elapsed));
+        compactTimer = setTimeout(() => {
+          compactTimer = null;
+          if (pendingSeq !== null && canRender()) {
+            void pumpFrames();
+          }
+        }, waitMs);
+      }
+      return;
+    }
+  }
+  pendingSeq = seq;
+  void pumpFrames();
+}
+
+function resubscribeBus(): void {
+  unsubBus?.();
+  unsubBus = null;
+  if (disposed || !props.session.id) return;
+  unsubBus = frameBus.subscribe(props.session.id, (seq) => {
+    scheduleFrame(seq);
+  });
+}
+
+function kickCurrentFrame(): void {
+  if (!canRender()) return;
+  const seq = frameBus.latest(props.session.id) || 1;
+  scheduleFrame(seq);
+}
+
 watch(
-  () => [props.session.id, props.frameSeq, props.paused, props.showsCursor, props.session.online, props.screenRecordingGranted],
-  () => {
-    void renderFrame();
+  () => props.session.id,
+  (nextId, prevId) => {
+    if (prevId && nextId !== prevId) {
+      abortInFlight();
+      clearCompactTimer();
+      lastRenderedSeq = 0;
+      lastCompactPaintAt = 0;
+      hasFrame.value = false;
+    }
+    syncStageRegistration();
+    resubscribeBus();
+    kickCurrentFrame();
   }
 );
 
 watch(
-  () => props.session.id,
+  () => [
+    props.paused,
+    props.showsCursor,
+    props.session.online,
+    props.screenRecordingGranted,
+    props.streamError,
+    props.mirrorSelected,
+  ],
   () => {
-    hasFrame.value = false;
-    void renderFrame();
+    syncStageRegistration();
+    if (props.paused || !props.session.online || !props.screenRecordingGranted || props.streamError) {
+      abortInFlight();
+      clearCompactTimer();
+      return;
+    }
+    kickCurrentFrame();
   }
 );
 
@@ -133,7 +404,13 @@ watch(
   (val, prev) => {
     if (!val || val === prev) return;
     shutterActive.value = false;
-    requestAnimationFrame(() => {
+    if (shutterRafId !== null) {
+      cancelAnimationFrame(shutterRafId);
+      shutterRafId = null;
+    }
+    shutterRafId = requestAnimationFrame(() => {
+      shutterRafId = null;
+      if (disposed) return;
       shutterActive.value = true;
       if (shutterTimer) clearTimeout(shutterTimer);
       shutterTimer = setTimeout(() => {
@@ -144,12 +421,28 @@ watch(
 );
 
 onMounted(() => {
-  void renderFrame();
+  syncStageRegistration();
+  resubscribeBus();
+  kickCurrentFrame();
 });
 
 onBeforeUnmount(() => {
   disposed = true;
-  if (shutterTimer) clearTimeout(shutterTimer);
+  unsubBus?.();
+  unsubBus = null;
+  abortInFlight();
+  clearCompactTimer();
+  unregisterStageCanvas();
+  if (shutterRafId !== null) {
+    cancelAnimationFrame(shutterRafId);
+    shutterRafId = null;
+  }
+  if (shutterTimer) {
+    clearTimeout(shutterTimer);
+    shutterTimer = null;
+  }
+  cachedCtx = null;
+  cachedCanvas = null;
 });
 </script>
 

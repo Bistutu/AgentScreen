@@ -5,11 +5,14 @@ import (
 	"encoding/json"
 	"flag"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
+	"strings"
 
 	"github.com/Bistutu/AgentScreen/internal/buildinfo"
 	"github.com/Bistutu/AgentScreen/internal/mcp"
+	"github.com/Bistutu/AgentScreen/internal/protocol"
 	"github.com/Bistutu/AgentScreen/internal/winmonitor"
 )
 
@@ -26,8 +29,8 @@ func run(args []string) int {
 
 agentscreen doctor [--json]
 agentscreen list [--json]
-agentscreen screenshot --display <device> --output <file.png>
-agentscreen move --display <device> --pid <pid> [--window <index>]
+agentscreen screenshot --display <device> --output <file.png> [--json]
+agentscreen move --display <device> --pid <pid> [--window <index>] [--json]
 agentscreen mcp <serve|install|status>
 agentscreen --version
 
@@ -90,110 +93,145 @@ Connect a non-primary Virtual Display Driver output before capture or move.`)
 		}
 		list, err := listMonitors()
 		if err != nil {
-			return fail(err)
+			return fail(*wantJSON, 1, err)
 		}
-		return success(map[string]any{"ok": true, "sessions": list})
+		if *wantJSON {
+			return success(map[string]any{"ok": true, "sessions": list})
+		}
+		for _, m := range list {
+			role := "secondary"
+			if m.Primary {
+				role = "primary"
+			} else if m.RecognizedVirtual {
+				role = "virtual"
+			}
+			fmt.Printf("%s (%s) %dx%d\n", m.Device, role, m.Bounds.Right-m.Bounds.Left, m.Bounds.Bottom-m.Bounds.Top)
+		}
+		return 0
 	case "move":
 		device := flags.String("display", "", "Device returned by list")
 		pid := flags.Uint("pid", 0, "GUI application PID")
 		index := flags.Int("window", -1, "Zero-based window index")
-		if flags.Parse(args[1:]) != nil || flags.NArg() != 0 || *pid == 0 || uint64(*pid) > 0xffffffff || *index < -1 || *device == "" {
-			return fail(fmt.Errorf("supply --display and --pid, with an optional --window index"))
+		if flags.Parse(args[1:]) != nil || flags.NArg() != 0 || *pid == 0 || uint64(*pid) > math.MaxUint32 || *index < -1 || *device == "" {
+			return fail(*wantJSON, 2, fmt.Errorf("supply --display and --pid, with an optional --window index"))
 		}
 		monitor, err := winmonitor.Virtual(*device)
 		if err != nil {
-			return fail(err)
+			return fail(*wantJSON, 1, err)
 		}
 		if err := winmonitor.Move(monitor, uint32(*pid), *index); err != nil {
-			return fail(err)
+			return fail(*wantJSON, 1, err)
 		}
-		return success(map[string]any{"ok": true, "session": monitor})
+		if *wantJSON {
+			return success(map[string]any{"ok": true, "session": monitor})
+		}
+		fmt.Println(monitor.Device)
+		return 0
 	case "screenshot":
 		device := flags.String("display", "", "Device returned by list")
 		output := flags.String("output", "", "Screenshot PNG")
 		if flags.Parse(args[1:]) != nil || flags.NArg() != 0 || *device == "" || *output == "" {
-			return fail(fmt.Errorf("supply --display and --output"))
+			return fail(*wantJSON, 2, fmt.Errorf("supply --display and --output"))
 		}
 		monitor, err := winmonitor.Virtual(*device)
 		if err != nil {
-			return fail(err)
+			return fail(*wantJSON, 1, err)
 		}
 		path, err := filepath.Abs(*output)
 		if err != nil {
-			return fail(err)
+			return fail(*wantJSON, 1, err)
 		}
 		if err := winmonitor.Screenshot(monitor, path); err != nil {
-			return fail(err)
+			return fail(*wantJSON, 1, err)
 		}
-		return success(map[string]any{"ok": true, "session": monitor, "path": path})
+		if *wantJSON {
+			return success(map[string]any{"ok": true, "session": monitor, "path": path})
+		}
+		fmt.Println(path)
+		return 0
 	case "mcp":
-		return runMCP(args[1:], mcp.Handler{
-			Doctor: func(_ context.Context) (any, error) {
-				list, err := winmonitor.List()
-				if err != nil {
-					return nil, err
-				}
-				return map[string]any{
-					"backend":         "windows-byo-vdd",
-					"experimental":    true,
-					"displayCount":    len(list),
-					"version":         buildinfo.Version,
-					"knownLimitation": "ARM64 capture returns black frames under GDI BitBlt; x64 BYO Virtual Display Driver recommended",
-				}, nil
-			},
-			List: func(_ context.Context) (any, error) {
-				list, err := winmonitor.List()
-				if err != nil {
-					return nil, err
-				}
-				return map[string]any{"sessions": list}, nil
-			},
-			Move: func(_ context.Context, sessionID string, pid int, _ string) (any, error) {
-				monitor, err := winmonitor.Virtual(sessionID)
-				if err != nil {
-					return nil, err
-				}
-				if err := winmonitor.Move(monitor, uint32(pid), -1); err != nil {
-					return nil, err
-				}
-				return map[string]any{"session": monitor}, nil
-			},
-			Capture: func(_ context.Context, sessionID, output string) (any, error) {
-				monitor, err := winmonitor.Virtual(sessionID)
-				if err != nil {
-					return nil, err
-				}
-				path, err := filepath.Abs(output)
-				if err != nil {
-					return nil, err
-				}
-				res, err := winmonitor.Capture(monitor, path)
-				if err != nil {
-					return nil, err
-				}
-				return map[string]any{
-					"path":             res.Path,
-					"sha256":           res.SHA256,
-					"bytes":            res.Bytes,
-					"width":            res.Width,
-					"height":           res.Height,
-					"nonUniformPixels": res.NonUniformPixels,
-				}, nil
-			},
-		})
+		return runMCP(args[1:], windowsMCPHandler())
 	default:
-		return fail(fmt.Errorf("unknown command %q. See agentscreen --help", args[0]))
+		return fail(false, 2, fmt.Errorf("unknown command %q. See agentscreen --help", args[0]))
+	}
+}
+
+func windowsMCPHandler() mcp.Handler {
+	return mcp.Handler{
+		Doctor: func(_ context.Context) (any, error) {
+			list, err := listMonitors()
+			if err != nil {
+				return nil, err
+			}
+			return map[string]any{
+				"backend":         "windows-byo-vdd",
+				"experimental":    true,
+				"displayCount":    len(list),
+				"version":         buildinfo.Version,
+				"knownLimitation": "ARM64 capture returns black frames under GDI BitBlt; x64 BYO Virtual Display Driver recommended",
+			}, nil
+		},
+		List: func(_ context.Context) (any, error) {
+			list, err := listMonitors()
+			if err != nil {
+				return nil, err
+			}
+			return map[string]any{"sessions": list}, nil
+		},
+		Move: func(_ context.Context, sessionID string, pid int, title string) (any, error) {
+			if pid <= 0 || int64(pid) > math.MaxUint32 {
+				return nil, protocol.APIError{Code: protocol.ErrInvalidInput, Message: "pid must be between 1 and 4294967295"}
+			}
+			if strings.TrimSpace(title) != "" {
+				return nil, protocol.APIError{Code: protocol.ErrInvalidInput, Message: "title filtering is not supported on windows-byo-vdd"}
+			}
+			monitor, err := winmonitor.Virtual(sessionID)
+			if err != nil {
+				return nil, err
+			}
+			if err := winmonitor.Move(monitor, uint32(pid), -1); err != nil {
+				return nil, err
+			}
+			return map[string]any{"session": monitor}, nil
+		},
+		Capture: func(_ context.Context, sessionID, output string) (any, error) {
+			monitor, err := winmonitor.Virtual(sessionID)
+			if err != nil {
+				return nil, err
+			}
+			path, err := filepath.Abs(output)
+			if err != nil {
+				return nil, err
+			}
+			res, err := winmonitor.Capture(monitor, path)
+			if err != nil {
+				return nil, err
+			}
+			return map[string]any{
+				"path":             res.Path,
+				"sha256":           res.SHA256,
+				"bytes":            res.Bytes,
+				"width":            res.Width,
+				"height":           res.Height,
+				"backend":          "windows-byo-vdd",
+				"nonUniformPixels": res.NonUniformPixels,
+			}, nil
+		},
 	}
 }
 
 func success(reply map[string]any) int {
 	if err := json.NewEncoder(os.Stdout).Encode(reply); err != nil {
-		return fail(err)
+		return fail(true, 1, err)
 	}
 	return 0
 }
 
-func fail(err error) int {
-	json.NewEncoder(os.Stdout).Encode(map[string]any{"ok": false, "error": err.Error()})
-	return 1
+func fail(asJSON bool, code int, err error) int {
+	if asJSON {
+		_ = json.NewEncoder(os.Stdout).Encode(map[string]any{"ok": false, "error": err.Error()})
+	} else {
+		fmt.Fprintf(os.Stderr, "agentscreen: %v\n", err)
+	}
+	return code
 }

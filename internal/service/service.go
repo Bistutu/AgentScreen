@@ -25,10 +25,25 @@ type DisplayService struct {
 	onInvalidateAll     func()
 	onInvalidateDisplay func(uint32)
 
-	mu       sync.Mutex
-	stopping bool
-	ttlTimer *time.Timer
-	timerGen uint64
+	opMu                 sync.RWMutex // RLock for OpCreate, Lock for OpStop (prevents Create/Stop TOCTOU)
+	mu                   sync.Mutex
+	stopping             bool
+	ttlTimer             *time.Timer
+	hasScheduledDeadline bool
+	scheduledDeadline    time.Time
+	timerGen             uint64
+
+	subMu      sync.Mutex
+	subs       map[uint64]*serviceSub
+	nextSubID  uint64
+	hubRunning bool
+	hubCancel  func()
+}
+
+type serviceSub struct {
+	ch      chan displaycore.DisplayEvent
+	closed  bool
+	lastRev uint64
 }
 
 // NewDisplayService constructs a DisplayService from RuntimeComponents.
@@ -58,9 +73,13 @@ func NewDisplayServiceForBackend(kind displaycore.BackendKind, clock displaycore
 
 // MakeDoctor returns the current health and permission snapshot.
 func (s *DisplayService) MakeDoctor() displaycore.DisplayDoctor {
+	count := s.Registry.Count()
+	return s.makeDoctorWithCount(count)
+}
+
+func (s *DisplayService) makeDoctorWithCount(count int) displaycore.DisplayDoctor {
 	sr := s.permissions.ScreenRecordingStatus()
 	ax := s.permissions.AccessibilityStatus()
-	count := s.Registry.Count()
 	return displaycore.DisplayDoctor{
 		PID:                     int32(os.Getpid()),
 		VirtualDisplayAvailable: s.backend.IsAvailable(),
@@ -74,39 +93,118 @@ func (s *DisplayService) MakeDoctor() displaycore.DisplayDoctor {
 	}
 }
 
+func (s *DisplayService) makeDoctorWithRevision() (displaycore.DisplayDoctor, uint64) {
+	count, rev := s.Registry.CountWithRevision()
+	return s.makeDoctorWithCount(count), rev
+}
+
 // Subscribe streams registry events enriched with doctor snapshots.
+// MakeDoctor() is computed once per display event and shared across all subscribers.
 func (s *DisplayService) Subscribe() (<-chan displaycore.DisplayEvent, func()) {
-	rawCh, rawCancel := s.Registry.Subscribe()
-	out := make(chan displaycore.DisplayEvent, 64)
-	done := make(chan struct{})
+	s.subMu.Lock()
+	if s.subs == nil {
+		s.subs = make(map[uint64]*serviceSub)
+	}
+	s.nextSubID++
+	subID := s.nextSubID
+	sessions, rev := s.Registry.ListWithRevision()
+	doc := s.makeDoctorWithCount(len(sessions))
+	sub := &serviceSub{
+		ch:      make(chan displaycore.DisplayEvent, 64),
+		lastRev: rev,
+	}
+	sub.ch <- displaycore.DisplayEvent{
+		Revision: rev,
+		Kind:     displaycore.EventSnapshot,
+		Sessions: sessions,
+		Doctor:   &doc,
+	}
+	s.subs[subID] = sub
+	if !s.hubRunning {
+		rawCh, rawCancel := s.Registry.Subscribe()
+		s.hubRunning = true
+		s.hubCancel = rawCancel
+		go s.runEventHub(rawCh)
+	}
+	s.subMu.Unlock()
+
 	var once sync.Once
 	cancel := func() {
 		once.Do(func() {
-			close(done)
-			rawCancel()
+			s.subMu.Lock()
+			if cur, ok := s.subs[subID]; ok {
+				delete(s.subs, subID)
+				if !cur.closed {
+					cur.closed = true
+					close(cur.ch)
+				}
+			}
+			var stopHub func()
+			if len(s.subs) == 0 && s.hubRunning {
+				s.hubRunning = false
+				stopHub = s.hubCancel
+				s.hubCancel = nil
+			}
+			s.subMu.Unlock()
+			if stopHub != nil {
+				stopHub()
+			}
 		})
 	}
-	go func() {
-		defer close(out)
-		for {
+	return sub.ch, cancel
+}
+
+func (s *DisplayService) runEventHub(rawCh <-chan displaycore.DisplayEvent) {
+	for ev := range rawCh {
+		s.subMu.Lock()
+		needed := false
+		for _, sub := range s.subs {
+			if !sub.closed && (ev.Kind == displaycore.EventStopping || ev.Revision > sub.lastRev) {
+				needed = true
+				break
+			}
+		}
+		s.subMu.Unlock()
+		if !needed {
+			continue
+		}
+		doc := s.makeDoctorWithCount(len(ev.Sessions))
+		ev.Doctor = &doc
+		s.subMu.Lock()
+		for _, sub := range s.subs {
+			if sub.closed {
+				continue
+			}
+			if ev.Kind != displaycore.EventStopping && ev.Revision <= sub.lastRev {
+				continue
+			}
+			sub.lastRev = ev.Revision
 			select {
-			case <-done:
-				return
-			case ev, ok := <-rawCh:
-				if !ok {
-					return
-				}
-				doc := s.MakeDoctor()
-				ev.Doctor = &doc
+			case sub.ch <- ev:
+			default:
 				select {
-				case out <- ev:
-				case <-done:
-					return
+				case <-sub.ch:
+				default:
+				}
+				select {
+				case sub.ch <- ev:
+				default:
 				}
 			}
 		}
-	}()
-	return out, cancel
+		s.subMu.Unlock()
+	}
+	s.subMu.Lock()
+	for id, sub := range s.subs {
+		if !sub.closed {
+			sub.closed = true
+			close(sub.ch)
+		}
+		delete(s.subs, id)
+	}
+	s.hubRunning = false
+	s.hubCancel = nil
+	s.subMu.Unlock()
 }
 
 // Respond executes a single DisplayRequest and never panics or returns an unhandled error.
@@ -124,10 +222,7 @@ func (s *DisplayService) Respond(ctx context.Context, req displaycore.DisplayReq
 			),
 		}
 	}
-	s.mu.Lock()
-	stopping := s.stopping
-	s.mu.Unlock()
-	if stopping {
+	if s.isStopping() {
 		return displaycore.DisplayResponse{
 			Error: displaycore.NewFailureWithOptions(
 				displaycore.CodeBusy,
@@ -156,16 +251,21 @@ func (s *DisplayService) Respond(ctx context.Context, req displaycore.DisplayReq
 	return res
 }
 
+func (s *DisplayService) isStopping() bool {
+	s.mu.Lock()
+	st := s.stopping
+	s.mu.Unlock()
+	return st
+}
+
 func (s *DisplayService) handle(ctx context.Context, req displaycore.DisplayRequest) (displaycore.DisplayResponse, error) {
 	switch req.Operation {
 	case displaycore.OpDoctor:
-		doc := s.MakeDoctor()
-		rev := s.Registry.Revision()
+		doc, rev := s.makeDoctorWithRevision()
 		return displaycore.DisplayResponse{Doctor: &doc, Revision: &rev}, nil
 
 	case displaycore.OpList:
-		sessions := s.Registry.List()
-		rev := s.Registry.Revision()
+		sessions, rev := s.Registry.ListWithRevision()
 		return displaycore.DisplayResponse{Sessions: sessions, Revision: &rev}, nil
 
 	case displaycore.OpCreate:
@@ -177,7 +277,18 @@ func (s *DisplayService) handle(ctx context.Context, req displaycore.DisplayRequ
 			ttl = req.TTL
 		}
 		hiDPI := req.HiDPI != nil && *req.HiDPI
+		s.opMu.RLock()
+		if s.isStopping() {
+			s.opMu.RUnlock()
+			return displaycore.DisplayResponse{}, displaycore.NewFailureWithOptions(
+				displaycore.CodeBusy,
+				"The AgentScreen service is stopping.",
+				"",
+				true,
+			)
+		}
 		session, err := s.Registry.Create(ctx, req.Name, *req.Size, ttl, hiDPI)
+		s.opMu.RUnlock()
 		if err != nil {
 			return displaycore.DisplayResponse{}, err
 		}
@@ -256,14 +367,16 @@ func (s *DisplayService) handle(ctx context.Context, req displaycore.DisplayRequ
 				return displaycore.DisplayResponse{}, err
 			}
 			w, h := captured.Width, captured.Height
+			nonUniform := captured.NonUniformPixels
 			rev := s.Registry.Revision()
 			return displaycore.DisplayResponse{
-				Session:  &session,
-				Path:     captured.TargetPath,
-				SHA256:   captured.SHA256,
-				Width:    &w,
-				Height:   &h,
-				Revision: &rev,
+				Session:          &current,
+				Path:             captured.TargetPath,
+				SHA256:           captured.SHA256,
+				Width:            &w,
+				Height:           &h,
+				NonUniformPixels: &nonUniform,
+				Revision:         &rev,
 			}, nil
 		}
 		shot, err := s.capture.Screenshot(ctx, session)
@@ -278,14 +391,16 @@ func (s *DisplayService) handle(ctx context.Context, req displaycore.DisplayRequ
 			return displaycore.DisplayResponse{}, displaycore.NewFailure(displaycore.CodeOffline, "The virtual display changed during capture.")
 		}
 		w, h := shot.Width, shot.Height
+		nonUniform := shot.NonUniformPixels
 		rev := s.Registry.Revision()
 		return displaycore.DisplayResponse{
-			Session:  &session,
-			PNG:      shot.Data,
-			SHA256:   shot.SHA256,
-			Width:    &w,
-			Height:   &h,
-			Revision: &rev,
+			Session:          &current,
+			PNG:              shot.Data,
+			SHA256:           shot.SHA256,
+			Width:            &w,
+			Height:           &h,
+			NonUniformPixels: &nonUniform,
+			Revision:         &rev,
 		}, nil
 
 	case displaycore.OpMove:
@@ -310,6 +425,7 @@ func (s *DisplayService) handle(ctx context.Context, req displaycore.DisplayRequ
 		return displaycore.DisplayResponse{Session: &session, Revision: &rev}, nil
 
 	case displaycore.OpStop:
+		s.opMu.Lock()
 		_ = s.Registry.Expire()
 		if req.Force != nil && *req.Force {
 			_ = s.Registry.CloseAll()
@@ -318,6 +434,7 @@ func (s *DisplayService) handle(ctx context.Context, req displaycore.DisplayRequ
 			}
 		}
 		if !s.Registry.IsEmpty() {
+			s.opMu.Unlock()
 			return displaycore.DisplayResponse{}, displaycore.NewFailureWithOptions(
 				displaycore.CodeBusy,
 				"Close your displays before stopping AgentScreen.",
@@ -330,6 +447,7 @@ func (s *DisplayService) handle(ctx context.Context, req displaycore.DisplayRequ
 		s.stopTimerLocked()
 		onShutdown := s.onShutdown
 		s.mu.Unlock()
+		s.opMu.Unlock()
 		s.Registry.NotifyStopping()
 		if onShutdown != nil {
 			// Yield 30ms so LocalServer flushes the stop reply before shutting down.
@@ -342,9 +460,8 @@ func (s *DisplayService) handle(ctx context.Context, req displaycore.DisplayRequ
 		return displaycore.DisplayResponse{Revision: &rev}, nil
 
 	case displaycore.OpSubscribe:
-		sessions := s.Registry.List()
-		doc := s.MakeDoctor()
-		rev := s.Registry.Revision()
+		sessions, rev := s.Registry.ListWithRevision()
+		doc := s.makeDoctorWithCount(len(sessions))
 		ev := displaycore.DisplayEvent{
 			Revision: rev,
 			Kind:     displaycore.EventSnapshot,
@@ -400,10 +517,6 @@ func (s *DisplayService) HandleScreenParametersChanged() {
 // Shutdown deterministically stops timers, closes all displays, and notifies subscribers.
 func (s *DisplayService) Shutdown() {
 	s.mu.Lock()
-	if s.stopping {
-		s.mu.Unlock()
-		return
-	}
 	s.stopping = true
 	s.stopTimerLocked()
 	s.mu.Unlock()
@@ -415,16 +528,23 @@ func (s *DisplayService) Shutdown() {
 }
 
 func (s *DisplayService) scheduleExpiration() {
+	deadline := s.Registry.NextExpiration()
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.stopTimerLocked()
 	if s.stopping {
+		s.stopTimerLocked()
 		return
 	}
-	deadline := s.Registry.NextExpiration()
 	if deadline == nil {
+		if s.ttlTimer != nil || s.hasScheduledDeadline {
+			s.stopTimerLocked()
+		}
 		return
 	}
+	if s.hasScheduledDeadline && s.scheduledDeadline.Equal(*deadline) && s.ttlTimer != nil {
+		return
+	}
+	s.stopTimerLocked()
 	remaining := deadline.Sub(s.clock.Now())
 	if remaining <= 0 {
 		go s.ExpireAfterWake()
@@ -437,11 +557,18 @@ func (s *DisplayService) scheduleExpiration() {
 	if remaining < time.Millisecond {
 		remaining = time.Millisecond
 	}
+	s.hasScheduledDeadline = true
+	s.scheduledDeadline = *deadline
 	s.timerGen++
 	gen := s.timerGen
 	s.ttlTimer = time.AfterFunc(remaining, func() {
 		s.mu.Lock()
 		valid := !s.stopping && s.timerGen == gen
+		if valid {
+			s.hasScheduledDeadline = false
+			s.scheduledDeadline = time.Time{}
+			s.ttlTimer = nil
+		}
 		s.mu.Unlock()
 		if valid {
 			s.ExpireAfterWake()
@@ -454,6 +581,8 @@ func (s *DisplayService) stopTimerLocked() {
 		s.ttlTimer.Stop()
 		s.ttlTimer = nil
 	}
+	s.hasScheduledDeadline = false
+	s.scheduledDeadline = time.Time{}
 	s.timerGen++
 }
 
@@ -577,12 +706,31 @@ func (c *DirectClient) Stop(ctx context.Context, force bool) error {
 }
 
 func (c *DirectClient) Subscribe(ctx context.Context) (<-chan displaycore.DisplayEvent, <-chan error) {
-	evCh, cancel := c.Service.Subscribe()
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	rawCh, cancel := c.Service.Subscribe()
+	out := make(chan displaycore.DisplayEvent, 64)
 	errs := make(chan error)
 	go func() {
+		defer close(out)
 		defer close(errs)
-		<-ctx.Done()
-		cancel()
+		defer cancel()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case ev, ok := <-rawCh:
+				if !ok {
+					return
+				}
+				select {
+				case out <- ev:
+				case <-ctx.Done():
+					return
+				}
+			}
+		}
 	}()
-	return evCh, errs
+	return out, errs
 }
